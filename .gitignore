@@ -1,0 +1,31 @@
+# Build outputs
+/build/
+/build-*/
+/target/
+/dist/
+/.worktrees/
+
+# Local tools & benchmark downloads
+/bench_tools/
+/bench_results/*.tmp
+*.gguf
+*.safetensors
+*.bin
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.o
+*.so
+*.dylib
+*.a
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.png
+!docs/screenshots/*.png
