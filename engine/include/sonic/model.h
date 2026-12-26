@@ -1,0 +1,274 @@
+#pragma once
+
+#include "sonic/cuda_utils.h"
+#include "sonic/gguf.h"
+#include "sonic/kernels.h"
+#include "sonic/kv_cache.h"
+#include "sonic/safetensors.h"
+#include "sonic/tiered_memory.h"
+#include "sonic/types.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace sonic {
+
+struct ModelConfig {
+    ModelArch arch = ModelArch::UNKNOWN;
+    std::string arch_name;
+    std::string model_name;
+
+    int n_layers = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_heads = 0;
+    int n_kv_heads = 0;
+    int n_vocab = 0;
+    int head_dim = 0;
+    int head_dim_swa = 0;
+    int rope_dim = 0;
+    int rope_dim_swa = 0;
+    int max_context = 8192;
+
+    float rms_eps = 1e-6f;
+    float rope_freq_base = 1000000.0f;
+    float rope_freq_base_swa = 10000.0f;
+    float attn_scale = 0.0f; // 1.0f for Gemma 4, 0.0f => 1/sqrt(head_dim)
+    float final_logit_softcapping = 0.0f;
+
+    // Gemma 4 specifics
+    int swa_window = 0;
+    int shared_kv_layers = 0;
+    int n_embd_per_layer = 0;
+    std::vector<bool> is_swa;
+    std::vector<int>  kv_source;
+
+    // MoE specifics (DeepSeek / Qwen MoE / Mixtral)
+    int n_experts = 0;
+    int n_experts_used = 0;
+    int n_ff_exp = 0;
+
+    bool use_geglu = false; // true for Gemma, false for SwiGLU (Llama/Qwen/Mistral/DeepSeek)
+    bool neox_rope = true;
+    bool tie_word_embeddings = false;
+    bool scale_embeddings = false;
+};
+
+struct ForwardRequest {
+    const int32_t* tokens = nullptr;        // [n_tokens] (if nullptr, use raw_embeddings)
+    const float*   d_raw_embeddings = nullptr; // Optional GPU [n_tokens, n_embd] (multimodal)
+    const uint8_t* is_raw_embd_mask = nullptr; // Optional host [n_tokens]: 1 if row is raw embedding
+    int n_tokens = 0;
+    int start_pos = 0;
+    bool return_all_logits = false;         // true for MTP verification batch
+    bool return_embeddings = false;
+};
+
+struct ForwardResult {
+    const float* d_logits = nullptr;  // [n_out, n_vocab] on GPU
+    const float* d_h_nextn = nullptr; // [n_out, n_embd] post-output-norm hidden state on GPU
+    int n_out = 0;
+};
+
+class InferenceModel {
+public:
+    virtual ~InferenceModel() = default;
+
+    virtual const ModelConfig& config() const = 0;
+    virtual KVCacheConfig build_kv_config(int max_ctx, KVCacheDType kv_dtype, MemoryTierMode tier) const = 0;
+
+    virtual Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) = 0;
+    virtual Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) = 0;
+    virtual void unload() = 0;
+
+    virtual Status forward(const ForwardRequest& req,
+                           PagedKVCache& kv,
+                           cudaStream_t stream,
+                           ForwardResult& out) = 0;
+
+    // Target token embedding lookup helper (used by MTP assistant!)
+    virtual ManagedTensor* token_embd_tensor() const = 0;
+    virtual uint32_t cuda_graph_hits() const = 0;
+};
+
+// Parse ModelConfig from GGUF metadata or Safetensors config.json
+ModelConfig parse_config_from_gguf(const GGUFFile& gguf);
+ModelConfig parse_config_from_safetensors(const SafetensorsModel& st);
+
+// Factory creating Gemma4Model or GenericTransformerModel
+std::unique_ptr<InferenceModel> create_model_for_arch(ModelArch arch);
+
+class Gemma4Model : public InferenceModel {
+public:
+    Gemma4Model() = default;
+    ~Gemma4Model() override { unload(); }
+
+    const ModelConfig& config() const override { return cfg_; }
+    KVCacheConfig build_kv_config(int max_ctx, KVCacheDType kv_dtype, MemoryTierMode tier) const override;
+
+    Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) override;
+    Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) override;
+    void unload() override;
+
+    Status forward(const ForwardRequest& req,
+                   PagedKVCache& kv,
+                   cudaStream_t stream,
+                   ForwardResult& out) override;
+
+    ManagedTensor* token_embd_tensor() const override { return w_tok_embd_; }
+    uint32_t cuda_graph_hits() const override { return cuda_graph_hits_; }
+
+private:
+    struct LayerWeights {
+        ManagedTensor* attn_norm = nullptr;
+        ManagedTensor* wq = nullptr;
+        ManagedTensor* wk = nullptr;
+        ManagedTensor* wv = nullptr;
+        ManagedTensor* wo = nullptr;
+        ManagedTensor* attn_q_norm = nullptr;
+        ManagedTensor* attn_k_norm = nullptr;
+        ManagedTensor* post_attn_norm = nullptr;
+
+        ManagedTensor* ffn_norm = nullptr;
+        ManagedTensor* ffn_gate = nullptr;
+        ManagedTensor* ffn_up = nullptr;
+        ManagedTensor* ffn_down = nullptr;
+        ManagedTensor* post_ffw_norm = nullptr;
+
+        ManagedTensor* ple_inp_gate = nullptr;
+        ManagedTensor* ple_proj = nullptr;
+        ManagedTensor* ple_post_norm = nullptr;
+        ManagedTensor* layer_out_scale = nullptr;
+    };
+
+    void ensure_scratch(int max_tokens, int max_out);
+    void destroy_cuda_graph();
+    void run_single_decode_body(PagedKVCache& kv, cudaStream_t stream);
+
+    ModelConfig cfg_;
+    TieredMemoryManager* mem_ = nullptr;
+    CublasHandle cublas_;
+
+    ManagedTensor* w_tok_embd_ = nullptr;
+    ManagedTensor* w_output_ = nullptr;
+    ManagedTensor* w_output_norm_ = nullptr;
+    ManagedTensor* w_rope_freqs_ = nullptr;
+    ManagedTensor* w_ple_tok_embd_ = nullptr;
+    ManagedTensor* w_ple_model_proj_ = nullptr;
+    ManagedTensor* w_ple_proj_norm_ = nullptr;
+    std::vector<LayerWeights> layers_;
+
+    bool all_compute_on_vram_ = false;
+
+    // Reusable activation scratch buffers
+    int scratch_max_tok_ = 0;
+    int scratch_max_out_ = 0;
+    CudaBuffer d_tok_ids_;
+    CudaBuffer d_positions_;
+    CudaBuffer d_hidden_;      // [M, n_embd]
+    CudaBuffer d_norm_;        // [M, n_embd]
+    CudaBuffer d_q_;           // [M, max_q_dim]
+    CudaBuffer d_k_;           // [M, max_kv_dim]
+    CudaBuffer d_v_;           // [M, max_kv_dim]
+    CudaBuffer d_attn_out_;    // [M, max_q_dim]
+    CudaBuffer d_proj_out_;    // [M, n_embd]
+    CudaBuffer d_ffn_gate_;    // [M, n_ff]
+    CudaBuffer d_ffn_up_;      // [M, n_ff]
+    CudaBuffer d_ple_raw_;     // raw gathered PLE rows [M, row_bytes]
+    CudaBuffer d_ple_tok_;     // [M, n_layers * d_ple]
+    CudaBuffer d_ple_proj_;    // [M, n_layers * d_ple]
+    CudaBuffer d_ple_all_;     // [n_layers, M, d_ple]
+    CudaBuffer d_ple_gate_;    // [M, d_ple]
+    CudaBuffer d_h_nextn_;     // [M_out, n_embd]
+    CudaBuffer d_logits_;      // [M_out, n_vocab]
+    CudaBuffer d_split_kv_;    // Split-KV FlashDecoding scratch
+    CudaBuffer d_f16_w_scratch_;
+    CudaBuffer d_f16_x_scratch_;
+
+    // Single-token decode CUDA Graph state
+    cudaGraph_t decode_graph_ = nullptr;
+    cudaGraphExec_t decode_graph_exec_ = nullptr;
+    const PagedKVCache* graph_kv_ptr_ = nullptr;
+    uint32_t cuda_graph_hits_ = 0;
+};
+
+class GenericTransformerModel : public InferenceModel {
+public:
+    GenericTransformerModel() = default;
+    ~GenericTransformerModel() override { unload(); }
+
+    const ModelConfig& config() const override { return cfg_; }
+    KVCacheConfig build_kv_config(int max_ctx, KVCacheDType kv_dtype, MemoryTierMode tier) const override;
+
+    Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) override;
+    Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) override;
+    void unload() override;
+
+    Status forward(const ForwardRequest& req,
+                   PagedKVCache& kv,
+                   cudaStream_t stream,
+                   ForwardResult& out) override;
+
+    ManagedTensor* token_embd_tensor() const override { return w_tok_embd_; }
+    uint32_t cuda_graph_hits() const override { return 0; }
+
+private:
+    struct LayerWeights {
+        ManagedTensor* attn_norm = nullptr;
+        ManagedTensor* wq = nullptr;
+        ManagedTensor* wk = nullptr;
+        ManagedTensor* wv = nullptr;
+        ManagedTensor* wo = nullptr;
+        ManagedTensor* q_norm = nullptr;
+        ManagedTensor* k_norm = nullptr;
+
+        ManagedTensor* ffn_norm = nullptr;
+        ManagedTensor* ffn_gate = nullptr;
+        ManagedTensor* ffn_up = nullptr;
+        ManagedTensor* ffn_down = nullptr;
+
+        // Optional MoE weights (DeepSeek / Qwen MoE)
+        ManagedTensor* moe_router = nullptr;
+        std::vector<ManagedTensor*> exp_gate;
+        std::vector<ManagedTensor*> exp_up;
+        std::vector<ManagedTensor*> exp_down;
+    };
+
+    void ensure_scratch(int max_tokens, int max_out);
+
+    ModelConfig cfg_;
+    TieredMemoryManager* mem_ = nullptr;
+    CublasHandle cublas_;
+
+    ManagedTensor* w_tok_embd_ = nullptr;
+    ManagedTensor* w_output_ = nullptr;
+    ManagedTensor* w_output_norm_ = nullptr;
+    std::vector<LayerWeights> layers_;
+
+    int scratch_max_tok_ = 0;
+    int scratch_max_out_ = 0;
+    CudaBuffer d_tok_ids_;
+    CudaBuffer d_positions_;
+    CudaBuffer d_hidden_;
+    CudaBuffer d_norm_;
+    CudaBuffer d_q_;
+    CudaBuffer d_k_;
+    CudaBuffer d_v_;
+    CudaBuffer d_attn_out_;
+    CudaBuffer d_proj_out_;
+    CudaBuffer d_ffn_gate_;
+    CudaBuffer d_ffn_up_;
+    CudaBuffer d_moe_logits_;
+    CudaBuffer d_moe_idx_;
+    CudaBuffer d_moe_w_;
+    CudaBuffer d_moe_acc_;
+    CudaBuffer d_h_nextn_;
+    CudaBuffer d_logits_;
+    CudaBuffer d_split_kv_;
+    CudaBuffer d_f16_w_scratch_;
+    CudaBuffer d_f16_x_scratch_;
+};
+
+} // namespace sonic
