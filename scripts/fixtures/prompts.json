@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "sampling": {
+    "temperature": 0.0,
+    "seed": 42
+  },
+  "prompts": [
+    {
+      "id": "factual",
+      "category": "short_factual",
+      "max_tokens": 64,
+      "prompt": "What is the capital of France, and what river flows through it? Answer in one concise sentence."
+    },
+    {
+      "id": "reasoning",
+      "category": "math_reasoning",
+      "max_tokens": 128,
+      "prompt": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Show the algebra briefly and state the final answer."
+    },
+    {
+      "id": "coding",
+      "category": "cpp20_coding",
+      "max_tokens": 192,
+      "prompt": "Write a C++20 function named popcount_u64 that counts the set bits in a uint64_t using Brian Kernighan's bit-clearing loop (no <bit> header or compiler intrinsics), and state its time complexity in one sentence."
+    }
+  ],
+  "multimodal": {
+    "vision": {
+      "fixture": "test_vision.png",
+      "fixture_ppm": "test_vision.ppm",
+      "max_tokens": 96,
+      "prompt": "List the colored geometric shapes shown in this image and state each shape's color."
+    },
+    "audio": {
+      "fixture": "test_audio.wav",
+      "max_tokens": 96,
+      "prompt": "Describe the sound or tones you hear in this audio clip."
+    }
+  }
+}
