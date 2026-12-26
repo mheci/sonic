@@ -1,0 +1,481 @@
+#include "sonic/cuda_utils.h"
+#include "sonic/gguf.h"
+#include "sonic/kernels.h"
+#include "sonic/kv_cache.h"
+#include "sonic/safetensors.h"
+#include "sonic/tokenizer.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond, msg)                                                   \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+            ++g_failures;                                                        \
+        }                                                                        \
+    } while (0)
+
+#define EXPECT_NEAR(a, b, tol, msg)                                                                \
+    do {                                                                                           \
+        double _va = static_cast<double>(a), _vb = static_cast<double>(b);                         \
+        if (std::fabs(_va - _vb) > static_cast<double>(tol)) {                                     \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s (got %.6f, expected %.6f, diff %.6f > %.6f)\n", \
+                         __FILE__, __LINE__, msg, _va, _vb, std::fabs(_va - _vb), (double)(tol));  \
+            ++g_failures;                                                                          \
+        }                                                                                          \
+    } while (0)
+
+// Reference CPU Q4_K dequantization matching GGML specification
+void cpu_dequant_q4_k_block(const uint8_t* blk, float* out) {
+    uint16_t hd = 0, hdmin = 0;
+    std::memcpy(&hd, blk, 2);
+    std::memcpy(&hdmin, blk + 2, 2);
+    __half h_d, h_dmin;
+    std::memcpy(&h_d, &hd, 2);
+    std::memcpy(&h_dmin, &hdmin, 2);
+    const float d = __half2float(h_d);
+    const float dmin = __half2float(h_dmin);
+    const uint8_t* sc = blk + 4;
+    const uint8_t* qs = blk + 16;
+
+    auto get_sm = [&](int j, uint8_t& s, uint8_t& m) {
+        if (j < 4) {
+            s = sc[j] & 63u;
+            m = sc[j + 4] & 63u;
+        } else {
+            s = (sc[j + 4] & 0x0Fu) | ((sc[j - 4] >> 6) << 4);
+            m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+        }
+    };
+
+    for (int g = 0; g < 4; ++g) {
+        uint8_t s0, m0, s1, m1;
+        get_sm(2 * g, s0, m0);
+        get_sm(2 * g + 1, s1, m1);
+        const float d1 = d * s0, dm1 = dmin * m0;
+        const float d2 = d * s1, dm2 = dmin * m1;
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t q = qs[g * 32 + l];
+            out[g * 64 + l]      = d1 * static_cast<float>(q & 0x0Fu) - dm1;
+            out[g * 64 + 32 + l] = d2 * static_cast<float>(q >> 4) - dm2;
+        }
+    }
+}
+
+// Reference CPU Q6_K dequantization matching GGML specification
+void cpu_dequant_q6_k_block(const uint8_t* blk, float* out) {
+    const uint8_t* ql = blk;
+    const uint8_t* qh = blk + 128;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+    __half h_d;
+    std::memcpy(&h_d, blk + 208, 2);
+    const float d = __half2float(h_d);
+
+    for (int half_idx = 0; half_idx < 2; ++half_idx) {
+        const uint8_t* ql_h = ql + half_idx * 64;
+        const uint8_t* qh_h = qh + half_idx * 32;
+        const int8_t* sc_h = sc + half_idx * 8;
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = static_cast<int>((ql_h[l] & 0xFu) | (((qh_h[l] >> 0) & 3u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql_h[l + 32] & 0xFu) | (((qh_h[l] >> 2) & 3u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3u) << 4)) - 32;
+            const int base = half_idx * 128 + l;
+            out[base + 0]  = d * sc_h[is + 0] * q1;
+            out[base + 32] = d * sc_h[is + 2] * q2;
+            out[base + 64] = d * sc_h[is + 4] * q3;
+            out[base + 96] = d * sc_h[is + 6] * q4;
+        }
+    }
+}
+
+void test_gguf_parser() {
+    std::printf("[TEST] GGUF v3 parser...\n");
+    const std::string path = (std::filesystem::temp_directory_path() / "sonic_test_unit.gguf").string();
+    {
+        std::ofstream ofs(path, std::ios::binary);
+        auto write_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+        auto write_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+        auto write_str = [&](const std::string& s) {
+            write_u64(s.size());
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        ofs.write("GGUF", 4);
+        write_u32(3); // version
+        write_u64(1); // 1 tensor
+        write_u64(2); // 2 kvs
+        write_str("general.architecture");
+        write_u32(8); // STRING
+        write_str("gemma4");
+        write_str("gemma4.block_count");
+        write_u32(4); // UINT32
+        write_u32(42);
+        // Tensor: dims=[4], F32, rel_off=0
+        write_str("test.weight");
+        write_u32(1);
+        write_u64(4);
+        write_u32(0); // F32
+        write_u64(0);
+        // Align to 32 bytes
+        while (ofs.tellp() % 32 != 0) ofs.put(0);
+        float vals[4] = {1.5f, -2.25f, 3.75f, 4.0f};
+        ofs.write(reinterpret_cast<const char*>(vals), sizeof(vals));
+    }
+
+    sonic::GGUFFile gguf;
+    EXPECT_TRUE(gguf.open(path).ok, "GGUFFile::open synthetic");
+    EXPECT_TRUE(gguf.get_str("general.architecture") == "gemma4", "GGUF arch string");
+    EXPECT_TRUE(gguf.get_u32("gemma4.block_count") == 42, "GGUF block_count u32");
+    const float* td = reinterpret_cast<const float*>(gguf.tensor_data("test.weight"));
+    EXPECT_TRUE(td != nullptr, "GGUF tensor_data non-null");
+    if (td) {
+        EXPECT_NEAR(td[0], 1.5f, 1e-6, "GGUF tensor[0]");
+        EXPECT_NEAR(td[1], -2.25f, 1e-6, "GGUF tensor[1]");
+    }
+    gguf.close();
+    std::filesystem::remove(path);
+}
+
+void test_safetensors_parser() {
+    std::printf("[TEST] Safetensors parser...\n");
+    const std::string path = (std::filesystem::temp_directory_path() / "sonic_test_unit.safetensors").string();
+    {
+        std::string hdr = R"({"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}})";
+        uint64_t hlen = hdr.size();
+        float data[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        ofs.write(reinterpret_cast<const char*>(data), sizeof(data));
+    }
+    sonic::SafetensorsModel st;
+    EXPECT_TRUE(st.open(path).ok, "SafetensorsModel::open");
+    const auto* tm = st.find_tensor("w");
+    EXPECT_TRUE(tm != nullptr && tm->dims[0] == 2 && tm->dims[1] == 2, "Safetensors tensor dims");
+    const float* p = reinterpret_cast<const float*>(st.tensor_data("w"));
+    EXPECT_TRUE(p != nullptr, "Safetensors data ptr");
+    if (p) EXPECT_NEAR(p[3], 40.0f, 1e-6, "Safetensors data[3]");
+    st.close();
+    std::filesystem::remove(path);
+}
+
+void test_quant_q4k_q6k_gemv() {
+    std::printf("[TEST] Q4_K & Q6_K dequant and GEMV vs FP32 reference...\n");
+    constexpr int N = 16;
+    constexpr int K = 512; // 2 super-blocks per row
+    constexpr int M = 3;
+
+    std::mt19937 rng(12345);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+
+    std::vector<float> h_x(M * K);
+    for (float& v : h_x) v = x_dist(rng);
+
+    sonic::CudaBuffer d_x(M * K * sizeof(float));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), M * K * sizeof(float), cudaMemcpyHostToDevice));
+    sonic::CudaBuffer d_y(M * N * sizeof(float));
+    sonic::kernels::MatmulWorkspace ws{};
+
+    // --- Q4_K ---
+    {
+        const int blocks_per_row = K / 256;
+        std::vector<uint8_t> h_w(N * blocks_per_row * 144);
+        std::vector<float> ref_w(N * K);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < blocks_per_row; ++b) {
+                uint8_t* blk = h_w.data() + (r * blocks_per_row + b) * 144;
+                __half d = __float2half(0.05f * (1 + (b % 3)));
+                __half dmin = __float2half(0.02f);
+                std::memcpy(blk, &d, 2);
+                std::memcpy(blk + 2, &dmin, 2);
+                for (int i = 4; i < 144; ++i) blk[i] = static_cast<uint8_t>(byte_dist(rng));
+                cpu_dequant_q4_k_block(blk, ref_w.data() + r * K + b * 256);
+            }
+        }
+
+        sonic::CudaBuffer d_w(h_w.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+        for (int test_m : {1, M}) {
+            sonic::kernels::matmul(d_w.data(), sonic::DType::Q4_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_y(test_m * N);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            float max_err = 0.0f;
+            for (int m = 0; m < test_m; ++m) {
+                for (int r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                    max_err = std::max(max_err, static_cast<float>(std::fabs(h_y[m * N + r] - ref)));
+                }
+            }
+            EXPECT_NEAR(max_err, 0.0f, 1e-3, "Q4_K GEMV max error vs FP32 reference");
+        }
+    }
+
+    // --- Q6_K ---
+    {
+        const int blocks_per_row = K / 256;
+        std::vector<uint8_t> h_w(N * blocks_per_row * 210);
+        std::vector<float> ref_w(N * K);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < blocks_per_row; ++b) {
+                uint8_t* blk = h_w.data() + (r * blocks_per_row + b) * 210;
+                for (int i = 0; i < 208; ++i) blk[i] = static_cast<uint8_t>(byte_dist(rng));
+                __half d = __float2half(0.01f * (1 + (r % 4)));
+                std::memcpy(blk + 208, &d, 2);
+                cpu_dequant_q6_k_block(blk, ref_w.data() + r * K + b * 256);
+            }
+        }
+
+        sonic::CudaBuffer d_w(h_w.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+        for (int test_m : {1, M}) {
+            sonic::kernels::matmul(d_w.data(), sonic::DType::Q6_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_y(test_m * N);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            float max_err = 0.0f;
+            for (int m = 0; m < test_m; ++m) {
+                for (int r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                    max_err = std::max(max_err, static_cast<float>(std::fabs(h_y[m * N + r] - ref)));
+                }
+            }
+            EXPECT_NEAR(max_err, 0.0f, 1e-3, "Q6_K GEMV max error vs FP32 reference");
+        }
+    }
+}
+
+void test_rmsnorm_and_rope() {
+    std::printf("[TEST] RMSNorm & Proportional NeoX RoPE...\n");
+    constexpr int D = 512;
+    std::vector<float> h_x(D), h_w(D);
+    for (int i = 0; i < D; ++i) {
+        h_x[i] = std::sin(static_cast<float>(i) * 0.13f);
+        h_w[i] = 1.0f + 0.1f * std::cos(static_cast<float>(i) * 0.07f);
+    }
+
+    sonic::CudaBuffer d_x(D * sizeof(float)), d_w(D * sizeof(float)), d_out(D * sizeof(float));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+
+    // Weighted RMSNorm
+    sonic::kernels::rms_norm(d_x.as<float>(), d_w.as<float>(), d_out.as<float>(), 1, D, 1e-6f, 1.0f, nullptr);
+    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<float> h_out(D);
+    SONIC_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), D * sizeof(float), cudaMemcpyDeviceToHost));
+
+    double ss = 0.0;
+    for (float v : h_x) ss += static_cast<double>(v) * v;
+    const float inv_rms = static_cast<float>(1.0 / std::sqrt(ss / D + 1e-6));
+    float max_e = 0.0f;
+    for (int i = 0; i < D; ++i) max_e = std::max(max_e, std::fabs(h_out[i] - h_x[i] * inv_rms * h_w[i]));
+    EXPECT_NEAR(max_e, 0.0f, 1e-5, "Weighted RMSNorm accuracy");
+
+    // Proportional NeoX RoPE (Gemma 4 Global: freqs[0..63]=1.0, freqs[64..255]=1e30)
+    std::vector<float> h_freqs(D / 2, 1e30f);
+    for (int i = 0; i < 64; ++i) h_freqs[i] = 1.0f;
+    int32_t pos = 17;
+    sonic::CudaBuffer d_freqs((D / 2) * sizeof(float)), d_pos(sizeof(int32_t));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_freqs.data(), h_freqs.data(), h_freqs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_pos.data(), &pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    sonic::kernels::rope_inplace(d_x.as<float>(), d_pos.as<int32_t>(), d_freqs.as<float>(),
+                                 1, 1, D, D, 1000000.0f, true, 0, nullptr);
+    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+    SONIC_CUDA_CHECK(cudaMemcpy(h_out.data(), d_x.data(), D * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // Verify rotated region [0..63] matches analytic NeoX formula and unrotated [64..255] stays unchanged
+    const float theta0 = static_cast<float>(pos) * std::pow(1000000.0f, -2.0f * 10.0f / 512.0f);
+    const float exp_x0 = h_x[10] * std::cos(theta0) - h_x[10 + 256] * std::sin(theta0);
+    const float exp_x1 = h_x[10] * std::sin(theta0) + h_x[10 + 256] * std::cos(theta0);
+    EXPECT_NEAR(h_out[10], exp_x0, 1e-4, "Proportional RoPE rotated pair x0");
+    EXPECT_NEAR(h_out[10 + 256], exp_x1, 1e-4, "Proportional RoPE rotated pair x1");
+    EXPECT_NEAR(h_out[100], h_x[100], 1e-5, "Proportional RoPE unrotated dim 100");
+    EXPECT_NEAR(h_out[100 + 256], h_x[100 + 256], 1e-5, "Proportional RoPE unrotated dim 356");
+}
+
+void test_kv_cache_and_flash_attention() {
+    std::printf("[TEST] PagedKVCache (Shared KV + F16/FP8/Q8 + NVMe save/load) & FlashAttention/FlashDecoding...\n");
+    constexpr int T = 24;
+    constexpr int HQ = 4;
+    constexpr int HKV = 2;
+    constexpr int D = 256;
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> h_q(T * HQ * D), h_k(T * HKV * D), h_v(T * HKV * D);
+    for (float& x : h_q) x = dist(rng);
+    for (float& x : h_k) x = dist(rng);
+    for (float& x : h_v) x = dist(rng);
+
+    // Exact FP32 CPU causal attention reference (scale = 1.0f, Gemma 4 style)
+    std::vector<float> ref_o(T * HQ * D, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int qh = 0; qh < HQ; ++qh) {
+            const int kvh = qh / (HQ / HKV);
+            std::vector<float> scores(t + 1);
+            float m = -1e30f;
+            for (int k = 0; k <= t; ++k) {
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    dot += h_q[(t * HQ + qh) * D + d] * h_k[(k * HKV + kvh) * D + d];
+                }
+                scores[k] = static_cast<float>(dot);
+                m = std::max(m, scores[k]);
+            }
+            float l = 0.0f;
+            for (float& s : scores) { s = std::exp(s - m); l += s; }
+            for (int d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (int k = 0; k <= t; ++k) acc += (scores[k] / l) * h_v[(k * HKV + kvh) * D + d];
+                ref_o[(t * HQ + qh) * D + d] = static_cast<float>(acc);
+            }
+        }
+    }
+
+    sonic::CudaBuffer d_q(h_q.size() * sizeof(float)), d_k(h_k.size() * sizeof(float)), d_v(h_v.size() * sizeof(float));
+    sonic::CudaBuffer d_o(h_q.size() * sizeof(float));
+    sonic::CudaBuffer d_split(HQ * 8 * (D + 2) * sizeof(float));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_q.data(), h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_k.data(), h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_v.data(), h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    const sonic::KVCacheDType dtypes[] = {sonic::KVCacheDType::F16, sonic::KVCacheDType::FP8_E4M3, sonic::KVCacheDType::Q8_0};
+    const float tols[] = {2e-3f, 2.5e-2f, 5e-3f};
+
+    for (int di = 0; di < 3; ++di) {
+        sonic::KVCacheConfig cfg;
+        cfg.n_layers = 2;
+        cfg.n_kv_heads = HKV;
+        cfg.head_dim_global = D;
+        cfg.head_dim_swa = D;
+        cfg.max_context = 128;
+        cfg.page_tokens = 16;
+        cfg.dtype = dtypes[di];
+        cfg.is_swa = {false, false};
+        cfg.kv_source = {0, 0}; // Layer 1 shares layer 0's KV!
+
+        sonic::PagedKVCache kv;
+        EXPECT_TRUE(kv.init(cfg).ok, "PagedKVCache::init");
+        EXPECT_TRUE(kv.num_physical_layers() == 1, "Shared KV allocates only 1 physical pool");
+
+        kv.append_kv(0, d_k.as<float>(), d_v.as<float>(), 0, T, nullptr);
+        kv.set_seq_len(T);
+
+        // Prefill via shared layer 1!
+        sonic::kernels::flash_attention_prefill(d_q.as<float>(), kv, 1, d_o.as<float>(), 0, T, HQ, 1.0f, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> h_o(h_q.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(h_o.data(), d_o.data(), h_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (size_t i = 0; i < h_o.size(); ++i) max_err = std::max(max_err, std::fabs(h_o[i] - ref_o[i]));
+        EXPECT_NEAR(max_err, 0.0f, tols[di], "FlashAttention prefill accuracy");
+
+        // Split-KV FlashDecoding for last token (T-1)
+        const float* d_q_last = d_q.as<float>() + static_cast<size_t>(T - 1) * HQ * D;
+        sonic::kernels::flash_decoding_step(d_q_last, kv, 1, d_o.as<float>(), d_split.as<float>(),
+                                            kv.d_seq_len(), HQ, 1.0f, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_dec(HQ * D);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_dec.data(), d_o.data(), h_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float dec_err = 0.0f;
+        for (int i = 0; i < HQ * D; ++i) {
+            dec_err = std::max(dec_err, std::fabs(h_dec[i] - ref_o[(T - 1) * HQ * D + i]));
+        }
+        EXPECT_NEAR(dec_err, 0.0f, tols[di], "Split-KV FlashDecoding accuracy");
+
+        // Verify NVMe save/load + prefix matching + rollback on F16
+        if (di == 0) {
+            std::vector<int32_t> toks = {2, 105, 2364, 106, 42};
+            kv.record_prefix_tokens(toks);
+            EXPECT_TRUE(kv.match_prefix({2, 105, 2364, 999}) == 3, "KV prefix hash/token match");
+            const std::string kv_path = (std::filesystem::temp_directory_path() / "sonic_test_kv.bin").string();
+            EXPECT_TRUE(kv.save_to_nvme(kv_path, toks).ok, "KV save_to_nvme");
+            kv.clear();
+            EXPECT_TRUE(kv.seq_len() == 0, "KV clear");
+            std::vector<int32_t> loaded_toks;
+            EXPECT_TRUE(kv.load_from_nvme(kv_path, loaded_toks).ok, "KV load_from_nvme");
+            EXPECT_TRUE(kv.seq_len() == T && loaded_toks == toks, "KV loaded state matches");
+            kv.truncate(10);
+            EXPECT_TRUE(kv.seq_len() == 10, "KV rollback truncate");
+            std::filesystem::remove(kv_path);
+        }
+    }
+}
+
+void test_tokenizer_real_gemma4() {
+    const std::string gguf_path =
+        R"(C:\Users\mah\GUFFs\Huihui-gemma-4-E4B-it-qat\Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf)";
+    if (!std::filesystem::exists(gguf_path)) {
+        std::printf("[TEST] Skipping real Gemma 4 tokenizer test (model file not present)\n");
+        return;
+    }
+    std::printf("[TEST] Gemma 4 real GGUF Tokenizer round-trip...\n");
+    sonic::GGUFFile gguf;
+    EXPECT_TRUE(gguf.open(gguf_path).ok, "Open real Gemma 4 GGUF");
+    sonic::Tokenizer tok;
+    EXPECT_TRUE(tok.load_from_gguf(gguf).ok, "Load Gemma 4 tokenizer");
+    EXPECT_TRUE(tok.vocab_size() == 262144, "Gemma 4 vocab size == 262144");
+    EXPECT_TRUE(tok.bos_id() == 2 && tok.eos_id() == 1 && tok.eot_id() == 106, "Gemma 4 BOS/EOS/EOT IDs");
+
+    const std::string sample = "Hello, RTX 4060! Let's compute 2 + 2 = 4.\n";
+    auto ids = tok.encode(sample, true, true);
+    EXPECT_TRUE(!ids.empty() && ids[0] == 2, "Encoded starts with BOS=2");
+    const std::string decoded = tok.decode(ids, true);
+    EXPECT_TRUE(decoded == sample, "Tokenizer round-trip exact match");
+
+    auto chat_str = tok.format_chat({{"user", "Hi"}}, "", true, false);
+    auto chat_ids = tok.encode(chat_str, true, true);
+    EXPECT_TRUE(std::find(chat_ids.begin(), chat_ids.end(), 105) != chat_ids.end(), "Chat template contains <|turn>=105");
+    EXPECT_TRUE(std::find(chat_ids.begin(), chat_ids.end(), 106) != chat_ids.end(), "Chat template contains <turn|>=106");
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== Sonic CUDA Engine Unit Tests ===\n");
+    const auto gpu = sonic::query_gpu_memory_info(0);
+    std::printf("CUDA Device: %s (sm_%d%d, %.0f MiB free / %.0f MiB total)\n",
+                gpu.device_name.c_str(), gpu.sm_major, gpu.sm_minor,
+                gpu.free_bytes / (1024.0 * 1024.0), gpu.total_bytes / (1024.0 * 1024.0));
+
+    test_gguf_parser();
+    test_safetensors_parser();
+    test_quant_q4k_q6k_gemv();
+    test_rmsnorm_and_rope();
+    test_kv_cache_and_flash_attention();
+    test_tokenizer_real_gemma4();
+
+    if (g_failures == 0) {
+        std::printf("\nALL TESTS PASSED (0 failures)!\n");
+        return 0;
+    } else {
+        std::fprintf(stderr, "\nTESTS FAILED (%d failures)\n", g_failures);
+        return 1;
+    }
+}

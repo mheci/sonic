@@ -1,0 +1,591 @@
+#include "sonic/kernels.h"
+#include "sonic/cuda_utils.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <random>
+#include <vector>
+
+namespace sonic::kernels {
+
+namespace {
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_sum(float v) {
+    __shared__ float smem[32];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    v = warp_sum(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    const int n_warps = blockDim.x >> 5;
+    float out = (threadIdx.x < n_warps) ? smem[threadIdx.x] : 0.0f;
+    if (wid == 0) out = warp_sum(out);
+    if (threadIdx.x == 0) smem[0] = out;
+    __syncthreads();
+    return smem[0];
+}
+
+__global__ void kernel_rms_norm(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int n_rows,
+    int dim,
+    float eps,
+    float weight_scale) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const float* xr = x + static_cast<size_t>(row) * dim;
+    float* yr = out + static_cast<size_t>(row) * dim;
+
+    float ss = 0.0f;
+    if ((dim & 3) == 0) {
+        const int dim4 = dim >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(xr);
+        for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float mean_ss = block_sum(ss) / static_cast<float>(dim);
+        const float inv_rms = rsqrtf(mean_ss + eps);
+        const float sc = inv_rms * weight_scale;
+        float4* yr4 = reinterpret_cast<float4*>(yr);
+        if (weight) {
+            const float4* w4 = reinterpret_cast<const float4*>(weight);
+            for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+                const float4 v = xr4[i];
+                const float4 w = w4[i];
+                yr4[i] = make_float4(v.x * sc * w.x, v.y * sc * w.y, v.z * sc * w.z, v.w * sc * w.w);
+            }
+        } else {
+            for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+                const float4 v = xr4[i];
+                yr4[i] = make_float4(v.x * sc, v.y * sc, v.z * sc, v.w * sc);
+            }
+        }
+        return;
+    }
+
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float v = xr[i];
+        ss += v * v;
+    }
+    const float mean_ss = block_sum(ss) / static_cast<float>(dim);
+    const float inv_rms = rsqrtf(mean_ss + eps);
+
+    if (weight) {
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            yr[i] = xr[i] * inv_rms * (weight[i] * weight_scale);
+        }
+    } else {
+        const float sc = inv_rms * weight_scale;
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            yr[i] = xr[i] * sc;
+        }
+    }
+}
+
+__global__ void kernel_layer_norm(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int n_rows,
+    int dim,
+    float eps) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const float* xr = x + static_cast<size_t>(row) * dim;
+    float* yr = out + static_cast<size_t>(row) * dim;
+
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) s += xr[i];
+    const float mean = block_sum(s) / static_cast<float>(dim);
+
+    float var = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float d = xr[i] - mean;
+        var += d * d;
+    }
+    const float inv_std = rsqrtf(block_sum(var) / static_cast<float>(dim) + eps);
+
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float v = (xr[i] - mean) * inv_std;
+        if (weight) v *= weight[i];
+        if (bias)   v += bias[i];
+        yr[i] = v;
+    }
+}
+
+__global__ void kernel_add(const float* a, const float* b, float* out, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + b[i];
+}
+
+__global__ void kernel_add_scaled(const float* a, const float* b, float* out, float scale, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + scale * b[i];
+}
+
+__global__ void kernel_scale(const float* x, float* out, float scale, const float* d_scale, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float sc = d_scale ? (*d_scale * scale) : scale;
+        out[i] = x[i] * sc;
+    }
+}
+
+__global__ void kernel_mul(const float* a, const float* b, float* out, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] * b[i];
+}
+
+__global__ void kernel_clamp(const float* x, float* out, float lo, float hi, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = fminf(fmaxf(x[i], lo), hi);
+}
+
+__device__ __forceinline__ float gelu_tanh_fn(float x) {
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    constexpr float COEFF = 0.044715f;
+    return 0.5f * x * (1.0f + tanhf(SQRT_2_OVER_PI * (x + COEFF * x * x * x)));
+}
+
+__device__ __forceinline__ float silu_fn(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__global__ void kernel_geglu(const float* gate, const float* up, float* out, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = gelu_tanh_fn(gate[i]) * up[i];
+}
+
+__global__ void kernel_swiglu(const float* gate, const float* up, float* out, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = silu_fn(gate[i]) * up[i];
+}
+
+__global__ void kernel_gelu_tanh(const float* x, float* out, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = gelu_tanh_fn(x[i]);
+}
+
+__global__ void kernel_silu(const float* x, float* out, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = silu_fn(x[i]);
+}
+
+__global__ void kernel_softcap(float* x, float cap, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = cap * tanhf(x[i] / cap);
+    }
+}
+
+__global__ void kernel_rope(
+    float* __restrict__ x,
+    const int32_t* __restrict__ d_pos,
+    const float* __restrict__ rope_freqs,
+    int n_tokens,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    float freq_base,
+    bool neox,
+    int dim_offset) {
+    const int tok = blockIdx.x;
+    const int h   = blockIdx.y;
+    if (tok >= n_tokens || h >= n_heads) return;
+
+    const int half = rope_dim >> 1;
+    const int pos = d_pos[tok];
+    float* vec = x + (static_cast<size_t>(tok) * n_heads + h) * head_dim + dim_offset;
+
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const float freq_factor = rope_freqs ? rope_freqs[i] : 1.0f;
+        const float inv_freq = powf(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(pos) * inv_freq / freq_factor;
+        float s, c;
+        __sincosf(theta, &s, &c);
+
+        if (neox) {
+            const float x0 = vec[i];
+            const float x1 = vec[i + half];
+            vec[i]        = x0 * c - x1 * s;
+            vec[i + half] = x0 * s + x1 * c;
+        } else {
+            const float x0 = vec[2 * i];
+            const float x1 = vec[2 * i + 1];
+            vec[2 * i]     = x0 * c - x1 * s;
+            vec[2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+__global__ void kernel_ple_combine_transpose(
+    const float* __restrict__ ple_proj,
+    const float* __restrict__ ple_tok,
+    float* __restrict__ ple_out,
+    int n_tokens,
+    int n_layers,
+    int d_ple) {
+    const int tok = blockIdx.x;
+    const int il  = blockIdx.y;
+    if (tok >= n_tokens || il >= n_layers) return;
+
+    const size_t src_off = (static_cast<size_t>(tok) * n_layers + il) * d_ple;
+    const size_t dst_off = (static_cast<size_t>(il) * n_tokens + tok) * d_ple;
+    for (int d = threadIdx.x; d < d_ple; d += blockDim.x) {
+        ple_out[dst_off + d] = ple_proj[src_off + d] + ple_tok[src_off + d];
+    }
+}
+
+__global__ void kernel_concat_last_dim(
+    const float* __restrict__ a, int d1,
+    const float* __restrict__ b, int d2,
+    float* __restrict__ dst, int n_rows) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const int total = d1 + d2;
+    float* out = dst + static_cast<size_t>(row) * total;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        if (i < d1) out[i] = a[static_cast<size_t>(row) * d1 + i];
+        else        out[i] = b[static_cast<size_t>(row) * d2 + (i - d1)];
+    }
+}
+
+// Fast GPU 2-stage Argmax for greedy decoding
+__global__ void kernel_argmax_stage1(
+    const float* __restrict__ logits,
+    float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs,
+    int n) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        const float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_val[tid + s] > s_val[tid]) {
+            s_val[tid] = s_val[tid + s];
+            s_idx[tid] = s_idx[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        block_vals[blockIdx.x] = s_val[0];
+        block_idxs[blockIdx.x] = s_idx[0];
+    }
+}
+
+__global__ void kernel_argmax_stage2(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idxs,
+    int32_t* __restrict__ out_idx,
+    int n_blocks) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+
+    const int tid = threadIdx.x;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < n_blocks; i += blockDim.x) {
+        if (block_vals[i] > best_v) {
+            best_v = block_vals[i];
+            best_i = block_idxs[i];
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_val[tid + s] > s_val[tid]) {
+            s_val[tid] = s_val[tid + s];
+            s_idx[tid] = s_idx[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *out_idx = s_idx[0];
+    }
+}
+
+__global__ void kernel_moe_topk_softmax(
+    const float* __restrict__ router_logits,
+    int32_t* __restrict__ topk_indices,
+    float* __restrict__ topk_weights,
+    int n_tokens,
+    int n_experts,
+    int top_k,
+    bool norm_weights) {
+    const int tok = blockIdx.x;
+    if (tok >= n_tokens || threadIdx.x != 0) return;
+
+    const float* logits = router_logits + static_cast<size_t>(tok) * n_experts;
+    float max_v = -1e38f;
+    for (int e = 0; e < n_experts; ++e) max_v = fmaxf(max_v, logits[e]);
+
+    float denom = 0.0f;
+    for (int e = 0; e < n_experts; ++e) denom += expf(logits[e] - max_v);
+
+    int32_t* out_i = topk_indices + static_cast<size_t>(tok) * top_k;
+    float*   out_w = topk_weights + static_cast<size_t>(tok) * top_k;
+
+    float sum_w = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best = -1e38f;
+        int best_e = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            bool used = false;
+            for (int p = 0; p < k; ++p) {
+                if (out_i[p] == e) { used = true; break; }
+            }
+            if (!used && logits[e] > best) {
+                best = logits[e];
+                best_e = e;
+            }
+        }
+        out_i[k] = best_e;
+        const float prob = expf(best - max_v) / denom;
+        out_w[k] = prob;
+        sum_w += prob;
+    }
+    if (norm_weights && sum_w > 0.0f) {
+        const float inv = 1.0f / sum_w;
+        for (int k = 0; k < top_k; ++k) out_w[k] *= inv;
+    }
+}
+
+} // namespace
+
+void rms_norm(const float* x, const float* weight, float* out,
+              int n_rows, int dim, float eps, float weight_scale, cudaStream_t stream) {
+    if (n_rows <= 0 || dim <= 0) return;
+    int threads = 256;
+    if (dim <= 64) threads = 64;
+    else if (dim <= 128) threads = 128;
+    kernel_rms_norm<<<n_rows, threads, 0, stream>>>(x, weight, out, n_rows, dim, eps, weight_scale);
+}
+
+void layer_norm(const float* x, const float* weight, const float* bias, float* out,
+                int n_rows, int dim, float eps, cudaStream_t stream) {
+    if (n_rows <= 0 || dim <= 0) return;
+    int threads = (dim <= 128) ? 128 : 256;
+    kernel_layer_norm<<<n_rows, threads, 0, stream>>>(x, weight, bias, out, n_rows, dim, eps);
+}
+
+void add_f32(const float* a, const float* b, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_add<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(a, b, out, n);
+}
+
+void add_scaled_f32(const float* a, const float* b, float* out, float scale, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_add_scaled<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(a, b, out, scale, n);
+}
+
+void scale_f32(const float* x, float* out, float scale, const float* d_scale, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_scale<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x, out, scale, d_scale, n);
+}
+
+void mul_f32(const float* a, const float* b, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_mul<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(a, b, out, n);
+}
+
+void clamp_f32(const float* x, float* out, float lo, float hi, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_clamp<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x, out, lo, hi, n);
+}
+
+void geglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_geglu<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(gate, up, out, n);
+}
+
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_swiglu<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(gate, up, out, n);
+}
+
+void gelu_tanh_f32(const float* x, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_gelu_tanh<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x, out, n);
+}
+
+void silu_f32(const float* x, float* out, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_silu<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x, out, n);
+}
+
+void softcap_f32(float* x, float cap, int64_t n, cudaStream_t stream) {
+    if (n <= 0 || cap <= 0.0f) return;
+    kernel_softcap<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x, cap, n);
+}
+
+void rope_inplace(float* x, const int32_t* d_pos, const float* rope_freqs,
+                  int n_tokens, int n_heads, int head_dim, int rope_dim,
+                  float freq_base, bool neox, int dim_offset, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_heads <= 0) return;
+    dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>(n_heads));
+    const int half = rope_dim >> 1;
+    const int threads = std::min(256, std::max(32, ((half + 31) / 32) * 32));
+    kernel_rope<<<grid, threads, 0, stream>>>(
+        x, d_pos, rope_freqs, n_tokens, n_heads, head_dim, rope_dim, freq_base, neox, dim_offset);
+}
+
+void ple_combine_and_transpose(const float* ple_proj, const float* ple_tok, float* ple_out,
+                               int n_tokens, int n_layers, int d_ple, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_layers <= 0) return;
+    dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>(n_layers));
+    kernel_ple_combine_transpose<<<grid, 256, 0, stream>>>(
+        ple_proj, ple_tok, ple_out, n_tokens, n_layers, d_ple);
+}
+
+void concat_last_dim(const float* a, int d1, const float* b, int d2,
+                     float* dst, int n_rows, cudaStream_t stream) {
+    if (n_rows <= 0) return;
+    kernel_concat_last_dim<<<n_rows, 256, 0, stream>>>(a, d1, b, d2, dst, n_rows);
+}
+
+int32_t sample_token_gpu(const float* d_logits,
+                         int vocab_size,
+                         const SampleParams& params,
+                         const std::vector<int32_t>& recent_tokens,
+                         void* d_scratch,
+                         size_t scratch_bytes,
+                         cudaStream_t stream) {
+    // Fast GPU argmax when greedy (temperature <= 0 and no repeat penalty)
+    if (params.temperature <= 1e-5f && params.repeat_penalty <= 1.0f &&
+        d_scratch && scratch_bytes >= 256 * (sizeof(float) + sizeof(int32_t)) + sizeof(int32_t)) {
+        constexpr int NBLK = 128;
+        float* b_vals = static_cast<float*>(d_scratch);
+        int32_t* b_idxs = reinterpret_cast<int32_t*>(b_vals + NBLK);
+        int32_t* out_id = b_idxs + NBLK;
+
+        kernel_argmax_stage1<<<NBLK, 256, 0, stream>>>(d_logits, b_vals, b_idxs, vocab_size);
+        kernel_argmax_stage2<<<1, 256, 0, stream>>>(b_vals, b_idxs, out_id, NBLK);
+        int32_t result = 0;
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(&result, out_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return result;
+    }
+
+    // Top-K / Top-P / Min-P / Repeat-penalty sampling
+    static thread_local std::vector<float> h_logits;
+    h_logits.resize(static_cast<size_t>(vocab_size));
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), d_logits,
+                                     static_cast<size_t>(vocab_size) * sizeof(float),
+                                     cudaMemcpyDeviceToHost, stream));
+    SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    if (params.repeat_penalty > 1.0f && !recent_tokens.empty()) {
+        for (int32_t tok : recent_tokens) {
+            if (tok >= 0 && tok < vocab_size) {
+                float& v = h_logits[static_cast<size_t>(tok)];
+                v = (v > 0.0f) ? (v / params.repeat_penalty) : (v * params.repeat_penalty);
+            }
+        }
+    }
+
+    if (params.temperature <= 1e-5f) {
+        auto it = std::max_element(h_logits.begin(), h_logits.end());
+        return static_cast<int32_t>(std::distance(h_logits.begin(), it));
+    }
+
+    const int k = std::clamp(params.top_k > 0 ? params.top_k : vocab_size, 1, vocab_size);
+    static thread_local std::vector<std::pair<float, int32_t>> cands;
+    cands.resize(static_cast<size_t>(vocab_size));
+    for (int i = 0; i < vocab_size; ++i) {
+        cands[static_cast<size_t>(i)] = {h_logits[static_cast<size_t>(i)], i};
+    }
+
+    if (k < vocab_size) {
+        std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        cands.resize(static_cast<size_t>(k));
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const float max_l = cands[0].first;
+    const float inv_t = 1.0f / params.temperature;
+    double sum = 0.0;
+    for (auto& c : cands) {
+        c.first = std::exp((c.first - max_l) * inv_t);
+        sum += c.first;
+    }
+    for (auto& c : cands) c.first = static_cast<float>(c.first / sum);
+
+    // Min-P filter
+    if (params.min_p > 0.0f) {
+        const float thresh = cands[0].first * params.min_p;
+        size_t keep = 1;
+        while (keep < cands.size() && cands[keep].first >= thresh) ++keep;
+        cands.resize(keep);
+    }
+
+    // Top-P nucleus filter
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        float cum = 0.0f;
+        size_t keep = 0;
+        while (keep < cands.size()) {
+            cum += cands[keep].first;
+            ++keep;
+            if (cum >= params.top_p) break;
+        }
+        cands.resize(std::max<size_t>(1, keep));
+    }
+
+    double renorm = 0.0;
+    for (const auto& c : cands) renorm += c.first;
+
+    static thread_local std::mt19937_64 rng(42);
+    static thread_local uint64_t last_seed = 42;
+    if (params.seed != last_seed) {
+        rng.seed(params.seed);
+        last_seed = params.seed;
+    }
+    std::uniform_real_distribution<double> dist(0.0, renorm);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (const auto& c : cands) {
+        acc += c.first;
+        if (acc >= r) return c.second;
+    }
+    return cands.back().second;
+}
+
+void moe_topk_softmax(const float* router_logits, int32_t* topk_indices, float* topk_weights,
+                      int n_tokens, int n_experts, int top_k, bool norm_weights, cudaStream_t stream) {
+    if (n_tokens <= 0) return;
+    kernel_moe_topk_softmax<<<n_tokens, 1, 0, stream>>>(
+        router_logits, topk_indices, topk_weights, n_tokens, n_experts, top_k, norm_weights);
+}
+
+} // namespace sonic::kernels
