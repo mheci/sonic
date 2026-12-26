@@ -1,0 +1,117 @@
+#pragma once
+
+#include "sonic/cuda_utils.h"
+#include "sonic/gguf.h"
+#include "sonic/kv_cache.h"
+#include "sonic/model.h"
+#include "sonic/types.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace sonic {
+
+// Gemma 4 Assistant Multi-Token Prediction (MTP) Speculative Drafter
+// 4 tiny layers (d=256, ffn=2048, heads=4, [SWA, SWA, SWA, Global]) sharing target KV cache!
+class Gemma4MtpDrafter {
+public:
+    Gemma4MtpDrafter() = default;
+    ~Gemma4MtpDrafter() { unload(); }
+
+    Status load(const std::string& mtp_gguf_path, const ModelConfig& target_cfg);
+    void unload();
+
+    bool is_loaded() const { return loaded_; }
+    size_t vram_bytes() const { return vram_bytes_; }
+
+    // Draft `n_draft` candidate tokens starting from `(seed_token, d_h_nextn_target)` at `pos`.
+    // Reads shared KV from target's `kv_cache` (layer 22 for SWA, layer 23 for Global).
+    Status draft_tokens(const ManagedTensor* target_tok_embd,
+                        int32_t seed_token,
+                        const float* d_h_nextn_target,
+                        const PagedKVCache& target_kv,
+                        int start_pos,
+                        int n_draft,
+                        cudaStream_t stream,
+                        std::vector<int32_t>& out_draft_tokens);
+
+    // Telemetry
+    void record_verification(int n_drafted, int n_accepted);
+    void reset_stats();
+    double acceptance_rate() const;
+    double estimated_speedup() const;
+    uint64_t total_drafted() const { return total_drafted_; }
+    uint64_t total_accepted() const { return total_accepted_; }
+
+private:
+    struct LayerWeights {
+        CudaBuffer attn_norm;
+        CudaBuffer wq;
+        CudaBuffer wo;
+        CudaBuffer attn_q_norm;
+        CudaBuffer post_attn_norm;
+        CudaBuffer ffn_norm;
+        CudaBuffer ffn_gate;
+        CudaBuffer ffn_up;
+        CudaBuffer ffn_down;
+        CudaBuffer post_ffw_norm;
+        CudaBuffer out_scale;
+
+        DType wq_dt = DType::BF16;
+        DType wo_dt = DType::BF16;
+        DType gate_dt = DType::BF16;
+        DType up_dt = DType::BF16;
+        DType down_dt = DType::BF16;
+    };
+
+    bool loaded_ = false;
+    size_t vram_bytes_ = 0;
+
+    int n_layers_ = 4;
+    int d_assist_ = 256;
+    int d_backbone_ = 2560;
+    int n_ff_ = 2048;
+    int n_heads_ = 4;
+    int n_vocab_ = 262144;
+    int head_dim_swa_ = 256;
+    int head_dim_global_ = 512;
+    float eps_ = 1e-6f;
+    float freq_base_swa_ = 10000.0f;
+    float freq_base_global_ = 1000000.0f;
+    std::vector<bool> is_swa_;
+    int target_swa_kv_layer_ = 22;
+    int target_global_kv_layer_ = 23;
+
+    CudaBuffer w_tok_embd_;
+    DType w_tok_embd_dt_ = DType::BF16;
+    CudaBuffer w_output_norm_;
+    CudaBuffer w_rope_freqs_;
+    CudaBuffer w_pre_proj_;
+    DType w_pre_proj_dt_ = DType::BF16;
+    CudaBuffer w_post_proj_;
+    DType w_post_proj_dt_ = DType::BF16;
+    std::vector<LayerWeights> layers_;
+
+    // Scratch buffers for recurrent single-step drafting
+    CudaBuffer d_tok_id_;
+    CudaBuffer d_pos_;
+    CudaBuffer d_x_target_;   // [2560]
+    CudaBuffer d_h_state_;    // [2560]
+    CudaBuffer d_xh_;         // [5120]
+    CudaBuffer d_hidden_;     // [256]
+    CudaBuffer d_norm_;       // [256]
+    CudaBuffer d_q_;          // [2048]
+    CudaBuffer d_attn_out_;   // [2048]
+    CudaBuffer d_proj_;       // [256]
+    CudaBuffer d_ffn_gate_;   // [2048]
+    CudaBuffer d_ffn_up_;     // [2048]
+    CudaBuffer d_logits_;     // [262144]
+    CudaBuffer d_argmax_scratch_;
+
+    uint64_t total_drafted_ = 0;
+    uint64_t total_accepted_ = 0;
+    uint64_t total_steps_ = 0;
+};
+
+} // namespace sonic

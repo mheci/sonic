@@ -1,0 +1,598 @@
+#include "sonic/kv_cache.h"
+
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <unordered_map>
+
+namespace sonic {
+
+namespace {
+
+inline size_t align_up(size_t v, size_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+// Kernel: append K and V `[n_tokens, n_kv_heads, head_dim]` into 4 KiB-aligned Paged KV Cache
+// Supports F16, FP8_E4M3 (with per-head-token F32 absmax scale), and Q8_0 (per-32-elem scale).
+__global__ void kernel_append_kv_f16(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    const int32_t* __restrict__ page_table,
+    uint32_t* __restrict__ lru_stamps,
+    uint32_t* __restrict__ lru_clock,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int n_tokens,
+    int n_kv_heads,
+    int head_dim,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes) {
+    const int tok_idx = blockIdx.x;
+    const int h = blockIdx.y;
+    if (tok_idx >= n_tokens || h >= n_kv_heads) return;
+
+    const int base_pos = d_pos ? *d_pos : start_pos;
+    const int logical_pos = (base_pos + tok_idx) % max_tokens;
+    const int logical_page = logical_pos / page_tokens;
+    const int slot_in_page = logical_pos % page_tokens;
+    const int phys_page = page_table[logical_page];
+    if (phys_page < 0) return;
+
+    if (threadIdx.x == 0 && h == 0) {
+        lru_stamps[phys_page] = atomicAdd(lru_clock, 1u) + 1u;
+    }
+
+    const size_t in_base = (static_cast<size_t>(tok_idx) * n_kv_heads + h) * head_dim;
+    const size_t page_off = static_cast<size_t>(phys_page) * page_bytes;
+    __half* k_dst = reinterpret_cast<__half*>(k_pool + page_off) +
+                    (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * head_dim;
+    __half* v_dst = reinterpret_cast<__half*>(v_pool + page_off) +
+                    (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * head_dim;
+
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        k_dst[d] = __float2half(k_in[in_base + d]);
+        v_dst[d] = __float2half(v_in[in_base + d]);
+    }
+}
+
+__global__ void kernel_append_kv_fp8(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const int32_t* __restrict__ page_table,
+    uint32_t* __restrict__ lru_stamps,
+    uint32_t* __restrict__ lru_clock,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int n_tokens,
+    int n_kv_heads,
+    int head_dim,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes) {
+    const int tok_idx = blockIdx.x;
+    const int h = blockIdx.y;
+    if (tok_idx >= n_tokens || h >= n_kv_heads) return;
+
+    const int base_pos = d_pos ? *d_pos : start_pos;
+    const int logical_pos = (base_pos + tok_idx) % max_tokens;
+    const int logical_page = logical_pos / page_tokens;
+    const int slot_in_page = logical_pos % page_tokens;
+    const int phys_page = page_table[logical_page];
+    if (phys_page < 0) return;
+
+    if (threadIdx.x == 0 && h == 0) {
+        lru_stamps[phys_page] = atomicAdd(lru_clock, 1u) + 1u;
+    }
+
+    const size_t in_base = (static_cast<size_t>(tok_idx) * n_kv_heads + h) * head_dim;
+    const size_t page_off = static_cast<size_t>(phys_page) * page_bytes;
+    __nv_fp8_e4m3* k_dst = reinterpret_cast<__nv_fp8_e4m3*>(k_pool + page_off) +
+                           (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * head_dim;
+    __nv_fp8_e4m3* v_dst = reinterpret_cast<__nv_fp8_e4m3*>(v_pool + page_off) +
+                           (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * head_dim;
+
+    // Per-32-element sub-block absmax scaling for high-accuracy FP8_E4M3 (max=448.0f)
+    const int n_blocks = head_dim / 32;
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x / 32;
+
+    for (int b = warp_id; b < n_blocks; b += n_warps) {
+        const int d = b * 32 + lane;
+        const float kv = k_in[in_base + d];
+        const float vv = v_in[in_base + d];
+        float mk = fabsf(kv);
+        float mv = fabsf(vv);
+        for (int off = 16; off > 0; off >>= 1) {
+            mk = fmaxf(mk, __shfl_xor_sync(0xFFFFFFFFu, mk, off));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, off));
+        }
+        const float k_sc = (mk > 1e-8f) ? (mk / 448.0f) : 1.0f;
+        const float v_sc = (mv > 1e-8f) ? (mv / 448.0f) : 1.0f;
+        const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + h) * n_blocks + b;
+        if (lane == 0) {
+            k_scales[sc_idx] = k_sc;
+            v_scales[sc_idx] = v_sc;
+        }
+        k_dst[d] = __nv_fp8_e4m3(kv / k_sc);
+        v_dst[d] = __nv_fp8_e4m3(vv / v_sc);
+    }
+}
+
+__global__ void kernel_append_kv_q8(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const int32_t* __restrict__ page_table,
+    uint32_t* __restrict__ lru_stamps,
+    uint32_t* __restrict__ lru_clock,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int n_tokens,
+    int n_kv_heads,
+    int head_dim,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes) {
+    const int tok_idx = blockIdx.x;
+    const int h = blockIdx.y;
+    if (tok_idx >= n_tokens || h >= n_kv_heads) return;
+
+    const int base_pos = d_pos ? *d_pos : start_pos;
+    const int logical_pos = (base_pos + tok_idx) % max_tokens;
+    const int logical_page = logical_pos / page_tokens;
+    const int slot_in_page = logical_pos % page_tokens;
+    const int phys_page = page_table[logical_page];
+    if (phys_page < 0) return;
+
+    if (threadIdx.x == 0 && h == 0) {
+        lru_stamps[phys_page] = atomicAdd(lru_clock, 1u) + 1u;
+    }
+
+    const size_t in_base = (static_cast<size_t>(tok_idx) * n_kv_heads + h) * head_dim;
+    const size_t page_off = static_cast<size_t>(phys_page) * page_bytes;
+    int8_t* k_dst = reinterpret_cast<int8_t*>(k_pool + page_off) +
+                    (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * head_dim;
+    int8_t* v_dst = reinterpret_cast<int8_t*>(v_pool + page_off) +
+                    (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * head_dim;
+
+    // One warp per 32-element Q8_0 sub-block
+    const int n_blocks = head_dim / 32;
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x / 32;
+
+    for (int b = warp_id; b < n_blocks; b += n_warps) {
+        const int d = b * 32 + lane;
+        const float kv = k_in[in_base + d];
+        const float vv = v_in[in_base + d];
+        float mk = fabsf(kv);
+        float mv = fabsf(vv);
+        for (int off = 16; off > 0; off >>= 1) {
+            mk = fmaxf(mk, __shfl_xor_sync(0xFFFFFFFFu, mk, off));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, off));
+        }
+        const float k_sc = (mk > 1e-8f) ? (mk / 127.0f) : 1.0f;
+        const float v_sc = (mv > 1e-8f) ? (mv / 127.0f) : 1.0f;
+        const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + h) * n_blocks + b;
+        if (lane == 0) {
+            k_scales[sc_idx] = k_sc;
+            v_scales[sc_idx] = v_sc;
+        }
+        k_dst[d] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kv / k_sc, -127.0f), 127.0f)));
+        v_dst[d] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(vv / v_sc, -127.0f), 127.0f)));
+    }
+}
+
+uint64_t fnv1a_tokens(const std::vector<int32_t>& tokens) {
+    uint64_t h = 14695981039346656037ULL;
+    for (int32_t t : tokens) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(t));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+} // namespace
+
+Status PagedKVCache::init(const KVCacheConfig& cfg) {
+    free();
+    cfg_ = cfg;
+    if (cfg_.page_tokens <= 0) cfg_.page_tokens = 16;
+
+    layer_meta_.resize(cfg_.n_layers);
+
+    std::unordered_map<int, int> owner_to_phys;
+
+    for (int il = 0; il < cfg_.n_layers; ++il) {
+        const bool is_swa = (il < static_cast<int>(cfg_.is_swa.size())) ? cfg_.is_swa[il] : false;
+        int src_layer = il;
+        if (il < static_cast<int>(cfg_.kv_source.size()) && cfg_.kv_source[il] >= 0) {
+            src_layer = cfg_.kv_source[il];
+        }
+
+        if (src_layer == il) {
+            PhysicalLayerPool pool;
+            pool.owner_layer = il;
+            pool.is_swa = is_swa;
+            pool.head_dim = is_swa ? cfg_.head_dim_swa : cfg_.head_dim_global;
+
+            if (is_swa && cfg_.swa_window > 0 && cfg_.swa_window < cfg_.max_context) {
+                // Ring buffer large enough for sliding window + prefill/speculative slack
+                const int ring = align_up(static_cast<size_t>(cfg_.swa_window + 128),
+                                          static_cast<size_t>(cfg_.page_tokens));
+                pool.max_tokens = std::min(cfg_.max_context, static_cast<int>(ring));
+            } else {
+                pool.max_tokens = static_cast<int>(align_up(static_cast<size_t>(cfg_.max_context),
+                                                            static_cast<size_t>(cfg_.page_tokens)));
+            }
+            pool.max_pages = (pool.max_tokens + cfg_.page_tokens - 1) / cfg_.page_tokens;
+
+            const size_t elem_bytes = (cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) ? 1 : 2;
+            const size_t raw_page = static_cast<size_t>(cfg_.page_tokens) * cfg_.n_kv_heads * pool.head_dim * elem_bytes;
+            pool.page_bytes = align_up(raw_page, PAGE_ALIGN);
+
+            const size_t pool_bytes = static_cast<size_t>(pool.max_pages) * pool.page_bytes;
+            pool.k_pool.allocate(pool_bytes);
+            pool.v_pool.allocate(pool_bytes);
+            pool.k_pool.zero();
+            pool.v_pool.zero();
+            total_vram_bytes_ += pool_bytes * 2;
+
+            if (cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) {
+                pool.scale_elems_per_page = static_cast<size_t>(cfg_.page_tokens) * cfg_.n_kv_heads * (pool.head_dim / 32);
+            }
+            if (pool.scale_elems_per_page > 0) {
+                const size_t sc_bytes = static_cast<size_t>(pool.max_pages) * pool.scale_elems_per_page * sizeof(float);
+                pool.k_scales.allocate(sc_bytes);
+                pool.v_scales.allocate(sc_bytes);
+                pool.k_scales.zero();
+                pool.v_scales.zero();
+                total_vram_bytes_ += sc_bytes * 2;
+            }
+
+            // Initialize GPU-side PureLRU page table (direct 1:1 mapping for VRAM-resident pages)
+            pool.h_page_table.resize(pool.max_pages);
+            for (int p = 0; p < pool.max_pages; ++p) pool.h_page_table[p] = p;
+            pool.d_page_table.allocate(static_cast<size_t>(pool.max_pages) * sizeof(int32_t));
+            SONIC_CUDA_CHECK(cudaMemcpy(pool.d_page_table.data(), pool.h_page_table.data(),
+                                        static_cast<size_t>(pool.max_pages) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice));
+            pool.d_lru_stamps.allocate(static_cast<size_t>(pool.max_pages) * sizeof(uint32_t));
+            pool.d_lru_stamps.zero();
+
+            total_pages_vram_ += static_cast<uint32_t>(pool.max_pages);
+
+            int pidx = static_cast<int>(phys_layers_.size());
+            owner_to_phys[il] = pidx;
+            phys_layers_.push_back(std::move(pool));
+        }
+    }
+
+    // Bind logical layers (including shared KV layers 24..41!) to physical pools
+    for (int il = 0; il < cfg_.n_layers; ++il) {
+        int src_layer = il;
+        if (il < static_cast<int>(cfg_.kv_source.size()) && cfg_.kv_source[il] >= 0) {
+            src_layer = cfg_.kv_source[il];
+        }
+        auto it = owner_to_phys.find(src_layer);
+        if (it == owner_to_phys.end()) {
+            return Status::Error(1, "Invalid kv_source mapping for layer " + std::to_string(il));
+        }
+        const auto& pool = phys_layers_[it->second];
+        layer_meta_[il].physical_layer = it->second;
+        layer_meta_[il].is_swa = pool.is_swa;
+        layer_meta_[il].head_dim = pool.head_dim;
+        layer_meta_[il].max_tokens = pool.max_tokens;
+        layer_meta_[il].max_pages = pool.max_pages;
+        layer_meta_[il].page_bytes_k = pool.page_bytes;
+    }
+
+    d_seq_len_.allocate(sizeof(int));
+    d_seq_len_.zero();
+    d_lru_clock_.allocate(sizeof(uint32_t));
+    d_lru_clock_.zero();
+    seq_len_ = 0;
+    return Status::Ok();
+}
+
+void PagedKVCache::free() {
+    phys_layers_.clear();
+    layer_meta_.clear();
+    d_seq_len_.free();
+    d_lru_clock_.free();
+    cached_tokens_.clear();
+    seq_len_ = 0;
+    prefix_hash_ = 0;
+    total_vram_bytes_ = 0;
+    total_pages_vram_ = 0;
+    total_pages_ram_ = 0;
+    total_pages_nvme_ = 0;
+}
+
+void PagedKVCache::clear() {
+    seq_len_ = 0;
+    cached_tokens_.clear();
+    prefix_hash_ = 0;
+    if (d_seq_len_) d_seq_len_.zero();
+}
+
+void PagedKVCache::truncate(int new_seq_len, cudaStream_t stream) {
+    new_seq_len = std::max(0, std::min(new_seq_len, seq_len_));
+    set_seq_len(new_seq_len, stream);
+    if (static_cast<int>(cached_tokens_.size()) > new_seq_len) {
+        cached_tokens_.resize(static_cast<size_t>(new_seq_len));
+        prefix_hash_ = fnv1a_tokens(cached_tokens_);
+    }
+}
+
+void PagedKVCache::set_seq_len(int seq_len, cudaStream_t stream) {
+    seq_len_ = seq_len;
+    if (d_seq_len_) {
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_seq_len_.data(), &seq_len_, sizeof(int),
+                                         cudaMemcpyHostToDevice, stream));
+    }
+}
+
+bool PagedKVCache::layer_owns_kv(int layer) const {
+    if (layer < 0 || layer >= static_cast<int>(layer_meta_.size())) return false;
+    return phys_layers_[layer_meta_[layer].physical_layer].owner_layer == layer;
+}
+
+Status PagedKVCache::ensure_positions(int start_pos, int n_tokens, cudaStream_t /*stream*/) {
+    if (start_pos + n_tokens > cfg_.max_context) {
+        return Status::Error(2, "KV cache max_context exceeded");
+    }
+    return Status::Ok();
+}
+
+void PagedKVCache::append_kv(int layer,
+                             const float* d_k,
+                             const float* d_v,
+                             int start_pos,
+                             int n_tokens,
+                             cudaStream_t stream) {
+    if (!layer_owns_kv(layer) || n_tokens <= 0) return;
+    auto& pool = phys_layers_[layer_meta_[layer].physical_layer];
+
+    dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>(cfg_.n_kv_heads));
+    if (cfg_.dtype == KVCacheDType::F16 || cfg_.dtype == KVCacheDType::BF16) {
+        const int threads = std::min(256, pool.head_dim);
+        kernel_append_kv_f16<<<grid, threads, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            start_pos, nullptr, n_tokens, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::FP8_E4M3) {
+        const int threads = 256;
+        kernel_append_kv_fp8<<<grid, threads, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            start_pos, nullptr, n_tokens, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::Q8_0) {
+        const int threads = 256; // 8 warps
+        kernel_append_kv_q8<<<grid, threads, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            start_pos, nullptr, n_tokens, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    }
+}
+
+void PagedKVCache::append_kv_single_gpu(int layer,
+                                        const float* d_k,
+                                        const float* d_v,
+                                        const int32_t* d_pos,
+                                        cudaStream_t stream) {
+    if (!layer_owns_kv(layer)) return;
+    auto& pool = phys_layers_[layer_meta_[layer].physical_layer];
+
+    dim3 grid(1u, static_cast<unsigned>(cfg_.n_kv_heads));
+    if (cfg_.dtype == KVCacheDType::F16 || cfg_.dtype == KVCacheDType::BF16) {
+        const int threads = std::min(256, pool.head_dim);
+        kernel_append_kv_f16<<<grid, threads, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            0, d_pos, 1, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::FP8_E4M3) {
+        kernel_append_kv_fp8<<<grid, 256, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            0, d_pos, 1, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::Q8_0) {
+        kernel_append_kv_q8<<<grid, 256, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            0, d_pos, 1, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    }
+}
+
+void* PagedKVCache::k_pool_ptr(int layer) const {
+    return phys_layers_[layer_meta_[layer].physical_layer].k_pool.data();
+}
+
+void* PagedKVCache::v_pool_ptr(int layer) const {
+    return phys_layers_[layer_meta_[layer].physical_layer].v_pool.data();
+}
+
+float* PagedKVCache::k_scale_pool_ptr(int layer) const {
+    return phys_layers_[layer_meta_[layer].physical_layer].k_scales.as<float>();
+}
+
+float* PagedKVCache::v_scale_pool_ptr(int layer) const {
+    return phys_layers_[layer_meta_[layer].physical_layer].v_scales.as<float>();
+}
+
+int32_t* PagedKVCache::d_page_table(int layer) const {
+    return phys_layers_[layer_meta_[layer].physical_layer].d_page_table.as<int32_t>();
+}
+
+uint32_t* PagedKVCache::d_lru_stamps(int layer) const {
+    return phys_layers_[layer_meta_[layer].physical_layer].d_lru_stamps.as<uint32_t>();
+}
+
+int PagedKVCache::match_prefix(const std::vector<int32_t>& tokens) const {
+    if (seq_len_ <= 0 || cached_tokens_.empty()) return 0;
+    const int limit = std::min<int>({seq_len_,
+                                     static_cast<int>(cached_tokens_.size()),
+                                     static_cast<int>(tokens.size())});
+    int matched = 0;
+    while (matched < limit && cached_tokens_[matched] == tokens[matched]) {
+        ++matched;
+    }
+    // Always keep at least 1 token to run through forward pass so logits are fresh
+    if (matched == static_cast<int>(tokens.size()) && matched > 0) {
+        --matched;
+    }
+    return matched;
+}
+
+void PagedKVCache::record_prefix_tokens(const std::vector<int32_t>& tokens) {
+    cached_tokens_ = tokens;
+    prefix_hash_ = fnv1a_tokens(cached_tokens_);
+}
+
+namespace {
+struct KVFileHeader {
+    uint32_t magic = 0x564B4E53u; // "SNKV"
+    uint32_t version = 1;
+    uint32_t n_phys_layers = 0;
+    uint32_t dtype = 0;
+    int32_t  seq_len = 0;
+    uint32_t n_tokens = 0;
+    uint64_t prefix_hash = 0;
+};
+} // namespace
+
+Status PagedKVCache::save_to_nvme(const std::string& path, const std::vector<int32_t>& tokens) const {
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return Status::Error(1, "Failed to open KV save file: " + path);
+
+    KVFileHeader hdr;
+    hdr.n_phys_layers = static_cast<uint32_t>(phys_layers_.size());
+    hdr.dtype = static_cast<uint32_t>(cfg_.dtype);
+    hdr.seq_len = seq_len_;
+    hdr.n_tokens = static_cast<uint32_t>(tokens.size());
+    hdr.prefix_hash = fnv1a_tokens(tokens);
+
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    if (!tokens.empty()) {
+        ofs.write(reinterpret_cast<const char*>(tokens.data()),
+                  static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)));
+    }
+
+    std::vector<uint8_t> host_buf;
+    for (const auto& pool : phys_layers_) {
+        const int active_tokens = std::min(seq_len_, pool.max_tokens);
+        const int active_pages = (active_tokens + cfg_.page_tokens - 1) / cfg_.page_tokens;
+        const size_t bytes = static_cast<size_t>(active_pages) * pool.page_bytes;
+        uint64_t b64 = bytes;
+        ofs.write(reinterpret_cast<const char*>(&b64), sizeof(b64));
+        if (bytes > 0) {
+            host_buf.resize(bytes);
+            SONIC_CUDA_CHECK(cudaMemcpy(host_buf.data(), pool.k_pool.data(), bytes, cudaMemcpyDeviceToHost));
+            ofs.write(reinterpret_cast<const char*>(host_buf.data()), static_cast<std::streamsize>(bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(host_buf.data(), pool.v_pool.data(), bytes, cudaMemcpyDeviceToHost));
+            ofs.write(reinterpret_cast<const char*>(host_buf.data()), static_cast<std::streamsize>(bytes));
+        }
+        uint64_t sc_bytes = static_cast<size_t>(active_pages) * pool.scale_elems_per_page * sizeof(float);
+        ofs.write(reinterpret_cast<const char*>(&sc_bytes), sizeof(sc_bytes));
+        if (sc_bytes > 0) {
+            host_buf.resize(static_cast<size_t>(sc_bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(host_buf.data(), pool.k_scales.data(), static_cast<size_t>(sc_bytes), cudaMemcpyDeviceToHost));
+            ofs.write(reinterpret_cast<const char*>(host_buf.data()), static_cast<std::streamsize>(sc_bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(host_buf.data(), pool.v_scales.data(), static_cast<size_t>(sc_bytes), cudaMemcpyDeviceToHost));
+            ofs.write(reinterpret_cast<const char*>(host_buf.data()), static_cast<std::streamsize>(sc_bytes));
+        }
+    }
+    return ofs ? Status::Ok() : Status::Error(2, "Failed writing KV file: " + path);
+}
+
+Status PagedKVCache::load_from_nvme(const std::string& path, std::vector<int32_t>& out_tokens) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return Status::Error(1, "Failed to open KV file: " + path);
+
+    KVFileHeader hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs || hdr.magic != 0x564B4E53u) {
+        return Status::Error(2, "Invalid KV file header");
+    }
+    if (hdr.n_phys_layers != phys_layers_.size() || hdr.dtype != static_cast<uint32_t>(cfg_.dtype)) {
+        return Status::Error(3, "KV file incompatible with current model/dtype");
+    }
+    if (hdr.seq_len > cfg_.max_context) {
+        return Status::Error(4, "KV file seq_len exceeds current max_context");
+    }
+
+    out_tokens.resize(hdr.n_tokens);
+    if (hdr.n_tokens > 0) {
+        ifs.read(reinterpret_cast<char*>(out_tokens.data()),
+                 static_cast<std::streamsize>(hdr.n_tokens * sizeof(int32_t)));
+    }
+
+    std::vector<uint8_t> host_buf;
+    for (auto& pool : phys_layers_) {
+        uint64_t bytes = 0;
+        ifs.read(reinterpret_cast<char*>(&bytes), sizeof(bytes));
+        if (bytes > pool.k_pool.size()) return Status::Error(5, "KV page data exceeds pool");
+        if (bytes > 0) {
+            host_buf.resize(static_cast<size_t>(bytes));
+            ifs.read(reinterpret_cast<char*>(host_buf.data()), static_cast<std::streamsize>(bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(pool.k_pool.data(), host_buf.data(), static_cast<size_t>(bytes), cudaMemcpyHostToDevice));
+            ifs.read(reinterpret_cast<char*>(host_buf.data()), static_cast<std::streamsize>(bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(pool.v_pool.data(), host_buf.data(), static_cast<size_t>(bytes), cudaMemcpyHostToDevice));
+        }
+        uint64_t sc_bytes = 0;
+        ifs.read(reinterpret_cast<char*>(&sc_bytes), sizeof(sc_bytes));
+        if (sc_bytes > pool.k_scales.size()) return Status::Error(6, "KV scale data exceeds pool");
+        if (sc_bytes > 0) {
+            host_buf.resize(static_cast<size_t>(sc_bytes));
+            ifs.read(reinterpret_cast<char*>(host_buf.data()), static_cast<std::streamsize>(sc_bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(pool.k_scales.data(), host_buf.data(), static_cast<size_t>(sc_bytes), cudaMemcpyHostToDevice));
+            ifs.read(reinterpret_cast<char*>(host_buf.data()), static_cast<std::streamsize>(sc_bytes));
+            SONIC_CUDA_CHECK(cudaMemcpy(pool.v_scales.data(), host_buf.data(), static_cast<size_t>(sc_bytes), cudaMemcpyHostToDevice));
+        }
+    }
+
+    set_seq_len(hdr.seq_len);
+    cached_tokens_ = out_tokens;
+    prefix_hash_ = hdr.prefix_hash;
+    return ifs ? Status::Ok() : Status::Error(7, "Truncated KV file");
+}
+
+} // namespace sonic
