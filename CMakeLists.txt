@@ -22,10 +22,10 @@ set(SONIC_CUDA_FLAGS
 )
 
 if(MSVC)
-    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/O2 /W3 /EHsc /bigobj /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN>)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/O2;/W3;/EHsc;/bigobj;/utf-8;/DNOMINMAX;/DWIN32_LEAN_AND_MEAN>")
     list(APPEND SONIC_CUDA_FLAGS -Xcompiler=/O2,/EHsc,/utf-8,/DNOMINMAX,/DWIN32_LEAN_AND_MEAN)
 else()
-    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -march=native>)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-O3;-Wall;-Wextra;-march=native>")
     list(APPEND SONIC_CUDA_FLAGS -O3 -Xcompiler=-O3,-fPIC)
 endif()
 
@@ -41,7 +41,7 @@ if(SONIC_ENGINE_SOURCES)
     target_compile_options(sonic_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${SONIC_CUDA_FLAGS}>)
     target_link_libraries(sonic_core PUBLIC CUDA::cudart CUDA::cublas Threads::Threads)
     if(WIN32)
-        target_link_libraries(sonic_core PUBLIC ws2_32)
+        target_link_libraries(sonic_core PUBLIC ws2_32 windowscodecs ole32)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/cli/sonic_server.cpp")
