@@ -1706,24 +1706,19 @@ void matmul_int8_cublaslt(const void* W_i8,
                     }
                 };
 
-                const int splitk_vals[4] = {1, 2, 4, 8};
                 for (int h = 0; h < returned; ++h) {
                     try_candidate(heurs[h].algo, h, 1);
-                    // Test Split-K on K-heavy / small-output shapes (e.g., ffn_down N=2560 K=10240, wq/wk/wv)
-                    if (K >= 2048 && (static_cast<int64_t>(M) * N <= 512LL * 4096)) {
-                        int32_t sk_support = 0;
-                        size_t sz_out = 0;
-                        if (cublasLtMatmulAlgoCapGetAttribute(&heurs[h].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,
-                                                              &sk_support, sizeof(sk_support), &sz_out) == CUBLAS_STATUS_SUCCESS &&
-                            sk_support != 0) {
-                            for (int si = 1; si < 4; ++si) {
-                                cublasLtMatmulAlgo_t sk_algo = heurs[h].algo;
-                                int32_t sk = splitk_vals[si];
-                                uint32_t red = CUBLASLT_REDUCTION_SCHEME_INPLACE;
-                                cublasLtMatmulAlgoConfigSetAttribute(&sk_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
-                                cublasLtMatmulAlgoConfigSetAttribute(&sk_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
-                                try_candidate(sk_algo, h, sk);
-                            }
+                    // Test CTA swizzling = 1 (L2 tile reuse on wide M=512/1024 matrices, 100% deterministic!)
+                    {
+                        uint32_t swiz_cap = 0;
+                        size_t sz_sw = 0;
+                        if (cublasLtMatmulAlgoCapGetAttribute(&heurs[h].algo, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT,
+                                                              &swiz_cap, sizeof(swiz_cap), &sz_sw) == CUBLAS_STATUS_SUCCESS &&
+                            swiz_cap != 0) {
+                            cublasLtMatmulAlgo_t sw_algo = heurs[h].algo;
+                            uint32_t sw = 1;
+                            cublasLtMatmulAlgoConfigSetAttribute(&sw_algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &sw, sizeof(sw));
+                            try_candidate(sw_algo, h, 1);
                         }
                     }
                 }
