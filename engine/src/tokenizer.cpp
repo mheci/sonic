@@ -238,6 +238,32 @@ struct WordBpeCache {
     }
 };
 
+std::string strip_thinking_blocks(std::string_view text) {
+    std::string s(text);
+    // Strip Gemma 4 <|channel>thought...<channel|> and generic <think>...</think> blocks from history
+    const std::pair<std::string_view, std::string_view> tags[] = {
+        {"<|channel>thought", "<channel|>"},
+        {"<|thought>", "<thought|>"},
+        {"<think>", "</think>"},
+    };
+    for (const auto& [open_tag, close_tag] : tags) {
+        size_t start = 0;
+        while ((start = s.find(open_tag, start)) != std::string::npos) {
+            size_t end = s.find(close_tag, start + open_tag.size());
+            if (end == std::string::npos) {
+                s.erase(start);
+                break;
+            }
+            size_t erase_end = end + close_tag.size();
+            while (erase_end < s.size() && (s[erase_end] == '\n' || s[erase_end] == '\r')) {
+                ++erase_end;
+            }
+            s.erase(start, erase_end - start);
+        }
+    }
+    return s;
+}
+
 } // namespace
 
 Status Tokenizer::load_from_gguf(const GGUFFile& gguf) {
@@ -979,7 +1005,7 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
             out += "<|turn>" + role + "\n";
             for (int k = 0; k < m.num_images; ++k) out += "<|image|>";
             for (int k = 0; k < m.num_audios; ++k) out += "<|audio|>";
-            out += m.content;
+            out += (role == "model") ? strip_thinking_blocks(m.content) : m.content;
             out += "<turn|>\n";
         }
         if (add_generation_prompt) {

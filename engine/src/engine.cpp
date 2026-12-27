@@ -1158,15 +1158,16 @@ Status SonicEngine::generate(const GenerateRequest& req,
             if (!suf_branches.empty()) {
                 const auto& b0 = suf_branches[0];
                 const int b0_len = static_cast<int>(b0.tokens.size());
+                const bool long_ctx = (cur_pos >= 16384);
                 const bool high_conf_suffix =
-                    (b0.match_len >= 6 && b0_len >= 5) ||
-                    (b0.match_len >= 4 && (!b0.from_prompt || last_suffix_streak >= 4) && b0_len >= 6) ||
+                    (b0.match_len >= (long_ctx ? 10 : 6) && b0_len >= 5) ||
+                    (b0.match_len >= 4 && (!b0.from_prompt || (!long_ctx && last_suffix_streak >= 4)) && b0_len >= 6) ||
                     (b0.match_len == 3 && !b0.from_prompt && b0_len >= 8) ||
                     (!use_mtp && b0.match_len >= 3 && b0_len >= 3);
 
                 if (high_conf_suffix) {
-                    // Pure CPU Multi-Branch Suffix-Trie (0.003 ms draft! M=32 on long spans, M=16 otherwise!)
-                    target_m = (hybrid_max_m > 16 && b0_len >= 14 && rem_toks >= 18)
+                    // Pure CPU Multi-Branch Suffix-Trie (0.003 ms draft! Keep M=16 at >=16K so 128K KV is read once!)
+                    target_m = (!long_ctx && hybrid_max_m > 16 && b0_len >= 14 && rem_toks >= 18)
                         ? hybrid_max_m
                         : tcfg.target_m;
                     int n_comp_alt = 0;

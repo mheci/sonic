@@ -26,9 +26,18 @@ const char* tier_str(sonic::MemoryTierMode m) {
     }
 }
 
+sonic::MemoryTierMode parse_tier_bench(const std::string& s) {
+    if (s == "gpu_only" || s == "GPU_ONLY") return sonic::MemoryTierMode::GPU_ONLY;
+    if (s == "gpu_ram" || s == "GPU_RAM") return sonic::MemoryTierMode::GPU_RAM;
+    if (s == "gpu_nvme" || s == "GPU_NVME") return sonic::MemoryTierMode::GPU_NVME;
+    if (s == "gpu_ram_nvme" || s == "GPU_RAM_NVME") return sonic::MemoryTierMode::GPU_RAM_NVME;
+    return sonic::MemoryTierMode::AUTO;
+}
+
 sonic::KVCacheDType parse_kv_dtype(const std::string& s) {
-    if (s == "fp8" || s == "FP8") return sonic::KVCacheDType::FP8_E4M3;
-    if (s == "q8" || s == "Q8") return sonic::KVCacheDType::Q8_0;
+    if (s == "fp8" || s == "FP8" || s == "fp8_e4m3") return sonic::KVCacheDType::FP8_E4M3;
+    if (s == "q8" || s == "Q8" || s == "q8_0") return sonic::KVCacheDType::Q8_0;
+    if (s == "q4" || s == "Q4" || s == "q4_0") return sonic::KVCacheDType::Q4_0;
     return sonic::KVCacheDType::F16;
 }
 
@@ -42,11 +51,15 @@ int main(int argc, char** argv) {
     std::string audio_path;
     std::string json_out;
     sonic::KVCacheDType kv_dtype = sonic::KVCacheDType::F16;
+    sonic::MemoryTierMode tier_mode = sonic::MemoryTierMode::GPU_RAM;
     int max_ctx = 4352;
     bool quick = false;
     bool all_tiers = true;
     bool run_profile = false;
     bool lm_head_q4 = false;
+    bool bench_128k = false;
+    int gen_tokens_128k = 64;
+    std::vector<int> depths_128k = {0, 16384, 32768, 65536, 120000};
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -61,16 +74,36 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') json_out = argv[++i];
             else json_out = "-";
         }
+        else if (a == "--tier") tier_mode = parse_tier_bench(next());
         else if (a == "--kv-dtype") kv_dtype = parse_kv_dtype(next());
         else if (a == "--lm-head-q4") lm_head_q4 = true;
         else if (a == "--ctx") max_ctx = std::stoi(next());
         else if (a == "--quick") quick = true;
         else if (a == "--no-tiers") all_tiers = false;
         else if (a == "--profile") run_profile = true;
+        else if (a == "--bench-128k") {
+            bench_128k = true;
+            if (max_ctx < 131072) max_ctx = 131072;
+        }
+        else if (a == "--gen-tokens") gen_tokens_128k = std::stoi(next());
+        else if (a == "--depths") {
+            depths_128k.clear();
+            std::string ds = next();
+            size_t pos = 0;
+            while (pos < ds.size()) {
+                size_t comma = ds.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? ds.substr(pos) : ds.substr(pos, comma - pos);
+                if (!tok.empty()) depths_128k.push_back(std::stoi(tok));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: sonic-bench --model <gguf> [--mmproj <gguf>] [--mtp <gguf>] "
-                        "[--image <path>] [--audio <path>] [--kv-dtype f16|fp8|q8] "
-                        "[--ctx 4352] [--quick] [--no-tiers] [--profile] [--json-out <file>] [--json [file|-]]\n");
+                        "[--image <path>] [--audio <path>] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
+                        "[--kv-dtype f16|fp8|q8] [--ctx 4352] [--quick] [--no-tiers] [--profile] "
+                        "[--bench-128k] [--depths 0,16384,32768,65536,120000] [--gen-tokens 64] "
+                        "[--json-out <file>] [--json [file|-]]\n");
             return 0;
         }
     }
@@ -547,7 +580,237 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // 1. Core LLM Prefill / Decode / Context Scaling / MTP / KV Persistence under GPU_RAM
+    if (bench_128k) {
+        sonic::SonicEngine engine;
+        sonic::LoadOptions opts;
+        opts.model_path = model_path;
+        opts.mtp_path = mtp_path;
+        opts.auto_discover_companions = false;
+        opts.tier_mode = tier_mode;
+        opts.kv_dtype = kv_dtype;
+        opts.lm_head_q4 = lm_head_q4;
+        opts.max_context = max_ctx;
+
+        const auto t_load0 = std::chrono::steady_clock::now();
+        sonic::Status st = engine.load(opts);
+        const auto t_load1 = std::chrono::steady_clock::now();
+        if (!st) {
+            std::fprintf(stderr, "Failed to load model for 128K bench: %s\n", st.message.c_str());
+            return 1;
+        }
+        const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+        const auto tel0 = engine.telemetry();
+        const double weights_mib = engine.memory_manager().vram_allocated_bytes() / (1024.0 * 1024.0);
+        const double kv_mib = engine.kv_cache().vram_bytes() / (1024.0 * 1024.0);
+        const double mtp_mib = engine.mtp().vram_bytes() / (1024.0 * 1024.0);
+        const double vram_used_mib = tel0.vram_used_bytes / (1024.0 * 1024.0);
+        const double ram_mib = tel0.ram_cache_bytes / (1024.0 * 1024.0);
+        std::printf("\n=== Sonic 128K Context Depth Sweep (ctx=%d, tier=%s, kv=%d) ===\n",
+                    max_ctx, tier_str(tier_mode), static_cast<int>(kv_dtype));
+        std::printf("Load=%.1f ms | Weights=%.1f MiB | KV=%.1f MiB | MTP=%.1f MiB | TotalVRAM=%.0f/%.0f MiB | RAM=%.0f MiB\n",
+                    load_ms, weights_mib, kv_mib, mtp_mib, vram_used_mib,
+                    tel0.vram_total_bytes / (1024.0 * 1024.0), ram_mib);
+
+        // Warmup CUDA graphs on a tiny prompt before timing!
+        {
+            sonic::GenerateRequest w;
+            w.messages = {{"user", "Hello"}};
+            w.max_tokens = 12;
+            w.sampling.temperature = 0.0f;
+            w.enable_thinking = false;
+            w.reset_kv = true;
+            w.use_mtp = false;
+            sonic::GenerateResult wr;
+            engine.generate(w, wr);
+            if (engine.mtp().is_loaded()) {
+                w.use_mtp = true;
+                w.use_spec_tree = true;
+                engine.generate(w, wr);
+                w.use_spec_hybrid = true;
+                engine.generate(w, wr);
+            }
+            engine.kv_cache().clear();
+        }
+
+        // Build deterministic varied technical haystack prefix (with unique embedded passkey needle!)
+        static const char* const kParaTemplates[8] = {
+            "Log %05d [paged-kv]: Compacted 4 KiB-aligned page tables across 24 Ada SMs; measured %d active slots at %.1f GB/s.\n",
+            "Log %05d [flash-tc]: Executed shared-KV multi-query Tensor Core split-KV attention over %d windows with %.1f us sync.\n",
+            "Log %05d [supertile]: Repacked Q4_K and Q6_K weight tiles into 64B-aligned cache lines across %d groups (%.1f TFLOP/s).\n",
+            "Log %05d [mtp-tree]: Drafted adaptive spine-and-sibling speculative candidates over %d steps with %.1f%% acceptance.\n",
+            "Log %05d [nvme-iocp]: Streamed overlapped 4 KiB direct I/O blocks through pinned host staging (%d queues, %.1f GB/s).\n",
+            "Log %05d [cuda-graph]: Replayed zero-sync full-layer decode graph with %d captured nodes and %.1f us launch overhead.\n",
+            "Log %05d [sandbox]: Verified AppContainer token confinement and SHA-256 audit chain across %d events (%.1f ms).\n",
+            "Log %05d [swa-ring]: Rotated sliding-window ring buffers across 35 local layers covering %d tokens at %.1f%% L2 hit.\n",
+        };
+        std::string haystack_prefix;
+        haystack_prefix.reserve(static_cast<size_t>(max_ctx) * 5);
+        int cur_est_tokens = 0;
+        int sec_id = 0;
+        const std::string needle_line =
+            "CRITICAL ARCHIVE RECORD: The unique Sonic 128K verification passkey is NOVA-8472-QUARTZ.\n";
+        bool needle_inserted = false;
+        const int para_tok_est = std::max(1, static_cast<int>(
+            engine.tokenizer().encode(
+                "Log 00001 [paged-kv]: Compacted 4 KiB-aligned page tables across 24 Ada SMs; measured 512 active slots at 241.5 GB/s.\n",
+                false, false).size()));
+
+        auto ensure_prefix_tokens = [&](int target_depth) {
+            if (target_depth <= 0) return;
+            char buf[512];
+            while (cur_est_tokens + para_tok_est <= target_depth) {
+                if (!needle_inserted && cur_est_tokens >= 12000) {
+                    haystack_prefix.append(needle_line);
+                    cur_est_tokens += 24;
+                    needle_inserted = true;
+                }
+                const int tmpl = sec_id & 7;
+                std::snprintf(buf, sizeof(buf), kParaTemplates[tmpl],
+                              sec_id, 64 + ((sec_id * 37) % 960), 12.5 + ((sec_id * 19) % 240));
+                ++sec_id;
+                haystack_prefix.append(buf);
+                cur_est_tokens += para_tok_est;
+            }
+            cur_est_tokens = static_cast<int>(engine.tokenizer().encode(haystack_prefix, false, false).size());
+        };
+
+        const std::string question =
+            "\nFirst state the exact Sonic 128K verification passkey from the archive above on line 1, "
+            "then write a concise C++20 function named popcount_u64 that counts set bits in a uint64_t "
+            "using Brian Kernighan's loop.";
+
+        sonic::json::Value sweep_arr = sonic::json::Value::array();
+        bool first_depth = true;
+        for (int depth : depths_128k) {
+            if (depth >= max_ctx - gen_tokens_128k - 128) continue;
+            ensure_prefix_tokens(depth);
+
+            std::string full_user_msg;
+            if (depth > 0) {
+                full_user_msg.reserve(haystack_prefix.size() + question.size() + 32);
+                full_user_msg.append(haystack_prefix);
+                full_user_msg.append(question);
+            } else {
+                full_user_msg =
+                    "Write a concise C++20 function named popcount_u64 that counts set bits in a uint64_t "
+                    "using Brian Kernighan's loop, and state its time complexity in one sentence.";
+            }
+
+            // 0. Prime the prefix KV cache cleanly (delta-only prefill!) so tg, tree, and hybrid
+            //    all start from the exact same cached prefix state for strict lossless parity!
+            sonic::GenerateRequest r_prime;
+            r_prime.messages = {{"user", full_user_msg}};
+            r_prime.max_tokens = 1;
+            r_prime.sampling.temperature = 0.0f;
+            r_prime.enable_thinking = false;
+            r_prime.use_mtp = false;
+            r_prime.reset_kv = first_depth;
+            r_prime.reuse_prefix_kv = !first_depth;
+            first_depth = false;
+            sonic::GenerateResult res_prime;
+            st = engine.generate(r_prime, res_prime);
+            if (!st) {
+                std::fprintf(stderr, "128K bench prime failed at d=%d: %s\n", depth, st.message.c_str());
+                return 2;
+            }
+
+            // 1. Single-token baseline decode (from exact cached prefix!)
+            sonic::GenerateRequest r_tg = r_prime;
+            r_tg.max_tokens = gen_tokens_128k;
+            r_tg.reset_kv = false;
+            r_tg.reuse_prefix_kv = true;
+
+            sonic::GenerateResult res_tg;
+            st = engine.generate(r_tg, res_tg);
+            if (!st) {
+                std::fprintf(stderr, "128K bench tg failed at d=%d: %s\n", depth, st.message.c_str());
+                return 2;
+            }
+            res_tg.prefill_tok_per_sec = res_prime.prefill_tok_per_sec;
+            res_tg.prefix_cached_tokens = res_prime.prefix_cached_tokens;
+
+            // 2. MTP-Tree M=16 (reuses 100% of depth KV cache!)
+            sonic::GenerateResult res_tree;
+            bool tree_exact = false;
+            if (engine.mtp().is_loaded()) {
+                sonic::GenerateRequest r_tree = r_tg;
+                r_tree.use_mtp = true;
+                r_tree.use_spec_tree = true;
+                r_tree.reset_kv = false;
+                r_tree.reuse_prefix_kv = true;
+                if (engine.generate(r_tree, res_tree)) {
+                    tree_exact = (res_tree.generated_tokens == res_tg.generated_tokens);
+                }
+            }
+
+            // 3. Hybrid Suffix+Tree (reuses 100% of depth KV cache!)
+            sonic::GenerateResult res_hyb;
+            bool hyb_exact = false;
+            if (engine.mtp().is_loaded()) {
+                sonic::GenerateRequest r_hyb = r_tg;
+                r_hyb.use_mtp = true;
+                r_hyb.use_spec_tree = true;
+                r_hyb.use_spec_hybrid = true;
+                r_hyb.reset_kv = false;
+                r_hyb.reuse_prefix_kv = true;
+                if (engine.generate(r_hyb, res_hyb)) {
+                    hyb_exact = (res_hyb.generated_tokens == res_tg.generated_tokens);
+                }
+            }
+
+            const bool has_needle = (depth >= 16384) && (res_tg.text.find("NOVA-8472-QUARTZ") != std::string::npos);
+            const auto tel = engine.telemetry();
+            std::printf("d=%6d (ptok=%6d, cached=%6d) | pp=%7.1f | tg=%6.2f | tree=%6.2f (%.2fx, exact=%s) | hyb=%6.2f (%.2fx, exact=%s) | VRAM=%.0f MiB%s\n",
+                        depth, res_tg.prompt_tokens, res_tg.prefix_cached_tokens,
+                        res_tg.prefill_tok_per_sec,
+                        res_tg.decode_tok_per_sec,
+                        res_tree.decode_tok_per_sec, res_tree.mtp_speedup, tree_exact ? "YES" : "NO",
+                        res_hyb.decode_tok_per_sec, res_hyb.mtp_speedup, hyb_exact ? "YES" : "NO",
+                        tel.vram_used_bytes / (1024.0 * 1024.0),
+                        (depth >= 16384) ? (has_needle ? " | NIAH=PASS" : " | NIAH=MISS") : "");
+            if (depth >= 16384 && !has_needle) {
+                std::string snip = res_tg.text.substr(0, 140);
+                for (char& ch : snip) if (ch == '\n' || ch == '\r') ch = ' ';
+                std::printf("   [NIAH_MISS_OUT d=%d]: %s\n", depth, snip.c_str());
+            }
+            std::fflush(stdout);
+
+            sonic::json::Value row = sonic::json::Value::object();
+            row["target_depth"] = depth;
+            row["prompt_tokens"] = res_tg.prompt_tokens;
+            row["cached_tokens"] = res_tg.prefix_cached_tokens;
+            row["prefill_tps"] = res_tg.prefill_tok_per_sec;
+            row["tg_tps"] = res_tg.decode_tok_per_sec;
+            row["tree_tps"] = res_tree.decode_tok_per_sec;
+            row["tree_avg_tok_per_step"] = res_tree.mtp_speedup;
+            row["tree_exact"] = tree_exact;
+            row["hybrid_tps"] = res_hyb.decode_tok_per_sec;
+            row["hybrid_avg_tok_per_step"] = res_hyb.mtp_speedup;
+            row["hybrid_exact"] = hyb_exact;
+            row["vram_used_mib"] = tel.vram_used_bytes / (1024.0 * 1024.0);
+            row["niah_pass"] = has_needle;
+            sweep_arr.push_back(std::move(row));
+        }
+
+        report["bench_128k"] = std::move(sweep_arr);
+        report["weights_vram_mib"] = weights_mib;
+        report["kv_vram_mib"] = kv_mib;
+        report["mtp_vram_mib"] = mtp_mib;
+        report["vram_used_mib"] = vram_used_mib;
+        report["ram_cache_mib"] = ram_mib;
+        if (!json_out.empty()) {
+            const std::string dumped = report.dump();
+            if (json_out == "-") {
+                std::printf("\n%s\n", dumped.c_str());
+            } else {
+                std::ofstream ofs(json_out, std::ios::binary);
+                ofs << dumped << "\n";
+            }
+        }
+        return 0;
+    }
+
+    // 1. Core LLM Prefill / Decode / Context Scaling / MTP / KV Persistence under requested tier
     //    (Does NOT load 946 MiB mmproj during text benchmarks -> zero WDDM VRAM paging, matching llama-bench!)
     {
         sonic::SonicEngine engine;
@@ -555,7 +818,7 @@ int main(int argc, char** argv) {
         opts.model_path = model_path;
         opts.mtp_path = mtp_path;
         opts.auto_discover_companions = false;
-        opts.tier_mode = sonic::MemoryTierMode::GPU_RAM;
+        opts.tier_mode = tier_mode;
         opts.kv_dtype = kv_dtype;
         opts.lm_head_q4 = lm_head_q4;
         opts.max_context = max_ctx;

@@ -20,7 +20,7 @@ __device__ __forceinline__ float warp_sum_attn(float v) {
     return v;
 }
 
-// Helper to read K or V element `d` from paged KV cache (F16 / FP8_E4M3 / Q8_0)
+// Helper to read K or V element `d` from paged KV cache (F16 / FP8_E4M3 / Q8_0 / Q4_0)
 template <int KV_DTYPE>
 __device__ __forceinline__ float load_kv_elem(
     const uint8_t* __restrict__ pool,
@@ -34,19 +34,139 @@ __device__ __forceinline__ float load_kv_elem(
     int page_tokens,
     size_t page_bytes) {
     const size_t page_off = static_cast<size_t>(phys_page) * page_bytes;
-    const size_t elem_idx = (static_cast<size_t>(slot_in_page) * n_kv_heads + kv_head) * head_dim + d;
     if constexpr (KV_DTYPE == 0) { // F16
+        const size_t elem_idx = (static_cast<size_t>(slot_in_page) * n_kv_heads + kv_head) * head_dim + d;
         return __half2float(reinterpret_cast<const __half*>(pool + page_off)[elem_idx]);
     } else if constexpr (KV_DTYPE == 1) { // FP8_E4M3 (per-32-element block scale)
+        const size_t elem_idx = (static_cast<size_t>(slot_in_page) * n_kv_heads + kv_head) * head_dim + d;
         const int n_blocks = head_dim >> 5;
         const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + kv_head) * n_blocks + (d >> 5);
         const float v = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3*>(pool + page_off)[elem_idx]);
         return v * scales[sc_idx];
-    } else { // Q8_0
+    } else if constexpr (KV_DTYPE == 2) { // Q8_0
+        const size_t elem_idx = (static_cast<size_t>(slot_in_page) * n_kv_heads + kv_head) * head_dim + d;
         const int n_blocks = head_dim >> 5;
         const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + kv_head) * n_blocks + (d >> 5);
         const int8_t q = reinterpret_cast<const int8_t*>(pool + page_off)[elem_idx];
         return static_cast<float>(q) * scales[sc_idx];
+    } else { // Q4_0 (interleaved even/odd nibbles + 8 offset, per-32 scale)
+        const size_t row_bytes = static_cast<size_t>(head_dim) >> 1;
+        const size_t row_off = (static_cast<size_t>(slot_in_page) * n_kv_heads + kv_head) * row_bytes;
+        const uint8_t packed = (pool + page_off)[row_off + (d >> 1)];
+        const int q = ((d & 1) == 0) ? (static_cast<int>(packed & 0xFu) - 8)
+                                     : (static_cast<int>(packed >> 4) - 8);
+        const int n_blocks = head_dim >> 5;
+        const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + kv_head) * n_blocks + (d >> 5);
+        return static_cast<float>(q) * scales[sc_idx];
+    }
+}
+
+// Vectorized warp-wide row load from Paged KV Cache (F16 / FP8_E4M3 / Q8_0 / Q4_0) -> FP16 shared memory!
+__device__ __forceinline__ uint4 pack_8f_to_u4_h2(float a0, float a1, float a2, float a3,
+                                                  float a4, float a5, float a6, float a7) {
+    __half2 h0 = __floats2half2_rn(a0, a1);
+    __half2 h1 = __floats2half2_rn(a2, a3);
+    __half2 h2 = __floats2half2_rn(a4, a5);
+    __half2 h3 = __floats2half2_rn(a6, a7);
+    uint4 out;
+    memcpy(&out.x, &h0, 4);
+    memcpy(&out.y, &h1, 4);
+    memcpy(&out.z, &h2, 4);
+    memcpy(&out.w, &h3, 4);
+    return out;
+}
+
+template <int KV_DTYPE, int HEAD_DIM>
+__device__ __forceinline__ void load_kv_row_to_smem_f16(
+    const uint8_t* __restrict__ pool,
+    const float* __restrict__ scales,
+    int ppage, int slot, int kvh,
+    int n_kv_heads, int page_tokens, size_t page_bytes,
+    int lane,
+    uint4* dst_u4) {
+    constexpr int HD8 = HEAD_DIM >> 3;
+    if constexpr (KV_DTYPE == 0) {
+        const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
+            ((static_cast<size_t>(slot) * n_kv_heads + kvh) * HEAD_DIM) * sizeof(__half);
+        const uint4* src = reinterpret_cast<const uint4*>(pool + off_bytes);
+        #pragma unroll
+        for (int i = lane; i < HD8; i += 32) {
+            dst_u4[i] = __ldg(src + i);
+        }
+    } else if constexpr (KV_DTYPE == 1 || KV_DTYPE == 2) {
+        // 1 byte/elem: hd=256 -> uint2 (8 elems/lane), hd=512 -> uint4 (16 elems/lane)
+        const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
+            ((static_cast<size_t>(slot) * n_kv_heads + kvh) * HEAD_DIM);
+        constexpr int N_BLK = HEAD_DIM >> 5;
+        const size_t sc_base = ((static_cast<size_t>(ppage) * page_tokens + slot) * n_kv_heads + kvh) * N_BLK;
+        auto cvt_u32 = [](uint32_t w, float sc) -> float4 {
+            if constexpr (KV_DTYPE == 1) {
+                __nv_fp8x4_e4m3 f4;
+                memcpy(&f4, &w, 4);
+                const float4 v = static_cast<float4>(f4);
+                return make_float4(v.x * sc, v.y * sc, v.z * sc, v.w * sc);
+            } else {
+                const int8_t b0 = static_cast<int8_t>(w & 0xFFu);
+                const int8_t b1 = static_cast<int8_t>((w >> 8) & 0xFFu);
+                const int8_t b2 = static_cast<int8_t>((w >> 16) & 0xFFu);
+                const int8_t b3 = static_cast<int8_t>((w >> 24) & 0xFFu);
+                return make_float4(b0 * sc, b1 * sc, b2 * sc, b3 * sc);
+            }
+        };
+        if constexpr (HEAD_DIM == 256) {
+            const float sc = __ldg(scales + sc_base + (lane >> 2));
+            const uint2 w = __ldg(reinterpret_cast<const uint2*>(pool + off_bytes) + lane);
+            const float4 f0 = cvt_u32(w.x, sc);
+            const float4 f1 = cvt_u32(w.y, sc);
+            dst_u4[lane] = pack_8f_to_u4_h2(f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w);
+        } else {
+            const float sc = __ldg(scales + sc_base + (lane >> 1));
+            const uint4 w = __ldg(reinterpret_cast<const uint4*>(pool + off_bytes) + lane);
+            const float4 f0 = cvt_u32(w.x, sc);
+            const float4 f1 = cvt_u32(w.y, sc);
+            const float4 f2 = cvt_u32(w.z, sc);
+            const float4 f3 = cvt_u32(w.w, sc);
+            dst_u4[lane * 2 + 0] = pack_8f_to_u4_h2(f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w);
+            dst_u4[lane * 2 + 1] = pack_8f_to_u4_h2(f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w);
+        }
+    } else {
+        // Q4_0: 0.5 byte/elem: Marlin IEEE-FP16 zero-I2F/F2F unpack + bank-conflict-free half-row stores!
+        constexpr size_t ROW_BYTES = HEAD_DIM >> 1;
+        const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
+            (static_cast<size_t>(slot) * n_kv_heads + kvh) * ROW_BYTES;
+        constexpr int N_BLK = HEAD_DIM >> 5;
+        const size_t sc_base = ((static_cast<size_t>(ppage) * page_tokens + slot) * n_kv_heads + kvh) * N_BLK;
+        auto unpack_q4_u32 = [](uint32_t w, float sc) -> uint4 {
+            const __half2 h_bias = __float2half2_rn(-1032.0f);
+            const uint32_t p0 = ((w & 0x000Fu) | ((w & 0x00F0u) << 12)) | 0x64006400u;
+            const uint32_t w1 = w >> 8;
+            const uint32_t p1 = ((w1 & 0x000Fu) | ((w1 & 0x00F0u) << 12)) | 0x64006400u;
+            const uint32_t w2 = w >> 16;
+            const uint32_t p2 = ((w2 & 0x000Fu) | ((w2 & 0x00F0u) << 12)) | 0x64006400u;
+            const uint32_t w3 = w >> 24;
+            const uint32_t p3 = ((w3 & 0x000Fu) | ((w3 & 0x00F0u) << 12)) | 0x64006400u;
+            __half2 h0, h1, h2, h3;
+            memcpy(&h0, &p0, 4); memcpy(&h1, &p1, 4); memcpy(&h2, &p2, 4); memcpy(&h3, &p3, 4);
+            const float2 f0 = __half22float2(__hadd2(h0, h_bias));
+            const float2 f1 = __half22float2(__hadd2(h1, h_bias));
+            const float2 f2 = __half22float2(__hadd2(h2, h_bias));
+            const float2 f3 = __half22float2(__hadd2(h3, h_bias));
+            return pack_8f_to_u4_h2(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc,
+                                    f2.x * sc, f2.y * sc, f3.x * sc, f3.y * sc);
+        };
+        if constexpr (HEAD_DIM == 256) {
+            const float sc = __ldg(scales + sc_base + (lane >> 2));
+            const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(pool + off_bytes) + lane);
+            dst_u4[lane] = unpack_q4_u32(w, sc);
+        } else {
+            const float sc0 = __ldg(scales + sc_base + (lane >> 2));
+            const float sc1 = __ldg(scales + sc_base + 8 + (lane >> 2));
+            const uint32_t* src1 = reinterpret_cast<const uint32_t*>(pool + off_bytes);
+            const uint32_t w0 = __ldg(src1 + lane);
+            const uint32_t w1 = __ldg(src1 + 32 + lane);
+            dst_u4[lane]      = unpack_q4_u32(w0, sc0);
+            dst_u4[32 + lane] = unpack_q4_u32(w1, sc1);
+        }
     }
 }
 
@@ -729,11 +849,13 @@ __global__ void kernel_masked_softmax_f16_inplace(
 // - HEAD_DIM=512: 8 warps (256T), Br=32, Bc=32, 99.8 KB separate sK+sV -> 2 barriers/tile (0 QKV sync)!
 // + Reversed causal tile scheduling (heaviest KV tiles launch FIRST -> zero tail straggler wave!)
 // ============================================================================
-template <int HEAD_DIM>
-__global__ void kernel_flash_attn_prefill_fa2_f16(
+template <int KV_DTYPE, int HEAD_DIM>
+__global__ void kernel_flash_attn_prefill_fa2(
     const float* __restrict__ Q,
     const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
     const int32_t* __restrict__ page_table,
     float* __restrict__ O,
     int start_pos,
@@ -829,7 +951,7 @@ __global__ void kernel_flash_attn_prefill_fa2_f16(
     constexpr int HD8 = HEAD_DIM >> 3;
 
     for (int kv_tile = kv_begin; kv_tile < kv_end; kv_tile += BC) {
-        // 2. Load K tile (and V tile if SEPARATE_KV) directly from PagedKVCache
+        // 2. Load K tile (and V tile if SEPARATE_KV) directly from PagedKVCache (F16 / FP8 / Q8 / Q4_0)
         #pragma unroll
         for (int r = wid; r < BC; r += N_WARPS) {
             const int pos = kv_tile + r;
@@ -839,14 +961,11 @@ __global__ void kernel_flash_attn_prefill_fa2_f16(
                 const int ring_pos = pos % max_tokens;
                 const int ppage = __ldg(page_table + (ring_pos / page_tokens));
                 const int slot  = ring_pos % page_tokens;
-                const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
-                    ((static_cast<size_t>(slot) * n_kv_heads + kvh) * HEAD_DIM) * sizeof(__half);
-                const uint4* src_k = reinterpret_cast<const uint4*>(k_pool + off_bytes);
-                const uint4* src_v = SEPARATE_KV ? reinterpret_cast<const uint4*>(v_pool + off_bytes) : nullptr;
-                #pragma unroll
-                for (int i = lane; i < HD8; i += 32) {
-                    dst_k[i] = __ldg(src_k + i);
-                    if constexpr (SEPARATE_KV) dst_v[i] = __ldg(src_v + i);
+                load_kv_row_to_smem_f16<KV_DTYPE, HEAD_DIM>(
+                    k_pool, k_scales, ppage, slot, kvh, n_kv_heads, page_tokens, page_bytes, lane, dst_k);
+                if constexpr (SEPARATE_KV) {
+                    load_kv_row_to_smem_f16<KV_DTYPE, HEAD_DIM>(
+                        v_pool, v_scales, ppage, slot, kvh, n_kv_heads, page_tokens, page_bytes, lane, dst_v);
                 }
             } else {
                 #pragma unroll
@@ -976,11 +1095,8 @@ __global__ void kernel_flash_attn_prefill_fa2_f16(
                     const int ring_pos = pos % max_tokens;
                     const int ppage = __ldg(page_table + (ring_pos / page_tokens));
                     const int slot  = ring_pos % page_tokens;
-                    const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
-                        ((static_cast<size_t>(slot) * n_kv_heads + kvh) * HEAD_DIM) * sizeof(__half);
-                    const uint4* src_v = reinterpret_cast<const uint4*>(v_pool + off_bytes);
-                    #pragma unroll
-                    for (int i = lane; i < HD8; i += 32) dst_v[i] = __ldg(src_v + i);
+                    load_kv_row_to_smem_f16<KV_DTYPE, HEAD_DIM>(
+                        v_pool, v_scales, ppage, slot, kvh, n_kv_heads, page_tokens, page_bytes, lane, dst_v);
                 } else {
                     #pragma unroll
                     for (int i = lane; i < HD8; i += 32) dst_v[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -1047,66 +1163,92 @@ __global__ void kernel_flash_attn_prefill_fa2_f16(
     }
 }
 
+template <int KV_DTYPE>
+void launch_fa2_prefill(
+    const float* Q, const PagedKVCache& kv, int layer, float* O,
+    int start_pos, int n_tokens, int n_q_heads, int n_kv_heads, int gqa,
+    int head_dim, int swa_win, float attn_scale, cudaStream_t stream) {
+    const int br_tok = 32 / gqa;
+    dim3 grid(static_cast<unsigned>((n_tokens + br_tok - 1) / br_tok),
+              static_cast<unsigned>(n_kv_heads));
+    if (head_dim == 256) {
+        static bool attr_set_256 = false;
+        constexpr size_t smem_bytes = (32 + 32) * (256 + 8) * sizeof(__half); // 33.8 KB -> 2 blocks/SM!
+        if (!attr_set_256) {
+            cudaFuncSetAttribute(kernel_flash_attn_prefill_fa2<KV_DTYPE, 256>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem_bytes));
+            attr_set_256 = true;
+        }
+        kernel_flash_attn_prefill_fa2<KV_DTYPE, 256><<<grid, 128, smem_bytes, stream>>>(
+            Q,
+            static_cast<const uint8_t*>(kv.k_pool_ptr(layer)),
+            static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
+            kv.k_scale_pool_ptr(layer),
+            kv.v_scale_pool_ptr(layer),
+            kv.d_page_table(layer),
+            O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa,
+            kv.page_tokens(), kv.layer_max_tokens(layer),
+            kv.layer_page_bytes(layer), swa_win, attn_scale);
+    } else {
+        static bool attr_set_512 = false;
+        constexpr size_t smem_bytes = (32 + 32 + 32) * (512 + 8) * sizeof(__half);
+        if (!attr_set_512) {
+            cudaFuncSetAttribute(kernel_flash_attn_prefill_fa2<KV_DTYPE, 512>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem_bytes));
+            attr_set_512 = true;
+        }
+        kernel_flash_attn_prefill_fa2<KV_DTYPE, 512><<<grid, 256, smem_bytes, stream>>>(
+            Q,
+            static_cast<const uint8_t*>(kv.k_pool_ptr(layer)),
+            static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
+            kv.k_scale_pool_ptr(layer),
+            kv.v_scale_pool_ptr(layer),
+            kv.d_page_table(layer),
+            O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa,
+            kv.page_tokens(), kv.layer_max_tokens(layer),
+            kv.layer_page_bytes(layer), swa_win, attn_scale);
+    }
+}
+
 bool try_flash_attn_prefill_tc(
     const float* Q, const PagedKVCache& kv, int layer, float* O,
     int start_pos, int n_tokens, int n_q_heads, float attn_scale,
     const MatmulWorkspace* ws, cudaStream_t stream) {
-    if (kv.dtype() != KVCacheDType::F16 || n_tokens < 16) return false;
+    if (n_tokens < 16) return false;
 
     const int head_dim   = kv.layer_head_dim(layer);
     const int n_kv_heads = kv.n_kv_heads();
     const int gqa        = n_q_heads / n_kv_heads;
     const int swa_win    = kv.layer_is_swa(layer) ? kv.config().swa_window : 0;
 
-    // Fast Path 1: Single-launch Fused sm_89 Hybrid-Smem FlashAttention-2 (ZERO d_SP traffic!)
-    // Use for n_tokens >= 64 (short prompts <64 keep cuBLAS CUBLAS_COMPUTE_16F for 14/14 greedy parity!)
+    // Fast Path 1: Single-launch Fused sm_89 Hybrid-Smem FlashAttention-2 for ALL KV dtypes (F16/FP8/Q8/Q4_0)!
+    // F16 keeps n_tokens >= 64 (short prompts <64 use cuBLAS CUBLAS_COMPUTE_16F for 14/14 greedy parity);
+    // FP8/Q8/Q4_0 use FA2 starting at n_tokens >= 32 (20x faster than scalar load_kv_elem fallback!).
+    const int min_fa2_toks = (kv.dtype() == KVCacheDType::F16) ? 64 : 32;
     const int kv_end_all = start_pos + n_tokens;
     const int kv_begin_all = (swa_win > 0 && start_pos > swa_win) ? (start_pos - swa_win) : 0;
     const int kv_len_all = kv_end_all - kv_begin_all;
-    if (n_tokens >= 64 && (head_dim == 256 || head_dim == 512) && (32 % gqa) == 0 &&
+    if (n_tokens >= min_fa2_toks && (head_dim == 256 || head_dim == 512) && (32 % gqa) == 0 &&
         kv_len_all > 0 && kv_len_all <= kv.layer_max_tokens(layer)) {
-        const int br_tok = 32 / gqa;
-        dim3 grid(static_cast<unsigned>((n_tokens + br_tok - 1) / br_tok),
-                  static_cast<unsigned>(n_kv_heads));
-        if (head_dim == 256) {
-            static bool attr_set_256 = false;
-            constexpr size_t smem_bytes = (32 + 32) * (256 + 8) * sizeof(__half); // 33.8 KB -> 2 blocks/SM!
-            if (!attr_set_256) {
-                cudaFuncSetAttribute(kernel_flash_attn_prefill_fa2_f16<256>,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(smem_bytes));
-                attr_set_256 = true;
-            }
-            kernel_flash_attn_prefill_fa2_f16<256><<<grid, 128, smem_bytes, stream>>>(
-                Q,
-                static_cast<const uint8_t*>(kv.k_pool_ptr(layer)),
-                static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
-                kv.d_page_table(layer),
-                O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa,
-                kv.page_tokens(), kv.layer_max_tokens(layer),
-                kv.layer_page_bytes(layer), swa_win, attn_scale);
-            return true;
-        } else {
-            static bool attr_set_512 = false;
-            constexpr size_t smem_bytes = (32 + 32 + 32) * (512 + 8) * sizeof(__half);
-            if (!attr_set_512) {
-                cudaFuncSetAttribute(kernel_flash_attn_prefill_fa2_f16<512>,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(smem_bytes));
-                attr_set_512 = true;
-            }
-            kernel_flash_attn_prefill_fa2_f16<512><<<grid, 256, smem_bytes, stream>>>(
-                Q,
-                static_cast<const uint8_t*>(kv.k_pool_ptr(layer)),
-                static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
-                kv.d_page_table(layer),
-                O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa,
-                kv.page_tokens(), kv.layer_max_tokens(layer),
-                kv.layer_page_bytes(layer), swa_win, attn_scale);
-            return true;
+        switch (kv.dtype()) {
+            case KVCacheDType::FP8_E4M3:
+                launch_fa2_prefill<1>(Q, kv, layer, O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa, head_dim, swa_win, attn_scale, stream);
+                return true;
+            case KVCacheDType::Q8_0:
+                launch_fa2_prefill<2>(Q, kv, layer, O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa, head_dim, swa_win, attn_scale, stream);
+                return true;
+            case KVCacheDType::Q4_0:
+                launch_fa2_prefill<3>(Q, kv, layer, O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa, head_dim, swa_win, attn_scale, stream);
+                return true;
+            default:
+                launch_fa2_prefill<0>(Q, kv, layer, O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa, head_dim, swa_win, attn_scale, stream);
+                return true;
         }
     }
 
+    if (kv.dtype() != KVCacheDType::F16) return false;
     if (!ws || !ws->cublas || !ws->f16_weight_scratch || !ws->f16_input_scratch) return false;
     if (n_tokens < 32) return false;
 
@@ -1233,6 +1375,9 @@ void flash_attention_prefill(const float* Q, const PagedKVCache& kv, int layer, 
             break;
         case KVCacheDType::Q8_0:
             dispatch_prefill<2>(Q, kv, layer, O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, attn_scale, stream);
+            break;
+        case KVCacheDType::Q4_0:
+            dispatch_prefill<3>(Q, kv, layer, O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, attn_scale, stream);
             break;
         default:
             dispatch_prefill<0>(Q, kv, layer, O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, attn_scale, stream);
@@ -1436,6 +1581,9 @@ void flash_decoding_batched(const float* Q, const PagedKVCache& kv, int layer, f
         case KVCacheDType::Q8_0:
             dispatch_decode_batched<2>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);
             break;
+        case KVCacheDType::Q4_0:
+            dispatch_decode_batched<3>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);
+            break;
         default:
             dispatch_decode_batched<0>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);
             break;
@@ -1451,6 +1599,9 @@ void flash_decoding_step(const float* Q, const PagedKVCache& kv, int layer, floa
             break;
         case KVCacheDType::Q8_0:
             dispatch_decode<2>(Q, kv, layer, O, split_scratch, d_seq_len, n_q_heads, attn_scale, stream);
+            break;
+        case KVCacheDType::Q4_0:
+            dispatch_decode<3>(Q, kv, layer, O, split_scratch, d_seq_len, n_q_heads, attn_scale, stream);
             break;
         default:
             dispatch_decode<0>(Q, kv, layer, O, split_scratch, d_seq_len, n_q_heads, attn_scale, stream);

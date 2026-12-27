@@ -771,6 +771,8 @@ bool flash_decoding_gqa_batched(const float* Q,
                                 cudaStream_t stream);
 
 // 4x GQA-Grouped Tree/Linear Verify Attention for M = 2..32 (with optional direct BlockQ8_1 / F16 output!)
+// When `split_scratch` (>= M * n_q_heads * 24 * (head_dim + 2) floats) and `d_counters` (>= 16 ints) are provided,
+// uses Fused Shared-KV Multi-Query Tensor Core Split-KV FlashDecoding (reads 128K KV ONCE for all 16*4=64 queries!).
 bool flash_attention_verify_gqa(const float* Q,
                                 const PagedKVCache& kv,
                                 int layer,
@@ -782,7 +784,9 @@ bool flash_attention_verify_gqa(const float* Q,
                                 int n_tokens,
                                 int n_q_heads,
                                 float attn_scale,
-                                cudaStream_t stream);
+                                cudaStream_t stream,
+                                float* split_scratch = nullptr,
+                                int32_t* d_counters = nullptr);
 
 // Fused PLE proj RMSNorm + Add(ple_tok) + Transpose [M, L, d_ple] -> [L, M, d_ple]
 void ple_norm_combine_transpose(const float* ple_proj,

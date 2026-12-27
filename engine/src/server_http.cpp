@@ -47,6 +47,7 @@ struct HttpSpecDefaults {
     std::atomic<bool> use_mtp{true};
     std::atomic<bool> use_spec_tree{true};
     std::atomic<bool> use_spec_hybrid{true};
+    std::atomic<bool> enable_thinking{false};
 };
 
 HttpSpecDefaults& http_spec_defaults() {
@@ -65,6 +66,28 @@ void apply_spec_defaults(const json::Value& j, bool mtp_avail, GenerateRequest& 
     if (j.contains("mtp_draft_tokens")) {
         greq.mtp_draft_tokens = static_cast<int>(j.at("mtp_draft_tokens").as_i64(4));
     }
+
+    // Reasoning / thinking mode defaults to OFF (`false`) unless explicitly enabled
+    bool think = sdef.enable_thinking.load(std::memory_order_relaxed);
+    if (j.contains("enable_thinking")) {
+        think = j.at("enable_thinking").as_bool(think);
+    } else if (j.contains("chat_template_kwargs") && j.at("chat_template_kwargs").is_object() &&
+               j.at("chat_template_kwargs").contains("enable_thinking")) {
+        think = j.at("chat_template_kwargs").at("enable_thinking").as_bool(think);
+    } else if (j.contains("thinking")) {
+        const auto& tv = j.at("thinking");
+        if (tv.is_bool()) {
+            think = tv.as_bool(think);
+        } else if (tv.is_object() && tv.contains("type")) {
+            const std::string ttype = tv.at("type").as_string();
+            if (ttype == "enabled") think = true;
+            else if (ttype == "disabled") think = false;
+        }
+    } else if (j.contains("reasoning_effort") && j.at("reasoning_effort").is_string()) {
+        const std::string eff = j.at("reasoning_effort").as_string();
+        if (eff == "none" || eff == "off" || eff == "disabled") think = false;
+    }
+    greq.enable_thinking = think;
 }
 
 bool send_all(socket_t s, const char* data, size_t len) {
@@ -202,6 +225,10 @@ void set_http_spec_defaults(bool use_mtp, bool use_spec_tree, bool use_spec_hybr
     d.use_mtp.store(use_mtp, std::memory_order_relaxed);
     d.use_spec_tree.store(use_spec_tree, std::memory_order_relaxed);
     d.use_spec_hybrid.store(use_spec_hybrid, std::memory_order_relaxed);
+}
+
+void set_http_thinking_default(bool enable_thinking) {
+    http_spec_defaults().enable_thinking.store(enable_thinking, std::memory_order_relaxed);
 }
 
 HttpServer::HttpServer(SonicEngine& engine) : engine_(engine) {}

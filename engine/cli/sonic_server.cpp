@@ -12,6 +12,7 @@
 
 namespace sonic {
 void set_http_spec_defaults(bool use_mtp, bool use_spec_tree, bool use_spec_hybrid);
+void set_http_thinking_default(bool enable_thinking);
 } // namespace sonic
 
 namespace {
@@ -33,6 +34,7 @@ sonic::MemoryTierMode parse_tier(const std::string& s) {
 sonic::KVCacheDType parse_kv_dtype(const std::string& s) {
     if (s == "fp8" || s == "FP8" || s == "fp8_e4m3") return sonic::KVCacheDType::FP8_E4M3;
     if (s == "q8" || s == "Q8" || s == "q8_0") return sonic::KVCacheDType::Q8_0;
+    if (s == "q4" || s == "Q4" || s == "q4_0") return sonic::KVCacheDType::Q4_0;
     return sonic::KVCacheDType::F16;
 }
 
@@ -48,6 +50,7 @@ int main(int argc, char** argv) {
     bool default_use_mtp = true;
     bool default_use_spec_tree = true;
     bool default_use_spec_hybrid = true;
+    bool default_enable_thinking = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -71,16 +74,20 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-spec-tree") default_use_spec_tree = false;
         else if (a == "--no-spec-hybrid") default_use_spec_hybrid = false;
+        else if (a == "--thinking" || a == "--think") default_enable_thinking = true;
+        else if (a == "--no-thinking") default_enable_thinking = false;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: sonic-server [--model path] [--mmproj path] [--mtp path] "
                         "[--host 127.0.0.1] [--port 11435] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
                         "[--kv-dtype f16|fp8|q8] [--ctx 4096] [--lm-head-q4] "
-                        "[--warmup|--no-warmup] [--no-spec] [--no-spec-tree] [--no-spec-hybrid]\n");
+                        "[--warmup|--no-warmup] [--no-spec] [--no-spec-tree] [--no-spec-hybrid] "
+                        "[--no-thinking|--thinking]\n");
             return 0;
         }
     }
 
     sonic::set_http_spec_defaults(default_use_mtp, default_use_spec_tree, default_use_spec_hybrid);
+    sonic::set_http_thinking_default(default_enable_thinking);
 
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);

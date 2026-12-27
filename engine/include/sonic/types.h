@@ -41,6 +41,7 @@ enum class KVCacheDType : uint32_t {
     FP8_E4M3 = 1,
     Q8_0     = 2,
     BF16     = 3,
+    Q4_0     = 4,
 };
 
 enum class ModelArch : uint32_t {

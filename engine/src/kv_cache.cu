@@ -226,6 +226,140 @@ __global__ void kernel_append_kv_q8(
     }
 }
 
+__global__ void kernel_append_kv_q4(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const int32_t* __restrict__ page_table,
+    uint32_t* __restrict__ lru_stamps,
+    uint32_t* __restrict__ lru_clock,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int n_tokens,
+    int n_kv_heads,
+    int head_dim,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes) {
+    const int tok_idx = blockIdx.x;
+    const int h = blockIdx.y;
+    if (tok_idx >= n_tokens || h >= n_kv_heads) return;
+
+    const int base_pos = d_pos ? *d_pos : start_pos;
+    const int logical_pos = (base_pos + tok_idx) % max_tokens;
+    const int logical_page = logical_pos / page_tokens;
+    const int slot_in_page = logical_pos % page_tokens;
+    const int phys_page = page_table[logical_page];
+    if (phys_page < 0) return;
+
+    if (threadIdx.x == 0 && h == 0) {
+        lru_stamps[phys_page] = atomicAdd(lru_clock, 1u) + 1u;
+    }
+
+    const size_t in_base = (static_cast<size_t>(tok_idx) * n_kv_heads + h) * head_dim;
+    const size_t page_off = static_cast<size_t>(phys_page) * page_bytes;
+    const size_t row_bytes = static_cast<size_t>(head_dim) >> 1;
+    uint8_t* k_dst = (k_pool + page_off) + (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * row_bytes;
+    uint8_t* v_dst = (v_pool + page_off) + (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * row_bytes;
+
+    const int n_blocks = head_dim >> 5;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x >> 5;
+
+    for (int b = warp_id; b < n_blocks; b += n_warps) {
+        const int d = (b << 5) + lane;
+        const float kv = k_in[in_base + d];
+        const float vv = v_in[in_base + d];
+        float mk = fabsf(kv);
+        float mv = fabsf(vv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            mk = fmaxf(mk, __shfl_xor_sync(0xFFFFFFFFu, mk, off));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, off));
+        }
+        const float k_sc = (mk > 1e-8f) ? (mk * (1.0f / 7.0f)) : 1.0f;
+        const float v_sc = (mv > 1e-8f) ? (mv * (1.0f / 7.0f)) : 1.0f;
+        const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + h) * n_blocks + b;
+        if (lane == 0) {
+            k_scales[sc_idx] = k_sc;
+            v_scales[sc_idx] = v_sc;
+        }
+        const int qk = __float2int_rn(fminf(fmaxf(kv / k_sc, -7.0f), 7.0f)) + 8;
+        const int qv = __float2int_rn(fminf(fmaxf(vv / v_sc, -7.0f), 7.0f)) + 8;
+        const int qk_hi = __shfl_xor_sync(0xFFFFFFFFu, qk, 1);
+        const int qv_hi = __shfl_xor_sync(0xFFFFFFFFu, qv, 1);
+        if ((lane & 1) == 0) {
+            const int byte_idx = (b << 4) + (lane >> 1);
+            k_dst[byte_idx] = static_cast<uint8_t>((qk & 0xFu) | ((qk_hi & 0xFu) << 4));
+            v_dst[byte_idx] = static_cast<uint8_t>((qv & 0xFu) | ((qv_hi & 0xFu) << 4));
+        }
+    }
+}
+
+__global__ void kernel_append_kv_batched_q4(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    float* __restrict__ k_scales,
+    float* __restrict__ v_scales,
+    const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ d_kv_slots,
+    int batch_size,
+    int n_kv_heads,
+    int head_dim,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    if (b >= batch_size || h >= n_kv_heads) return;
+
+    const int logical_pos = d_kv_slots[b] % max_tokens;
+    const int phys_page = page_table[logical_pos / page_tokens];
+    if (phys_page < 0) return;
+    const int slot_in_page = logical_pos % page_tokens;
+
+    const size_t in_base = (static_cast<size_t>(b) * n_kv_heads + h) * head_dim;
+    const size_t page_off = static_cast<size_t>(phys_page) * page_bytes;
+    const size_t row_bytes = static_cast<size_t>(head_dim) >> 1;
+    uint8_t* k_dst = (k_pool + page_off) + (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * row_bytes;
+    uint8_t* v_dst = (v_pool + page_off) + (static_cast<size_t>(slot_in_page) * n_kv_heads + h) * row_bytes;
+
+    const int n_blocks = head_dim >> 5;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x >> 5;
+    for (int blk = wid; blk < n_blocks; blk += n_warps) {
+        const int d = (blk << 5) + lane;
+        const float kv = k_in[in_base + d];
+        const float vv = v_in[in_base + d];
+        float mk = fabsf(kv), mv = fabsf(vv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            mk = fmaxf(mk, __shfl_xor_sync(0xFFFFFFFFu, mk, off));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, off));
+        }
+        const float k_sc = (mk > 1e-8f) ? (mk * (1.0f / 7.0f)) : 1.0f;
+        const float v_sc = (mv > 1e-8f) ? (mv * (1.0f / 7.0f)) : 1.0f;
+        const size_t sc_idx = ((static_cast<size_t>(phys_page) * page_tokens + slot_in_page) * n_kv_heads + h) * n_blocks + blk;
+        if (lane == 0) { k_scales[sc_idx] = k_sc; v_scales[sc_idx] = v_sc; }
+        const int qk = __float2int_rn(fminf(fmaxf(kv / k_sc, -7.0f), 7.0f)) + 8;
+        const int qv = __float2int_rn(fminf(fmaxf(vv / v_sc, -7.0f), 7.0f)) + 8;
+        const int qk_hi = __shfl_xor_sync(0xFFFFFFFFu, qk, 1);
+        const int qv_hi = __shfl_xor_sync(0xFFFFFFFFu, qv, 1);
+        if ((lane & 1) == 0) {
+            const int byte_idx = (blk << 4) + (lane >> 1);
+            k_dst[byte_idx] = static_cast<uint8_t>((qk & 0xFu) | ((qk_hi & 0xFu) << 4));
+            v_dst[byte_idx] = static_cast<uint8_t>((qv & 0xFu) | ((qv_hi & 0xFu) << 4));
+        }
+    }
+}
+
 __global__ void kernel_append_kv_batched_f16(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -363,9 +497,10 @@ Status PagedKVCache::init(const KVCacheConfig& cfg) {
             pool.head_dim = is_swa ? cfg_.head_dim_swa : cfg_.head_dim_global;
 
             if (is_swa && cfg_.swa_window > 0 && cfg_.swa_window < cfg_.max_context) {
-                // Ring buffer >= swa_window + 3584 (4096 for SWA=512 when max_context>=4096) so 1024-tok prefill chunks
-                // AND B=32/64/128 continuous batched multi-agent decode have ample per-sequence KV capacity!
-                const int ring = align_up(static_cast<size_t>(cfg_.swa_window + 3584),
+                // At 32K-128K long context, use compact 2048-token SWA ring (fits 512 SWA + 1024 prefill chunk + rollback,
+                // saving 80 MiB F16 / 45 MiB FP8 VRAM!). Keep 4096 ring for <=16K high-B batched decode.
+                const size_t swa_extra = (cfg_.max_context >= 32768) ? 1536u : 3584u;
+                const int ring = align_up(static_cast<size_t>(cfg_.swa_window) + swa_extra,
                                           static_cast<size_t>(cfg_.page_tokens));
                 pool.max_tokens = std::min(cfg_.max_context, static_cast<int>(ring));
             } else {
@@ -374,8 +509,11 @@ Status PagedKVCache::init(const KVCacheConfig& cfg) {
             }
             pool.max_pages = (pool.max_tokens + cfg_.page_tokens - 1) / cfg_.page_tokens;
 
-            const size_t elem_bytes = (cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) ? 1 : 2;
-            const size_t raw_page = static_cast<size_t>(cfg_.page_tokens) * cfg_.n_kv_heads * pool.head_dim * elem_bytes;
+            const size_t head_row_bytes = (cfg_.dtype == KVCacheDType::Q4_0)
+                                              ? (static_cast<size_t>(pool.head_dim) >> 1)
+                                              : (static_cast<size_t>(pool.head_dim) *
+                                                 ((cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) ? 1 : 2));
+            const size_t raw_page = static_cast<size_t>(cfg_.page_tokens) * cfg_.n_kv_heads * head_row_bytes;
             pool.page_bytes = align_up(raw_page, PAGE_ALIGN);
 
             const size_t pool_bytes = static_cast<size_t>(pool.max_pages) * pool.page_bytes;
@@ -385,7 +523,7 @@ Status PagedKVCache::init(const KVCacheConfig& cfg) {
             pool.v_pool.zero();
             total_vram_bytes_ += pool_bytes * 2;
 
-            if (cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) {
+            if (cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0 || cfg_.dtype == KVCacheDType::Q4_0) {
                 pool.scale_elems_per_page = static_cast<size_t>(cfg_.page_tokens) * cfg_.n_kv_heads * (pool.head_dim / 32);
             }
             if (pool.scale_elems_per_page > 0) {
@@ -474,7 +612,6 @@ void PagedKVCache::truncate(int new_seq_len, cudaStream_t stream) {
 
 void PagedKVCache::copy_kv_slot(int dst_pos, int src_pos, cudaStream_t stream) {
     if (dst_pos == src_pos) return;
-    const size_t elem_bytes = (cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) ? 1 : 2;
     for (auto& pool : phys_layers_) {
         const int d_ring = dst_pos % pool.max_tokens;
         const int s_ring = src_pos % pool.max_tokens;
@@ -482,7 +619,11 @@ void PagedKVCache::copy_kv_slot(int dst_pos, int src_pos, cudaStream_t stream) {
         const int s_pp = pool.h_page_table[s_ring / cfg_.page_tokens];
         const int d_sl = d_ring % cfg_.page_tokens;
         const int s_sl = s_ring % cfg_.page_tokens;
-        const size_t slot_bytes = static_cast<size_t>(cfg_.n_kv_heads) * pool.head_dim * elem_bytes;
+        const size_t head_row_bytes = (cfg_.dtype == KVCacheDType::Q4_0)
+                                          ? (static_cast<size_t>(pool.head_dim) >> 1)
+                                          : (static_cast<size_t>(pool.head_dim) *
+                                             ((cfg_.dtype == KVCacheDType::FP8_E4M3 || cfg_.dtype == KVCacheDType::Q8_0) ? 1 : 2));
+        const size_t slot_bytes = static_cast<size_t>(cfg_.n_kv_heads) * head_row_bytes;
         const size_t d_off = static_cast<size_t>(d_pp) * pool.page_bytes + static_cast<size_t>(d_sl) * slot_bytes;
         const size_t s_off = static_cast<size_t>(s_pp) * pool.page_bytes + static_cast<size_t>(s_sl) * slot_bytes;
         SONIC_CUDA_CHECK(cudaMemcpyAsync(pool.k_pool.as<uint8_t>() + d_off,
@@ -566,6 +707,16 @@ void PagedKVCache::append_kv(int layer,
             pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
             start_pos, nullptr, n_tokens, cfg_.n_kv_heads, pool.head_dim,
             cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::Q4_0) {
+        const int threads = 256; // 8 warps
+        kernel_append_kv_q4<<<grid, threads, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            start_pos, nullptr, n_tokens, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
     }
 }
 
@@ -588,6 +739,14 @@ void PagedKVCache::append_kv_batched_gpu(int layer,
     dim3 grid(static_cast<unsigned>(batch_size), static_cast<unsigned>(cfg_.n_kv_heads));
     if (cfg_.dtype == KVCacheDType::FP8_E4M3) {
         kernel_append_kv_batched_fp8<<<grid, 256, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(), d_kv_slots,
+            batch_size, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::Q4_0) {
+        kernel_append_kv_batched_q4<<<grid, 256, 0, stream>>>(
             d_k, d_v,
             pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
             pool.k_scales.as<float>(), pool.v_scales.as<float>(),
@@ -639,6 +798,15 @@ void PagedKVCache::append_kv_gpu_pos(int layer,
             cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
     } else if (cfg_.dtype == KVCacheDType::Q8_0) {
         kernel_append_kv_q8<<<grid, 256, 0, stream>>>(
+            d_k, d_v,
+            pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
+            pool.k_scales.as<float>(), pool.v_scales.as<float>(),
+            pool.d_page_table.as<int32_t>(),
+            pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
+            0, d_pos, n_tokens, cfg_.n_kv_heads, pool.head_dim,
+            cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
+    } else if (cfg_.dtype == KVCacheDType::Q4_0) {
+        kernel_append_kv_q4<<<grid, 256, 0, stream>>>(
             d_k, d_v,
             pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
             pool.k_scales.as<float>(), pool.v_scales.as<float>(),

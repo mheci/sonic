@@ -567,7 +567,7 @@ Status Gemma4MtpDrafter::load(const std::string& mtp_gguf_path, const ModelConfi
         d_logits_.allocate(static_cast<size_t>(n_vocab_) * sizeof(float));
     }
     const int max_hd = std::max(head_dim_swa_, head_dim_global_);
-    d_split_kv_.allocate(static_cast<size_t>(8 * n_heads_ * 12) * (max_hd + 2) * sizeof(float));
+    d_split_kv_.allocate(static_cast<size_t>(8 * n_heads_ * 40) * (max_hd + 2) * sizeof(float));
     d_attn_sem_.allocate(32 * sizeof(uint32_t));
     d_attn_sem_.zero();
     d_argmax_scratch_.allocate(64ULL * 1024);
@@ -848,7 +848,8 @@ void Gemma4MtpDrafter::run_draft_steps_body(const ManagedTensor* target_tok_embd
             margs.lm_mode         = active_lm_mode;
             margs.v_short         = run_shortlist ? v_short_ : n_vocab_;
             margs.kv_dtype        = (target_kv.dtype() == KVCacheDType::FP8_E4M3) ? 1
-                                  : ((target_kv.dtype() == KVCacheDType::Q8_0) ? 2 : 0);
+                                  : ((target_kv.dtype() == KVCacheDType::Q8_0) ? 2
+                                  : ((target_kv.dtype() == KVCacheDType::Q4_0) ? 3 : 0));
             margs.page_tokens     = target_kv.page_tokens();
             margs.d_backbone      = d_backbone_;
             margs.n_ff            = n_ff_;

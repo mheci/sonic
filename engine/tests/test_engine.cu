@@ -1343,7 +1343,7 @@ int main() try {
         sonic::CudaBuffer d_o_f32(8 * HQ * HD * sizeof(float));
         sonic::CudaBuffer d_o_f16(8 * HQ * HD * sizeof(__half));
         sonic::CudaBuffer d_o_q8(8 * HQ * (HD / 32) * sizeof(sonic::kernels::BlockQ8_1));
-        sonic::CudaBuffer d_split(HQ * 8 * (HD + 2) * sizeof(float));
+        sonic::CudaBuffer d_split(HQ * 32 * (HD + 2) * sizeof(float));
         sonic::CudaBuffer d_cnt(16 * sizeof(int32_t));
         d_cnt.zero();
 
@@ -2097,6 +2097,138 @@ int main() try {
                     std::fprintf(stderr, "[HIGH-B] Failed to load model: %s\n", lst.message.c_str());
                 }
             }
+        }
+    }
+
+    // Verify reasoning / thinking defaults OFF and Gemma 4 template omits <|think|> when disabled
+    {
+        sonic::GenerateRequest greq;
+        EXPECT_TRUE(!greq.enable_thinking, "GenerateRequest::enable_thinking defaults to false");
+        sonic::Tokenizer tok;
+        std::vector<sonic::ChatMessage> msgs = {
+            {"user", "Hi"},
+            {"assistant", "<|channel>thought\nsecret scratchpad\n<channel|>Hello!"},
+            {"user", "What is 2+2?"}
+        };
+        const std::string off_prompt = tok.format_chat(msgs, "", true, false);
+        const std::string on_prompt  = tok.format_chat(msgs, "", true, true);
+        EXPECT_TRUE(off_prompt.find("<|think|>") == std::string::npos, "Thinking OFF omits <|think|>");
+        EXPECT_TRUE(off_prompt.find("secret scratchpad") == std::string::npos, "Assistant history strips thought block");
+        EXPECT_TRUE(off_prompt.find("Hello!") != std::string::npos, "Assistant history preserves visible answer");
+        EXPECT_TRUE(on_prompt.find("<|think|>") != std::string::npos, "Thinking ON includes <|think|>");
+    }
+
+    // Test FP8_E4M3 and Q4_0 KV Cache: FA2 Prefill, 24-split GQA M=1 Decode, Verify GQA, & MTP GQA-2
+    {
+        std::printf("[TEST] 128K Compact KV (FP8_E4M3 & Q4_0): FA2 Prefill + 24-Split GQA M=1 + Verify GQA...\n");
+        constexpr int T_KV = 320;
+        constexpr int HQ = 8;
+        constexpr int HKV = 2;
+        constexpr int HD = 512;
+        std::mt19937 rng2(20261227);
+        std::uniform_real_distribution<float> dist2(-0.25f, 0.25f);
+        std::vector<float> h_q(T_KV * HQ * HD), h_k(T_KV * HKV * HD), h_v(T_KV * HKV * HD);
+        for (float& x : h_q) x = dist2(rng2);
+        for (float& x : h_k) x = dist2(rng2);
+        for (float& x : h_v) x = dist2(rng2);
+
+        // Exact FP32 CPU reference for last token (pos = T_KV - 1)
+        std::vector<float> ref_last(HQ * HD, 0.0f);
+        for (int qh = 0; qh < HQ; ++qh) {
+            const int kvh = qh / (HQ / HKV);
+            std::vector<float> sc(T_KV);
+            float m = -1e30f;
+            for (int k = 0; k < T_KV; ++k) {
+                double dot = 0.0;
+                for (int d = 0; d < HD; ++d) dot += h_q[((T_KV - 1) * HQ + qh) * HD + d] * h_k[(k * HKV + kvh) * HD + d];
+                sc[k] = static_cast<float>(dot);
+                m = std::max(m, sc[k]);
+            }
+            float l = 0.0f;
+            for (float& v : sc) { v = std::exp(v - m); l += v; }
+            for (int d = 0; d < HD; ++d) {
+                double acc = 0.0;
+                for (int k = 0; k < T_KV; ++k) acc += (sc[k] / l) * h_v[(k * HKV + kvh) * HD + d];
+                ref_last[qh * HD + d] = static_cast<float>(acc);
+            }
+        }
+
+        sonic::CudaBuffer d_q(h_q.size() * sizeof(float));
+        sonic::CudaBuffer d_k(h_k.size() * sizeof(float));
+        sonic::CudaBuffer d_v(h_v.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_q.data(), h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_k.data(), h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_v.data(), h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (auto dt : {sonic::KVCacheDType::FP8_E4M3, sonic::KVCacheDType::Q4_0}) {
+            const float tol = (dt == sonic::KVCacheDType::FP8_E4M3) ? 0.015f : 0.045f;
+            sonic::KVCacheConfig kc;
+            kc.n_layers = 1; kc.n_kv_heads = HKV; kc.head_dim_global = HD; kc.head_dim_swa = 256;
+            kc.swa_window = 0; kc.max_context = 512; kc.page_tokens = 16; kc.dtype = dt;
+            kc.is_swa = {false}; kc.kv_source = {0};
+            sonic::PagedKVCache kv2;
+            EXPECT_TRUE(kv2.init(kc).ok, "Compact KV init");
+            kv2.append_kv(0, d_k.as<float>(), d_v.as<float>(), 0, T_KV, nullptr);
+            kv2.set_seq_len(T_KV);
+
+            // 1. FA2 Tensor Core Prefill (M=64 at start_pos=T_KV-64)
+            sonic::CudaBuffer d_o_pf(64 * HQ * HD * sizeof(float));
+            sonic::kernels::flash_attention_prefill(
+                d_q.as<float>() + static_cast<size_t>(T_KV - 64) * HQ * HD,
+                kv2, 0, d_o_pf.as<float>(), T_KV - 64, 64, HQ, 1.0f, nullptr, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got_pf(HQ * HD);
+            SONIC_CUDA_CHECK(cudaMemcpy(got_pf.data(), d_o_pf.as<float>() + static_cast<size_t>(63) * HQ * HD,
+                                        got_pf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float err_pf = 0.0f;
+            for (int i = 0; i < HQ * HD; ++i) err_pf = std::max(err_pf, std::fabs(got_pf[i] - ref_last[i]));
+            EXPECT_NEAR(err_pf, 0.0f, tol, dt == sonic::KVCacheDType::FP8_E4M3 ? "FP8 FA2 Prefill accuracy" : "Q4_0 FA2 Prefill accuracy");
+
+            // 2. 24-Split GQA M=1 Decode
+            sonic::CudaBuffer d_o_m1(HQ * HD * sizeof(float));
+            sonic::CudaBuffer d_sp(HQ * 32 * (HD + 2) * sizeof(float));
+            sonic::CudaBuffer d_cnt(16 * sizeof(int32_t));
+            d_cnt.zero();
+            bool ok_m1 = sonic::kernels::flash_decoding_gqa_m1(
+                d_q.as<float>() + static_cast<size_t>(T_KV - 1) * HQ * HD,
+                kv2, 0, d_o_m1.as<float>(), nullptr, d_sp.as<float>(),
+                d_cnt.as<int32_t>(), kv2.d_seq_len(), HQ, 1.0f, nullptr);
+            EXPECT_TRUE(ok_m1, "Compact KV flash_decoding_gqa_m1 dispatched");
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got_m1(HQ * HD);
+            SONIC_CUDA_CHECK(cudaMemcpy(got_m1.data(), d_o_m1.data(), got_m1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float err_m1 = 0.0f;
+            for (int i = 0; i < HQ * HD; ++i) err_m1 = std::max(err_m1, std::fabs(got_m1[i] - ref_last[i]));
+            EXPECT_NEAR(err_m1, 0.0f, tol, dt == sonic::KVCacheDType::FP8_E4M3 ? "FP8 24-Split GQA M=1 accuracy" : "Q4_0 24-Split GQA M=1 accuracy");
+
+            // 3. Shared-KV Multi-Query Tensor Core Split-KV Verify M=16 (with non-linear tree mask!)
+            int32_t sp0 = T_KV - 16;
+            uint32_t h_tmask[16];
+            for (int m = 0; m < 16; ++m) h_tmask[m] = (1u << (m + 1)) - 1u;
+            sonic::CudaBuffer d_sp0(sizeof(int32_t)), d_tm(sizeof(h_tmask));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_sp0.data(), &sp0, sizeof(int32_t), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_tm.data(), h_tmask, sizeof(h_tmask), cudaMemcpyHostToDevice));
+            sonic::CudaBuffer d_o_v(16 * HQ * HD * sizeof(float));
+            sonic::CudaBuffer d_sp_v(16ULL * HQ * 24 * (HD + 2) * sizeof(float));
+            sonic::CudaBuffer d_cnt_v(16 * sizeof(int32_t));
+            d_cnt_v.zero();
+            bool ok_v = sonic::kernels::flash_attention_verify_gqa(
+                d_q.as<float>() + static_cast<size_t>(T_KV - 16) * HQ * HD,
+                kv2, 0, d_o_v.as<float>(), nullptr, nullptr,
+                d_sp0.as<int32_t>(), d_tm.as<uint32_t>(), 16, HQ, 1.0f, nullptr,
+                d_sp_v.as<float>(), d_cnt_v.as<int32_t>());
+            EXPECT_TRUE(ok_v, "Shared-KV TC Verify GQA M=16 dispatched");
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got_v(HQ * HD);
+            SONIC_CUDA_CHECK(cudaMemcpy(got_v.data(), d_o_v.as<float>() + static_cast<size_t>(15) * HQ * HD,
+                                        got_v.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float err_v = 0.0f;
+            for (int i = 0; i < HQ * HD; ++i) err_v = std::max(err_v, std::fabs(got_v[i] - ref_last[i]));
+            EXPECT_NEAR(err_v, 0.0f, tol, dt == sonic::KVCacheDType::FP8_E4M3 ? "FP8 Shared-KV TC Verify M=16 accuracy" : "Q4_0 Shared-KV TC Verify M=16 accuracy");
+            // Verify M=1 and Shared-KV TC Verify M=16 agree tightly (within 2e-3 due to FP16 Q/K/V TC input!)
+            float diff_mv = 0.0f;
+            for (int i = 0; i < HQ * HD; ++i) diff_mv = std::max(diff_mv, std::fabs(got_m1[i] - got_v[i]));
+            EXPECT_NEAR(diff_mv, 0.0f, 2e-3f, "Compact KV M=1 vs Shared-KV TC Verify M=16 parity");
         }
     }
 

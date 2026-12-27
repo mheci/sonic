@@ -17,6 +17,7 @@ sonic::MemoryTierMode parse_tier(const std::string& s) {
 sonic::KVCacheDType parse_kv_dtype(const std::string& s) {
     if (s == "fp8" || s == "FP8" || s == "fp8_e4m3") return sonic::KVCacheDType::FP8_E4M3;
     if (s == "q8" || s == "Q8" || s == "q8_0") return sonic::KVCacheDType::Q8_0;
+    if (s == "q4" || s == "Q4" || s == "q4_0") return sonic::KVCacheDType::Q4_0;
     return sonic::KVCacheDType::F16;
 }
 
@@ -79,13 +80,15 @@ int main(int argc, char** argv) {
         else if (a == "--kv-dtype") load_opts.kv_dtype = parse_kv_dtype(next());
         else if (a == "--lm-head-q4") load_opts.lm_head_q4 = true;
         else if (a == "--ctx") load_opts.max_context = std::stoi(next());
-        else if (a == "--think") gen_req.enable_thinking = true;
+        else if (a == "--think" || a == "--thinking") gen_req.enable_thinking = true;
+        else if (a == "--no-thinking") gen_req.enable_thinking = false;
         else if (a == "--raw") raw_mode = true;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: sonic-cli --model <gguf|safetensors> --prompt <text> "
                         "[--image <path>] [--audio <wav>] [--mtp [path]] [--spec-tree] [--spec-hybrid] "
                         "[--no-spec] [--warmup] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
-                        "[--kv-dtype f16|fp8|q8] [--ctx 4096] [--max-tokens 128] [--temp 0.0]\n");
+                        "[--kv-dtype f16|fp8|q8] [--ctx 4096] [--max-tokens 128] [--temp 0.0] "
+                        "[--no-thinking|--thinking]\n");
             return 0;
         }
     }

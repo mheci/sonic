@@ -606,7 +606,7 @@ void Gemma4Model::ensure_scratch(int max_tokens, int max_out) {
     d_logits_.allocate(Mout * cfg_.n_vocab * sizeof(float));
     d_greedy_ids_.allocate(128 * sizeof(int32_t));
     d_lm_argmax_scratch_.allocate(512ULL * 1024);
-    d_split_kv_.allocate(static_cast<size_t>(cfg_.n_heads) * 8 * (max_hd + 2) * sizeof(float));
+    d_split_kv_.allocate(static_cast<size_t>(cfg_.n_heads) * 32 * (max_hd + 2) * sizeof(float));
     d_attn_counters_.allocate(64 * sizeof(int32_t));
     d_attn_counters_.zero();
     const size_t max_k = static_cast<size_t>(std::max({cfg_.n_embd, cfg_.n_ff, static_cast<int>(max_q_dim)}));
@@ -1287,7 +1287,10 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                 (wo_q4 && !use_q8k_high_b) ? q8 : nullptr,
                 wo_f16_direct ? d_f16_x_scratch_.data() : nullptr,
                 d_kv_base_pos_.as<int32_t>(), d_tree_mask_.as<uint32_t>(),
-                M, cfg_.n_heads, cfg_.attn_scale, stream);
+                M, cfg_.n_heads, cfg_.attn_scale, stream,
+                (M <= 32 && d_f16_y_scratch_.size() >= static_cast<size_t>(M) * cfg_.n_heads * 24 * (hd + 2) * sizeof(float))
+                    ? d_f16_y_scratch_.as<float>() : nullptr,
+                d_attn_counters_.as<int32_t>());
             if (!attn_fused_out) {
                 kernels::flash_attention_prefill(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
                                                  0, M, cfg_.n_heads, cfg_.attn_scale, stream,
