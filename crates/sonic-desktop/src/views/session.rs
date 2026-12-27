@@ -718,7 +718,8 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
     let (model_name_label, model_mods_badge) = if let Some(entry) = active_entry {
         let clean = entry
             .name
-            .strip_suffix(".gguf")
+            .strip_suffix(".sonic")
+            .or_else(|| entry.name.strip_suffix(".gguf"))
             .or_else(|| entry.name.strip_suffix(".safetensors"))
             .unwrap_or(&entry.name)
             .to_owned();
@@ -839,7 +840,9 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
 
     let left_controls = row()
         .gap(4.0)
-        .shrink_by(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_x()
         .center_y()
         .child(
             row()
@@ -981,6 +984,9 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .label("Configure folders and internet for this thread")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
+                .min_w(0.0)
+                .shrink()
+                .clip_x()
                 .px(6.5)
                 .py(4.0)
                 .gap(4.5)
@@ -993,12 +999,18 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                     app.model_picker_open = false;
                     app.context_popover_open = false;
                 })
-                .child(svg_icon(&icons::SHIELD, 12.0, t.tone_fg(policy_tone)))
+                .child(row().shrink_by(0.0).child(svg_icon(
+                    &icons::SHIELD,
+                    12.0,
+                    t.tone_fg(policy_tone),
+                )))
                 .child(
                     text(policy_summary)
                         .font(t.text_xs())
                         .color(t.text_muted)
-                        .nowrap(),
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
                 ),
         );
 
@@ -1058,10 +1070,10 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         })
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .max_w(156.0)
         .min_w(0.0)
         .shrink()
-        .px(8.0)
+        .clip_x()
+        .px(7.0)
         .py(4.0)
         .gap(5.0)
         .radius(6.0)
@@ -1200,77 +1212,99 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .nowrap(),
         );
 
-    let right_controls = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .justify_end()
-        .gap(4.0)
+    let effort_pill = row()
+        .key("picker-effort")
+        .role("button")
+        .label("Cycle reasoning effort")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .shrink_by(0.0)
+        .px(6.0)
+        .py(4.0)
+        .radius(6.0)
+        .hover(t.hover)
         .center_y()
-        .child(model_pill)
-        .child(thinking_pill)
-        .child(context_pill)
+        .on_press(|app: &mut SonicLinuxApp| app.cycle_effort())
+        .child(
+            text(s.reasoning_effort.label())
+                .font(t.text_xs())
+                .color(t.text_muted)
+                .nowrap(),
+        );
+
+    let model_row = col()
+        .key("composer-model-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(el().w_full().h(t.hairline_width).fill(t.border_subtle))
         .child(
             row()
-                .key("picker-effort")
-                .role("button")
-                .label("Cycle reasoning effort")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .shrink_by(0.0)
-                .px(6.0)
-                .py(4.0)
-                .radius(6.0)
-                .hover(t.hover)
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .justify_between()
                 .center_y()
-                .on_press(|app: &mut SonicLinuxApp| app.cycle_effort())
                 .child(
-                    text(s.reasoning_effort.label())
-                        .font(t.text_xs())
-                        .color(t.text_muted)
-                        .nowrap(),
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_x()
+                        .center_y()
+                        .child(model_pill),
+                )
+                .child(
+                    row()
+                        .shrink_by(0.0)
+                        .gap(5.0)
+                        .center_y()
+                        .child(thinking_pill)
+                        .child(context_pill)
+                        .child(effort_pill),
                 ),
-        )
-        .child(if s.live_gen.active {
-            row()
-                .key("composer-send-btn")
-                .role("button")
-                .label("Stop generation")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .shrink_by(0.0)
-                .size(30.0, 30.0)
-                .radius(999.0)
-                .fill(t.danger)
-                .border(1.0, t.danger)
-                .hover(t.danger.brightness(1.1))
-                .center()
-                .on_press(|app: &mut SonicLinuxApp| app.stop_generation())
-                .child(svg_icon(&icons::STOP, 13.0, t.on_accent))
-        } else {
-            row()
-                .key("composer-send-btn")
-                .role("button")
-                .label("Send message")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .shrink_by(0.0)
-                .size(30.0, 30.0)
-                .radius(999.0)
-                .fill(if has_text { t.accent } else { t.surface_active })
-                .border(1.0, if has_text { t.accent } else { t.border_strong })
-                .hover(if has_text {
-                    t.accent.brightness(1.08)
-                } else {
-                    t.hover
-                })
-                .center()
-                .on_press(|app: &mut SonicLinuxApp| app.submit_composer())
-                .child(svg_icon(
-                    &icons::ARROW_UP,
-                    14.0,
-                    if has_text { t.on_accent } else { t.text },
-                ))
-        });
+        );
+
+    let send_btn = if s.live_gen.active {
+        row()
+            .key("composer-send-btn")
+            .role("button")
+            .label("Stop generation")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .shrink_by(0.0)
+            .size(30.0, 30.0)
+            .radius(999.0)
+            .fill(t.danger)
+            .border(1.0, t.danger)
+            .hover(t.danger.brightness(1.1))
+            .center()
+            .on_press(|app: &mut SonicLinuxApp| app.stop_generation())
+            .child(svg_icon(&icons::STOP, 13.0, t.on_accent))
+    } else {
+        row()
+            .key("composer-send-btn")
+            .role("button")
+            .label("Send message")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .shrink_by(0.0)
+            .size(30.0, 30.0)
+            .radius(999.0)
+            .fill(if has_text { t.accent } else { t.surface_active })
+            .border(1.0, if has_text { t.accent } else { t.border_strong })
+            .hover(if has_text {
+                t.accent.brightness(1.08)
+            } else {
+                t.hover
+            })
+            .center()
+            .on_press(|app: &mut SonicLinuxApp| app.submit_composer())
+            .child(svg_icon(
+                &icons::ARROW_UP,
+                14.0,
+                if has_text { t.on_accent } else { t.text },
+            ))
+    };
 
     let toolbar = row()
         .key("composer-toolbar")
@@ -1280,9 +1314,10 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .justify_between()
         .center_y()
         .child(left_controls)
-        .child(right_controls);
+        .child(send_btn);
 
-    let composer_card = apply_composer_elevation(t, box_col.child(input).child(toolbar));
+    let composer_card =
+        apply_composer_elevation(t, box_col.child(input).child(model_row).child(toolbar));
 
     let mut stack = col()
         .key("composer-stack")
