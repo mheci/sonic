@@ -6,6 +6,7 @@ members = [
     "crates/sonic-agent",
     "crates/sonic-ext",
     "crates/sonic-agentd",
+    "crates/sonic-linux",
 ]
 
 [workspace.package]
@@ -35,3 +36,4 @@ cron = "0.13"
 base64 = "0.22"
 regex = "1"
 dirs = "6"
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }

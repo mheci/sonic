@@ -1,0 +1,30 @@
+[package]
+name = "sonic-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sonic native GPU-rendered Linux desktop shell powered by anomalyco/rune"
+
+[lib]
+name = "sonic_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sonic-linux"
+path = "src/main.rs"
+
+[dependencies]
+sonic-protocol = { path = "../sonic-protocol" }
+sonic-sandbox = { path = "../sonic-sandbox" }
+sonic-agent = { path = "../sonic-agent" }
+sonic-ext = { path = "../sonic-ext" }
+rune.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
