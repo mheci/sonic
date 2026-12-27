@@ -6,6 +6,8 @@ members = [
     "crates/sonic-agent",
     "crates/sonic-ext",
     "crates/sonic-agentd",
+    "crates/sonic-lsp",
+    "crates/sonic-checkers",
 ]
 
 [workspace.package]
@@ -35,3 +37,5 @@ cron = "0.13"
 base64 = "0.22"
 regex = "1"
 dirs = "6"
+sha2 = "0.10"
+url = "2"
