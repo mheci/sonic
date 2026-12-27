@@ -15,16 +15,16 @@ use rune::{
 };
 use sonic_agent::DiffLineKind;
 
-use crate::config::{
-    FilesystemJailMode, GpuOffloadTier, KvQuantMode, NetworkIsolation, SettingsSection,
-};
+use crate::config::{GpuOffloadTier, KvQuantMode, SettingsSection};
 use crate::harness::{AgentRoleStatus, SkillOriginFilter};
-use crate::inbox::{SandboxProfile, ThreadNetworkPolicy, TimelineEntryKind};
+use crate::inbox::{
+    FilesystemAccessPreset, SandboxProfile, ThreadNetworkPolicy, TimelineEntryKind,
+};
 use crate::soul::SoulScope;
 use crate::state::{CenterView, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
-    Locale, SonicTokens, ThemeMode, Tone, code_block, icon_pill_button, icons, keycap, kv_pair,
-    micro_badge, pill_button, progress_meter, project_badge, render_markdown, status_dot,
+    Locale, SonicTokens, ThemeMode, Tone, code_block, hairline_h, icon_pill_button, icons, keycap,
+    kv_pair, micro_badge, pill_button, progress_meter, project_badge, render_markdown, status_dot,
     surface_card, svg_icon,
 };
 
@@ -2177,9 +2177,37 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
 fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let sb = &s.config.sandbox;
-    let policy = s.active_thread_policy();
+    let thread_policy = s.active_thread_policy();
+    let global_policy = &s.default_thread_policy;
+    let thread_scope = s.current_thread_scope_label();
 
-    // Per-thread Allowed Folders list (granular, zero vague presets)
+    // =========================================================================
+    // SECTION 1: CURRENT THREAD SETTINGS (scoped exclusively to active/draft thread)
+    // =========================================================================
+    let mut thread_fs_row = row().gap(4.0).flex_wrap().center_y();
+    for preset in FilesystemAccessPreset::ALL {
+        thread_fs_row = thread_fs_row.child(pill_button(
+            t,
+            format!("cfg-sb-thread-fs-{}", preset.short_label().to_lowercase()),
+            preset.label(),
+            thread_policy.filesystem_preset == preset,
+            false,
+            move |app: &mut SonicLinuxApp| app.set_thread_filesystem_preset(preset),
+        ));
+    }
+
+    let mut thread_net_row = row().gap(4.0).flex_wrap().center_y();
+    for net in ThreadNetworkPolicy::ALL {
+        thread_net_row = thread_net_row.child(pill_button(
+            t,
+            format!("cfg-sb-tnet-{}", net.short_label().to_lowercase()),
+            net.label(),
+            thread_policy.network == net,
+            false,
+            move |app: &mut SonicLinuxApp| app.set_thread_network_policy(net),
+        ));
+    }
+
     let mut allowed_dirs_card = col()
         .w_full()
         .radius(10.0)
@@ -2187,17 +2215,17 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .fill(t.panel_subtle)
         .border(t.hairline_width, t.border_subtle);
 
-    if policy.allowed_dirs.is_empty() {
+    if thread_policy.allowed_dirs.is_empty() {
         allowed_dirs_card = allowed_dirs_card.child(
             row().w_full().px(14.0).py(12.0).child(
-                text("No folders allowed for this thread yet — click Browse folder below.")
+                text("No extra folders mounted for this thread yet — select a project or click Browse folder.")
                     .font(t.text_xs())
                     .color(t.text_faint),
             ),
         );
     } else {
-        for (idx, rule) in policy.allowed_dirs.iter().enumerate() {
-            let is_last = idx + 1 == policy.allowed_dirs.len();
+        for (idx, rule) in thread_policy.allowed_dirs.iter().enumerate() {
+            let is_last = idx + 1 == thread_policy.allowed_dirs.len();
             allowed_dirs_card = allowed_dirs_card.child(
                 row()
                     .key(format!("cfg-sb-dir-{idx}"))
@@ -2273,7 +2301,7 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(
             text_input(&s.sandbox_dir_input, t.mono_sm())
                 .key("cfg-sb-dir-input")
-                .label("Allow folder for this thread")
+                .label("Allow folder for current thread")
                 .grow(1.0)
                 .fill(Color::TRANSPARENT)
                 .color(t.text)
@@ -2305,7 +2333,7 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .center_y()
                 .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
                     let opts = FileDialogOptions {
-                        title: "Choose Folder to Allow for This Thread".into(),
+                        title: "Choose Folder to Allow for Current Thread".into(),
                         ..Default::default()
                     };
                     tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
@@ -2335,49 +2363,7 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             |app: &mut SonicLinuxApp| app.add_thread_allowed_dir_from_input(),
         ));
 
-    let mut thread_net_row = row().gap(4.0).flex_wrap().center_y();
-    for net in ThreadNetworkPolicy::ALL {
-        thread_net_row = thread_net_row.child(pill_button(
-            t,
-            format!("cfg-sb-tnet-{}", net.short_label().to_lowercase()),
-            net.label(),
-            policy.network == net,
-            false,
-            move |app: &mut SonicLinuxApp| app.set_thread_network_policy(net),
-        ));
-    }
-
-    let mut default_net_row = row().gap(4.0).flex_wrap().center_y();
-    for net in NetworkIsolation::ALL {
-        default_net_row = default_net_row.child(pill_button(
-            t,
-            format!("cfg-sb-net-{}", net.label()),
-            net.label(),
-            sb.network == net,
-            false,
-            move |app: &mut SonicLinuxApp| {
-                app.config.sandbox.network = net;
-                app.config.sandbox.default_profile = SandboxProfile::Custom;
-            },
-        ));
-    }
-
-    let mut fs_row = row().gap(4.0).flex_wrap().center_y();
-    for fs_mode in FilesystemJailMode::ALL {
-        fs_row = fs_row.child(pill_button(
-            t,
-            format!("cfg-sb-fs-{}", fs_mode.label()),
-            fs_mode.label(),
-            sb.filesystem == fs_mode,
-            false,
-            move |app: &mut SonicLinuxApp| {
-                app.config.sandbox.filesystem = fs_mode;
-                app.config.sandbox.default_profile = SandboxProfile::Custom;
-            },
-        ));
-    }
-
-    let policy_card = col()
+    let thread_rules_card = col()
         .w_full()
         .radius(10.0)
         .continuous_corners()
@@ -2385,23 +2371,315 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .border(t.hairline_width, t.border_subtle)
         .child(setting_row(
             t,
-            "This thread's internet access",
-            policy.network.description(),
+            "Filesystem access preset",
+            thread_policy.filesystem_preset.description(),
+            thread_fs_row,
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Internet access",
+            thread_policy.network.description(),
             thread_net_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Default internet for new threads",
-            "Starting network rule when you open a fresh session",
-            default_net_row,
+            "Hide .env, SSH & AWS secrets",
+            "Block secret file reads in this thread even under relaxed filesystem presets",
+            toggle_pill(
+                t,
+                "cfg-sb-thread-secrets",
+                thread_policy.block_secrets,
+                |app: &mut SonicLinuxApp| app.toggle_thread_block_secrets(),
+            ),
+            true,
+        ));
+
+    let thread_scope_section = col()
+        .key("settings-sandbox-current-thread")
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.panel)
+        .border(t.hairline_width, t.accent.alpha(0.35))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(micro_badge(t, "CURRENT THREAD", Tone::Accent))
+                        .child(
+                            text(thread_scope)
+                                .font(t.text_sm_bold())
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            "cfg-sb-reset-thread",
+                            "Reset to global",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| app.reset_thread_policy_to_global(),
+                        ))
+                        .child(pill_button(
+                            t,
+                            "cfg-sb-promote-global",
+                            "Save as global default",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| app.save_thread_policy_as_global_default(),
+                        )),
+                ),
+        )
+        .child(
+            text(
+                "Changes here apply ONLY to this session and never overwrite your Global Defaults.",
+            )
+            .font(t.text_xs())
+            .color(t.text_faint),
+        )
+        .child(thread_rules_card)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Allowed folders for this thread")
+                        .font(t.text_xs_bold())
+                        .color(t.text_muted),
+                )
+                .child(allowed_dirs_card)
+                .child(add_dir_bar),
+        );
+
+    // =========================================================================
+    // SECTION 2: GLOBAL SANDBOX DEFAULTS (starting rules for NEW threads + OS limits)
+    // =========================================================================
+    let mut global_fs_row = row().gap(4.0).flex_wrap().center_y();
+    for preset in FilesystemAccessPreset::ALL {
+        global_fs_row = global_fs_row.child(pill_button(
+            t,
+            format!("cfg-sb-global-fs-{}", preset.short_label().to_lowercase()),
+            preset.label(),
+            global_policy.filesystem_preset == preset,
+            false,
+            move |app: &mut SonicLinuxApp| app.set_global_filesystem_preset(preset),
+        ));
+    }
+
+    let mut global_net_row = row().gap(4.0).flex_wrap().center_y();
+    for net in ThreadNetworkPolicy::ALL {
+        global_net_row = global_net_row.child(pill_button(
+            t,
+            format!("cfg-sb-gnet-{}", net.short_label().to_lowercase()),
+            net.label(),
+            global_policy.network == net,
+            false,
+            move |app: &mut SonicLinuxApp| app.set_global_network_policy(net),
+        ));
+    }
+
+    let mut global_dirs_card = col()
+        .w_full()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle);
+    if global_policy.allowed_dirs.is_empty() {
+        global_dirs_card = global_dirs_card.child(
+            row().w_full().px(14.0).py(10.0).child(
+                text("No global folders mounted by default — new threads start with No project unless you pick one.")
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            ),
+        );
+    } else {
+        for (idx, rule) in global_policy.allowed_dirs.iter().enumerate() {
+            let is_last = idx + 1 == global_policy.allowed_dirs.len();
+            global_dirs_card = global_dirs_card.child(
+                row()
+                    .key(format!("cfg-sb-gdir-{idx}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(9.0)
+                    .gap(10.0)
+                    .justify_between()
+                    .center_y()
+                    .border_sides(
+                        [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
+                        t.border_subtle,
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(rule.short_name())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(rule.path.clone())
+                                    .font(t.mono_xs())
+                                    .color(t.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .child(pill_button(
+                                t,
+                                format!("cfg-sb-gdir-rw-{idx}"),
+                                if rule.writable {
+                                    "Read & Write"
+                                } else {
+                                    "Read only"
+                                },
+                                rule.writable,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.toggle_global_dir_writable(idx),
+                            ))
+                            .child(pill_button(
+                                t,
+                                format!("cfg-sb-gdir-rm-{idx}"),
+                                "Remove",
+                                false,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.remove_global_allowed_dir(idx),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    let add_global_dir_bar = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.composer_bg)
+        .border(t.hairline_width, t.border_strong)
+        .center_y()
+        .child(svg_icon(&icons::FOLDER_ADD_LEFT, 15.0, t.text_muted))
+        .child(
+            text_input(&s.global_sandbox_dir_input, t.mono_sm())
+                .key("cfg-sb-gdir-input")
+                .label("Add global default allowed folder")
+                .grow(1.0)
+                .fill(Color::TRANSPARENT)
+                .color(t.text)
+                .placeholder(
+                    "Optional folder allowed by default in every new thread...",
+                    t.text_faint,
+                )
+                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                    &mut app.global_sandbox_dir_input
+                }))
+                .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                    app.add_global_allowed_dir_from_input();
+                }),
+        )
+        .child(
+            row()
+                .key("cfg-sb-gdir-browse")
+                .role("button")
+                .label("Browse global folder")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(9.0)
+                .py(5.0)
+                .gap(5.0)
+                .radius(7.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_strong)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Choose Default Folder for New Threads".into(),
+                        ..Default::default()
+                    };
+                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => {
+                            app.add_global_allowed_dir(&path.display().to_string(), true);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.last_notice = Some(format!("Folder picker error: {err}"));
+                        }
+                    });
+                })
+                .child(svg_icon(&icons::FOLDER, 12.5, t.text_muted))
+                .child(
+                    text("Browse...")
+                        .font(t.text_xs_bold())
+                        .color(t.text)
+                        .nowrap(),
+                ),
+        )
+        .child(pill_button(
+            t,
+            "cfg-sb-gdir-add",
+            "Add default",
+            false,
+            false,
+            |app: &mut SonicLinuxApp| app.add_global_allowed_dir_from_input(),
+        ));
+
+    let global_policy_card = col()
+        .w_full()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .child(setting_row(
+            t,
+            "Default filesystem preset for new threads",
+            global_policy.filesystem_preset.description(),
+            global_fs_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Default file access for new threads",
-            "Keep edits inside the workspace folder or mount read-only",
-            fs_row,
+            "Default internet for new threads",
+            global_policy.network.description(),
+            global_net_row,
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Default secret protection",
+            "Hide `.env`, SSH, and AWS keys automatically in new threads",
+            toggle_pill(
+                t,
+                "cfg-sb-global-secrets",
+                global_policy.block_secrets,
+                |app: &mut SonicLinuxApp| app.toggle_global_block_secrets(),
+            ),
             false,
         ))
         .child(setting_row(
@@ -2436,23 +2714,20 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "Hide secrets & record activity",
-            "Block `.env` and SSH key reads and sign every safety decision",
+            "Record signed audit log",
+            "Sign every sandbox safety decision into a tamper-evident SHA-256 chain",
             toggle_pill(
                 t,
                 "cfg-sb-audit",
-                sb.secret_redaction && sb.hash_chained_audit,
+                sb.hash_chained_audit,
                 |app: &mut SonicLinuxApp| {
-                    let next = !(app.config.sandbox.secret_redaction
-                        && app.config.sandbox.hash_chained_audit);
-                    app.config.sandbox.secret_redaction = next;
-                    app.config.sandbox.hash_chained_audit = next;
+                    app.config.sandbox.hash_chained_audit = !app.config.sandbox.hash_chained_audit;
                 },
             ),
             true,
         ));
 
-    // Plain-English resource limits
+    // Global OS resource limits
     let limits_card = col()
         .w_full()
         .radius(10.0)
@@ -2525,40 +2800,53 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             true,
         ));
 
-    col()
+    let global_scope_section = col()
+        .key("settings-sandbox-global-defaults")
         .w_full()
-        .gap(16.0)
+        .padding(14.0)
+        .gap(12.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_strong)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(micro_badge(t, "GLOBAL DEFAULTS", Tone::Neutral))
+                .child(
+                    text("Defaults for new threads & OS limits")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                ),
+        )
+        .child(
+            text("Applies to newly created threads and host-wide resource limits; existing threads keep their own permissions.")
+                .font(t.text_xs())
+                .color(t.text_faint),
+        )
+        .child(global_policy_card)
         .child(
             col()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .child(
-                    text("Allowed folders for this thread")
-                        .font(t.text_sm_bold())
-                        .color(t.text),
+                    text("Default folders allowed in every new thread")
+                        .font(t.text_xs_bold())
+                        .color(t.text_muted),
                 )
-                .child(allowed_dirs_card)
-                .child(add_dir_bar),
+                .child(global_dirs_card)
+                .child(add_global_dir_bar),
         )
         .child(
             col()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .child(
-                    text("Network & session safety rules")
-                        .font(t.text_sm_bold())
-                        .color(t.text),
-                )
-                .child(policy_card),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    text("Process & resource limits")
-                        .font(t.text_sm_bold())
-                        .color(t.text),
+                    text("Host process & resource limits")
+                        .font(t.text_xs_bold())
+                        .color(t.text_muted),
                 )
                 .child(limits_card),
         )
@@ -2575,7 +2863,14 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .color(t.text_muted)
                         .wrap(),
                 ),
-        )
+        );
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(thread_scope_section)
+        .child(hairline_h(t))
+        .child(global_scope_section)
 }
 
 fn render_settings_projects(s: &SonicLinuxApp, t: &SonicTokens) -> El {

@@ -46,6 +46,7 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 || s.capabilities_popover_open
                 || s.model_picker_open
                 || s.context_popover_open
+                || s.project_picker_open
                 || s.thread_menu_id.is_some()
                 || s.renaming_thread_id.is_some()
                 || s.search_bar_open
@@ -56,6 +57,7 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.capabilities_popover_open = false;
                 s.model_picker_open = false;
                 s.context_popover_open = false;
+                s.project_picker_open = false;
                 s.thread_menu_id = None;
                 s.renaming_thread_id = None;
                 s.search_bar_open = false;
@@ -895,8 +897,8 @@ mod tests {
         assert_eq!(app.harness.open_diagnostic_count(), 0);
         assert_eq!(app.drawer_tab, DrawerTab::Diagnostics);
 
-        // Verify prompt submission appends UserPrompt + headless AssistantReply
-        app.set_center_view(CenterView::Session);
+        // Verify prompt submission inside an active thread appends UserPrompt + headless AssistantReply
+        app.select_thread("thr-desktop-shell");
         let before_len = app.inbox.selected().expect("selected").timeline.len();
         app.composer.text = "Inspect @crates/sonic-desktop/src/lib.rs".to_owned();
         app.submit_composer();
@@ -1645,6 +1647,156 @@ mod tests {
         assert_eq!(app.config.engine.max_output_tokens, 32768);
         app.cycle_max_output_tokens();
         assert_eq!(app.config.engine.max_output_tokens, 2048);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relaxed_fs_presets_thread_vs_global_separation_and_no_project_submenu() {
+        use crate::inbox::{
+            FilesystemAccessPreset, ThreadDirectoryRule, ThreadNetworkPolicy, ThreadSandboxPolicy,
+        };
+        use crate::sandbox_tools::check_path_allowed;
+
+        let tmp =
+            std::env::temp_dir().join(format!("sonic_sandbox_presets_test_{}", std::process::id()));
+        let ws_dir = tmp.join("my_project");
+        let outside_dir = tmp.join("outside_repo");
+        let _ = std::fs::create_dir_all(&ws_dir);
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let ws_file = ws_dir.join("main.rs");
+        let outside_file = outside_dir.join("notes.txt");
+        let secret_file = ws_dir.join(".env");
+        std::fs::write(&ws_file, "fn main() {}").expect("write ws file");
+        std::fs::write(&outside_file, "outside").expect("write outside file");
+        std::fs::write(&secret_file, "API_KEY=123").expect("write secret file");
+
+        // 1. Verify all 6 FilesystemAccessPreset enforcement rules in check_path_allowed
+        let mut pol = ThreadSandboxPolicy {
+            filesystem_preset: FilesystemAccessPreset::Locked,
+            allowed_dirs: vec![ThreadDirectoryRule {
+                path: ws_dir.display().to_string(),
+                writable: true,
+            }],
+            network: ThreadNetworkPolicy::Blocked,
+            allowed_domains: Vec::new(),
+            block_secrets: true,
+        };
+        assert!(check_path_allowed(&ws_file, false, &pol, &ws_dir).is_err());
+
+        pol.filesystem_preset = FilesystemAccessPreset::ReadOnlyWorkspace;
+        assert!(check_path_allowed(&ws_file, false, &pol, &ws_dir).is_ok());
+        assert!(check_path_allowed(&ws_file, true, &pol, &ws_dir).is_err());
+
+        pol.filesystem_preset = FilesystemAccessPreset::WorkspaceWrite;
+        assert!(check_path_allowed(&ws_file, true, &pol, &ws_dir).is_ok());
+        assert!(check_path_allowed(&outside_file, false, &pol, &ws_dir).is_err());
+
+        pol.filesystem_preset = FilesystemAccessPreset::ReadAllWriteWorkspace;
+        assert!(check_path_allowed(&outside_file, false, &pol, &ws_dir).is_ok());
+        assert!(check_path_allowed(&outside_file, true, &pol, &ws_dir).is_err());
+        assert!(check_path_allowed(&ws_file, true, &pol, &ws_dir).is_ok());
+
+        pol.filesystem_preset = FilesystemAccessPreset::FullDisk;
+        assert!(check_path_allowed(&outside_file, true, &pol, &ws_dir).is_ok());
+        assert!(
+            check_path_allowed(&secret_file, false, &pol, &ws_dir).is_err(),
+            "secret guard still protects .env when block_secrets=true"
+        );
+        pol.block_secrets = false;
+        assert!(check_path_allowed(&secret_file, false, &pol, &ws_dir).is_ok());
+
+        // 2. Verify default working dir is `No project` & main-screen project submenu works
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        assert!(app.effective_project_dir().is_none());
+        assert_eq!(app.active_project_label(), "No project");
+
+        // Changing draft/current thread preset must NOT mutate Global Defaults
+        app.set_thread_filesystem_preset(FilesystemAccessPreset::FullDisk);
+        assert_eq!(
+            app.active_thread_policy().filesystem_preset,
+            FilesystemAccessPreset::FullDisk
+        );
+        assert_eq!(
+            app.default_thread_policy.filesystem_preset,
+            FilesystemAccessPreset::WorkspaceWrite
+        );
+
+        // Changing Global Defaults must NOT overwrite current thread
+        app.set_global_filesystem_preset(FilesystemAccessPreset::HomeReadWrite);
+        assert_eq!(
+            app.default_thread_policy.filesystem_preset,
+            FilesystemAccessPreset::HomeReadWrite
+        );
+        assert_eq!(
+            app.active_thread_policy().filesystem_preset,
+            FilesystemAccessPreset::FullDisk
+        );
+
+        // Reset current thread to global defaults syncs cleanly
+        app.reset_thread_policy_to_global();
+        assert_eq!(
+            app.active_thread_policy().filesystem_preset,
+            FilesystemAccessPreset::HomeReadWrite
+        );
+
+        // 3. Render main screen -> open Project Directory Submenu -> pick folder -> clear back to No project
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (px, py) = rt
+            .find("home-project-picker-btn")
+            .expect("home-project-picker-btn on main screen");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("project-picker-popover").is_some());
+        assert!(rt.presented("proj-menu-none").is_some());
+
+        // Close popover via real click on `No project`, verify state, then pick folder and clear back
+        let (nx, ny) = rt.find("proj-menu-none").expect("proj-menu-none option");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.5);
+        assert!(!rt.state.project_picker_open);
+        assert!(rt.find("project-picker-popover").is_none());
+
+        rt.state.select_active_project_dir(Some(ws_dir.clone()));
+        assert_eq!(rt.state.effective_project_dir(), Some(ws_dir.clone()));
+        assert_eq!(rt.state.active_project_label(), "my_project");
+        assert!(
+            rt.state
+                .active_thread_policy()
+                .allowed_dirs
+                .iter()
+                .any(|d| d.path == ws_dir.display().to_string())
+        );
+
+        rt.state.select_active_project_dir(None);
+        assert!(rt.state.effective_project_dir().is_none());
+        assert_eq!(rt.state.active_project_label(), "No project");
+
+        // 4. Click Settings -> Sandbox via real pointer clicks and verify distinct Current Thread & Global Defaults sections
+        let (sx, sy) = rt.find("nav-settings").expect("nav-settings button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.5);
+        let (sbx, sby) = rt
+            .find("settings-tab-sandbox")
+            .expect("settings-tab-sandbox button");
+        rt.pointer_down(sbx, sby);
+        rt.pointer_up(sbx, sby);
+        rt.frame(0.5);
+        assert!(rt.presented("settings-sandbox-current-thread").is_some());
+        assert!(rt.presented("settings-sandbox-global-defaults").is_some());
+        assert!(rt.find("cfg-sb-reset-thread").is_some());
+        assert!(rt.find("cfg-sb-promote-global").is_some());
+        assert!(rt.find("cfg-sb-thread-fs-full disk").is_some());
+        assert!(rt.find("cfg-sb-global-fs-full disk").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

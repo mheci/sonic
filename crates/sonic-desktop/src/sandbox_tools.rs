@@ -15,8 +15,8 @@ use sonic_protocol::{ChatMessage, ChatRole, MessageContent};
 
 use crate::harness::{ActivatedSkill, discover_real_skills};
 use crate::inbox::{
-    InboxState, InboxThread, ThreadNetworkPolicy, ThreadSandboxPolicy, TimelineEntry,
-    TimelineEntryKind,
+    FilesystemAccessPreset, InboxState, InboxThread, ThreadNetworkPolicy, ThreadSandboxPolicy,
+    TimelineEntry, TimelineEntryKind,
 };
 use crate::soul::{SoulDocument, default_global_soul_path};
 
@@ -405,10 +405,23 @@ pub fn build_system_prompt(policy: &ThreadSandboxPolicy, workspace_root: &Path) 
         ThreadNetworkPolicy::FullInternet => "Full internet access allowed".to_owned(),
     };
 
+    let fs_desc = format!(
+        "{} ({})",
+        policy.filesystem_preset.label(),
+        policy.filesystem_preset.description()
+    );
+    let workspace_line =
+        if workspace_root.as_os_str().is_empty() || workspace_root == Path::new(".") {
+            "No project selected".to_owned()
+        } else {
+            workspace_root.display().to_string()
+        };
+
     format!(
         "You are Sonic, a local desktop AI coding assistant running directly on the user's computer.\n\
-         Workspace: {}\n\
+         Workspace: {workspace_line}\n\
          This thread's sandbox permissions:\n\
+         - Filesystem preset: {fs_desc}\n\
          - Allowed folders: {dirs_desc}\n\
          - Internet access: {net_desc}\n\
          - Secret files (.env, SSH/AWS keys): {}\n\n\
@@ -429,7 +442,6 @@ pub fn build_system_prompt(policy: &ThreadSandboxPolicy, workspace_root: &Path) 
          11. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
          12. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED, tell the user clearly which thread permission blocked it so they can adjust it in the header pill.",
-        workspace_root.display(),
         if policy.block_secrets {
             "blocked"
         } else {
@@ -612,7 +624,8 @@ pub fn check_network_host_allowed(host: &str, policy: &ThreadSandboxPolicy) -> R
     }
 }
 
-/// Validates a filesystem path against the thread's `allowed_dirs` and `block_secrets` rules.
+/// Validates a filesystem path against the thread's `filesystem_preset`, `allowed_dirs`,
+/// and `block_secrets` rules.
 pub fn check_path_allowed(
     target: &Path,
     require_write: bool,
@@ -621,6 +634,21 @@ pub fn check_path_allowed(
 ) -> Result<PathBuf, String> {
     let resolved = if target.is_absolute() {
         target.to_path_buf()
+    } else if workspace_root.as_os_str().is_empty() || workspace_root == Path::new(".") {
+        if let Some(first_dir) = policy.allowed_dirs.first() {
+            PathBuf::from(&first_dir.path).join(target)
+        } else if matches!(
+            policy.filesystem_preset,
+            FilesystemAccessPreset::HomeReadWrite
+                | FilesystemAccessPreset::FullDisk
+                | FilesystemAccessPreset::ReadAllWriteWorkspace
+        ) {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(target)
+        } else {
+            workspace_root.join(target)
+        }
     } else {
         workspace_root.join(target)
     };
@@ -633,11 +661,47 @@ pub fn check_path_allowed(
         ));
     }
 
+    match policy.filesystem_preset {
+        FilesystemAccessPreset::Locked => {
+            return Err(
+                "SANDBOX BLOCKED: Filesystem preset for this thread is 'No files' (Locked). Relax the preset in the thread permissions pill."
+                    .to_owned(),
+            );
+        }
+        FilesystemAccessPreset::FullDisk => {
+            return Ok(canonical);
+        }
+        FilesystemAccessPreset::HomeReadWrite => {
+            if let Some(home) = dirs::home_dir() {
+                let home_canon = canonicalize_best_effort(&home);
+                if canonical.starts_with(&home_canon) {
+                    return Ok(canonical);
+                }
+            }
+            // Fall through to check explicitly allowed folders outside home
+        }
+        FilesystemAccessPreset::ReadAllWriteWorkspace => {
+            if !require_write {
+                return Ok(canonical);
+            }
+            // Writes must match an explicitly allowed writable folder below
+        }
+        FilesystemAccessPreset::ReadOnlyWorkspace => {
+            if require_write {
+                return Err(format!(
+                    "SANDBOX BLOCKED: Filesystem preset for this thread is 'Read-only' (write to `{}` blocked).",
+                    canonical.display()
+                ));
+            }
+        }
+        FilesystemAccessPreset::WorkspaceWrite => {}
+    }
+
     if policy.allowed_dirs.is_empty() {
-        return Err(
-            "SANDBOX BLOCKED: No folders are allowed for this thread. Add an allowed folder in the header pill."
-                .to_owned(),
-        );
+        return Err(format!(
+            "SANDBOX BLOCKED: No folders are allowed for this thread under '{}' preset. Select a project folder or relax the preset in the header pill.",
+            policy.filesystem_preset.label()
+        ));
     }
 
     for rule in &policy.allowed_dirs {
@@ -1856,6 +1920,7 @@ mod tests {
     #[test]
     fn enforces_per_thread_network_and_directory_sandbox_rules() {
         let mut policy = ThreadSandboxPolicy {
+            filesystem_preset: FilesystemAccessPreset::WorkspaceWrite,
             allowed_dirs: vec![ThreadDirectoryRule {
                 path: std::env::temp_dir().display().to_string(),
                 writable: false,

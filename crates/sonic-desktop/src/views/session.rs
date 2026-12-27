@@ -366,13 +366,13 @@ fn render_inline_swarm_row(
 
 /// Calm Sonic landing screen for new threads.
 fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let ws_name = s
-        .workspace_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("sonic")
-        .to_owned();
-    let ws_path = s.workspace_root.display().to_string();
+    let active_proj_dir = s.effective_project_dir();
+    let has_proj = active_proj_dir.is_some();
+    let ws_name = s.active_project_label();
+    let ws_path = active_proj_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Select a project folder (optional)".to_owned());
     let open_diags = s.harness.open_diagnostic_count();
     let dirty_files: usize = s.harness.worktrees.iter().map(|w| w.dirty_files).sum();
 
@@ -433,29 +433,67 @@ fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .pt(10.0)
         .justify_between()
         .center_y()
+        .gap(10.0)
         .child(
             row()
                 .gap(7.0)
                 .center_y()
                 .child(
                     row()
-                        .px(7.0)
-                        .py(3.0)
-                        .gap(5.0)
-                        .radius(6.0)
-                        .fill(t.panel_subtle)
-                        .border(t.hairline_width, t.border_subtle)
+                        .key("home-project-picker-btn")
+                        .role("button")
+                        .label("Choose project working directory")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(9.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .radius(7.0)
+                        .continuous_corners()
+                        .fill(if s.project_picker_open || has_proj {
+                            t.surface_active
+                        } else {
+                            t.panel_subtle
+                        })
+                        .border(
+                            t.hairline_width,
+                            if s.project_picker_open {
+                                t.accent
+                            } else {
+                                t.border_strong
+                            },
+                        )
+                        .hover(t.hover)
                         .center_y()
-                        .child(svg_icon(&icons::BRANCH, 11.5, t.accent))
+                        .on_press(|app: &mut SonicLinuxApp| {
+                            app.project_picker_open = !app.project_picker_open;
+                            app.capabilities_popover_open = false;
+                            app.model_picker_open = false;
+                            app.context_popover_open = false;
+                        })
+                        .child(svg_icon(
+                            if has_proj {
+                                &icons::BRANCH
+                            } else {
+                                &icons::FOLDER
+                            },
+                            12.0,
+                            if has_proj { t.accent } else { t.text_muted },
+                        ))
                         .child(
-                            text(format!("{ws_name} / main"))
-                                .font(t.mono_xs_bold())
-                                .color(t.text)
-                                .nowrap(),
-                        ),
+                            text(if has_proj {
+                                format!("{ws_name} / main")
+                            } else {
+                                "No project".to_owned()
+                            })
+                            .font(t.mono_xs_bold())
+                            .color(if has_proj { t.text } else { t.text_muted })
+                            .nowrap(),
+                        )
+                        .child(svg_icon(&icons::CHEVRON_DOWN, 11.0, t.text_faint)),
                 )
                 .child(
-                    text(format!("{} projects", s.config.projects.len()))
+                    text(format!("{} saved", s.config.projects.len()))
                         .font(t.text_xs())
                         .color(t.text_faint)
                         .nowrap(),

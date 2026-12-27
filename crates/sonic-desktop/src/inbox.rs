@@ -241,9 +241,98 @@ impl ThreadNetworkPolicy {
     }
 }
 
-/// Granular per-thread sandbox permissions: exact allowed folders + internet rule + secret guard.
+/// Filesystem access preset controlling how relaxed or strict disk access is for a thread or global default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum FilesystemAccessPreset {
+    #[serde(alias = "NoAccess", alias = "None")]
+    Locked,
+    #[serde(alias = "ReadOnlyAudit", alias = "ReadOnly")]
+    ReadOnlyWorkspace,
+    #[default]
+    #[serde(alias = "WorkspaceOnly", alias = "WorkspaceAndCaches")]
+    WorkspaceWrite,
+    #[serde(alias = "ReadAnywhereWriteWorkspace")]
+    ReadAllWriteWorkspace,
+    #[serde(alias = "HomeDir", alias = "UserHome")]
+    HomeReadWrite,
+    #[serde(alias = "Unrestricted", alias = "FullAccess")]
+    FullDisk,
+}
+
+impl FilesystemAccessPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Locked,
+        Self::ReadOnlyWorkspace,
+        Self::WorkspaceWrite,
+        Self::ReadAllWriteWorkspace,
+        Self::HomeReadWrite,
+        Self::FullDisk,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Locked => "No files",
+            Self::ReadOnlyWorkspace => "Read-only",
+            Self::WorkspaceWrite => "Project R/W",
+            Self::ReadAllWriteWorkspace => "Read all · Write proj",
+            Self::HomeReadWrite => "Home folder R/W",
+            Self::FullDisk => "Full disk R/W",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Locked => "No files",
+            Self::ReadOnlyWorkspace => "Read-only",
+            Self::WorkspaceWrite => "Project R/W",
+            Self::ReadAllWriteWorkspace => "Read all",
+            Self::HomeReadWrite => "Home R/W",
+            Self::FullDisk => "Full disk",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Locked => "No filesystem reads or writes; pure chat and reasoning only",
+            Self::ReadOnlyWorkspace => {
+                "Read allowed folders only; all file writes and edits are blocked"
+            }
+            Self::WorkspaceWrite => {
+                "Read and write inside the active project and any explicitly allowed folders"
+            }
+            Self::ReadAllWriteWorkspace => {
+                "Read any non-secret file on disk; writes stay inside allowed folders"
+            }
+            Self::HomeReadWrite => {
+                "Relaxed read and write anywhere inside your home directory (~) plus allowed folders"
+            }
+            Self::FullDisk => {
+                "Relaxed read and write across the entire filesystem (secret guard optional)"
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::Locked => Tone::Success,
+            Self::ReadOnlyWorkspace => Tone::Info,
+            Self::WorkspaceWrite => Tone::Accent,
+            Self::ReadAllWriteWorkspace => Tone::Accent,
+            Self::HomeReadWrite => Tone::Warning,
+            Self::FullDisk => Tone::Danger,
+        }
+    }
+}
+
+/// Granular per-thread sandbox permissions: filesystem preset + allowed folders + internet rule + secret guard.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ThreadSandboxPolicy {
+    #[serde(default)]
+    pub filesystem_preset: FilesystemAccessPreset,
     pub allowed_dirs: Vec<ThreadDirectoryRule>,
     pub network: ThreadNetworkPolicy,
     pub allowed_domains: Vec<String>,
@@ -253,6 +342,7 @@ pub struct ThreadSandboxPolicy {
 impl Default for ThreadSandboxPolicy {
     fn default() -> Self {
         Self {
+            filesystem_preset: FilesystemAccessPreset::WorkspaceWrite,
             allowed_dirs: Vec::new(),
             network: ThreadNetworkPolicy::Blocked,
             allowed_domains: Vec::new(),
@@ -273,6 +363,7 @@ impl ThreadSandboxPolicy {
             });
         }
         Self {
+            filesystem_preset: FilesystemAccessPreset::WorkspaceWrite,
             allowed_dirs,
             network: ThreadNetworkPolicy::Blocked,
             allowed_domains: Vec::new(),
@@ -282,10 +373,27 @@ impl ThreadSandboxPolicy {
 
     #[must_use]
     pub fn summary_badge(&self) -> String {
-        let dir_part = match self.allowed_dirs.len() {
-            0 => "No folders".to_owned(),
-            1 => "1 folder".to_owned(),
-            n => format!("{n} folders"),
+        let fs_part = match self.filesystem_preset {
+            FilesystemAccessPreset::Locked => "No files".to_owned(),
+            FilesystemAccessPreset::ReadOnlyWorkspace => match self.allowed_dirs.len() {
+                0 => "Read-only".to_owned(),
+                1 => "1 folder (RO)".to_owned(),
+                n => format!("{n} folders (RO)"),
+            },
+            FilesystemAccessPreset::WorkspaceWrite => match self.allowed_dirs.len() {
+                0 => "No folders".to_owned(),
+                1 => "1 folder".to_owned(),
+                n => format!("{n} folders"),
+            },
+            FilesystemAccessPreset::ReadAllWriteWorkspace => {
+                if self.allowed_dirs.is_empty() {
+                    "Read all".to_owned()
+                } else {
+                    format!("Read all · {} RW", self.allowed_dirs.len())
+                }
+            }
+            FilesystemAccessPreset::HomeReadWrite => "Home R/W".to_owned(),
+            FilesystemAccessPreset::FullDisk => "Full disk".to_owned(),
         };
         let net_part = match self.network {
             ThreadNetworkPolicy::AllowedDomains if !self.allowed_domains.is_empty() => {
@@ -293,12 +401,16 @@ impl ThreadSandboxPolicy {
             }
             other => other.short_label().to_owned(),
         };
-        format!("{dir_part} · {net_part}")
+        format!("{fs_part} · {net_part}")
     }
 
     #[must_use]
     pub const fn tone(&self) -> Tone {
-        self.network.tone()
+        match self.filesystem_preset {
+            FilesystemAccessPreset::FullDisk => Tone::Danger,
+            FilesystemAccessPreset::HomeReadWrite => Tone::Warning,
+            _ => self.network.tone(),
+        }
     }
 }
 
@@ -504,6 +616,8 @@ fn default_context_window_k() -> u32 {
 pub struct InboxThread {
     pub id: String,
     pub project: String,
+    #[serde(default)]
+    pub project_path: Option<String>,
     pub title: String,
     pub preview_snippet: String,
     pub branch: String,
@@ -727,6 +841,7 @@ impl InboxState {
             InboxThread {
                 id: "thr-desktop-shell".to_owned(),
                 project: "sonic".to_owned(),
+                project_path: None,
                 title: "Unified Rune Desktop Shell (opencode-desktop + T3 Inbox)".to_owned(),
                 preview_snippet: "Verified 3-pane obsidian shell, 15-role swarm & local loopback bridge".to_owned(),
                 branch: "main".to_owned(),
@@ -822,6 +937,7 @@ impl InboxState {
             InboxThread {
                 id: "thr-seccomp-audit".to_owned(),
                 project: "sonic".to_owned(),
+                project_path: None,
                 title: "Approve strict AppContainer & seccomp syscall allowlist".to_owned(),
                 preview_snippet: "Needs approval: deny ptrace, kexec_load & raw io_uring in Strict profile".to_owned(),
                 branch: "feat/sandbox-strict".to_owned(),
@@ -878,6 +994,7 @@ impl InboxState {
             InboxThread {
                 id: "thr-mtp-kernel".to_owned(),
                 project: "sonic-cuda".to_owned(),
+                project_path: None,
                 title: "Fix FP8 KV dequantization warp divergence on sm_89".to_owned(),
                 preview_snippet: "clang-tidy: register count 96 exceeds 64-reg occupancy budget".to_owned(),
                 branch: "perf/sm89-fp8-kv".to_owned(),
@@ -925,6 +1042,7 @@ impl InboxState {
             InboxThread {
                 id: "thr-nix-flake".to_owned(),
                 project: "packaging".to_owned(),
+                project_path: None,
                 title: "Verify MSIX, WiX v5 MSI, .deb, .rpm & NixOS flake CI".to_owned(),
                 preview_snippet: "All 4 desktop packaging targets green; release v0.1.0 attested".to_owned(),
                 branch: "chore/packaging-ci".to_owned(),
@@ -964,6 +1082,7 @@ impl InboxState {
             InboxThread {
                 id: "thr-pr-merged".to_owned(),
                 project: "sonic".to_owned(),
+                project_path: None,
                 title: "Add 4-source local Model Catalog & SHA-256 downloader".to_owned(),
                 preview_snippet: "PR #128 merged to main — auto-settled into archive".to_owned(),
                 branch: "feat/agentd-catalog".to_owned(),
@@ -1003,6 +1122,7 @@ impl InboxState {
             InboxThread {
                 id: "thr-old-idle".to_owned(),
                 project: "sonic-cuda".to_owned(),
+                project_path: None,
                 title: "Benchmark Iter 19 suffix hybrid speculation (521 tok/s)".to_owned(),
                 preview_snippet: "Archived after 3d inactivity — reversible with Unsettle".to_owned(),
                 branch: "perf/iter19-suffix".to_owned(),
@@ -1399,8 +1519,9 @@ impl InboxState {
         let id = format!("thr-local-{seq}");
         let proj = project
             .filter(|p| *p != "All Projects" && !p.is_empty())
-            .unwrap_or("workspace")
+            .unwrap_or("No project")
             .to_owned();
+        let has_project = proj != "No project";
         let now = Utc::now();
         self.now = now;
         let ctx_k = context_window_k.clamp(4, 256);
@@ -1420,9 +1541,14 @@ impl InboxState {
         let thread = InboxThread {
             id: id.clone(),
             project: proj,
+            project_path: None,
             title,
             preview_snippet: policy.summary_badge(),
-            branch: "main".to_owned(),
+            branch: if has_project {
+                "main".to_owned()
+            } else {
+                String::new()
+            },
             worktree_path: String::new(),
             status: ThreadStatus::NeedsMe,
             pre_settle_status: ThreadStatus::NeedsMe,

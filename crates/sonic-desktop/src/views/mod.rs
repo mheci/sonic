@@ -12,6 +12,8 @@ pub mod panels;
 pub mod session;
 pub mod sidebar;
 
+use std::path::PathBuf;
+
 use rune::{
     Align, Color, Cursor, Cx, El, FileDialogOptions, ScrollSpec, Side, Tx, col, edit_access, memo,
     row, text, text_input,
@@ -19,7 +21,7 @@ use rune::{
 
 use crate::config::SettingsSection;
 use crate::daemon_client::EngineLoadPhase;
-use crate::inbox::ThreadNetworkPolicy;
+use crate::inbox::{FilesystemAccessPreset, ThreadNetworkPolicy};
 use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     SonicTokens, Tone, apply_floating_elevation, hairline_h, hairline_v, icon_btn, icons, keycap,
@@ -121,6 +123,11 @@ pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
         .h_full()
         .fill(t.panel)
         .child(panes);
+
+    // Anchored floating Project Directory submenu (opencode-desktop / t3code style)
+    if s.project_picker_open {
+        root = root.child(render_project_picker_popover(s, t));
+    }
 
     // Anchored floating per-session sandbox capabilities popover
     if s.capabilities_popover_open {
@@ -257,42 +264,54 @@ fn render_top_breadcrumb_header(
 
     match s.center_view {
         CenterView::Session => {
-            let (proj, title) = if s.home_landing {
-                (
-                    s.workspace_root
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("sonic")
-                        .to_owned(),
-                    "New session".to_owned(),
-                )
+            let proj = s.active_project_label();
+            let title = if s.home_landing {
+                "New session".to_owned()
             } else if let Some(thr) = s.inbox.selected() {
-                (thr.project.clone(), thr.title.clone())
+                thr.title.clone()
             } else {
-                ("sonic".to_owned(), "New session".to_owned())
+                "New session".to_owned()
             };
+            let has_proj = s.effective_project_dir().is_some();
 
             left = left
                 .child(
                     row()
                         .key("hdr-project-breadcrumb")
                         .role("button")
-                        .label("Open project & directory controls")
+                        .label("Choose project working directory")
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .no_window_drag()
                         .gap(6.0)
-                        .px(5.0)
+                        .px(6.0)
                         .py(3.0)
                         .radius(6.0)
+                        .fill(if s.project_picker_open {
+                            t.surface_active
+                        } else {
+                            Color::TRANSPARENT
+                        })
                         .hover(t.hover)
                         .center_y()
                         .on_press(|app: &mut SonicLinuxApp| {
-                            app.settings_section = SettingsSection::Projects;
-                            app.set_center_view(CenterView::Settings);
+                            app.project_picker_open = !app.project_picker_open;
+                            app.capabilities_popover_open = false;
+                            app.model_picker_open = false;
+                            app.context_popover_open = false;
                         })
-                        .child(project_badge(t, &proj))
-                        .child(text(proj).font(t.text_sm()).color(t.text_muted).nowrap()),
+                        .child(if has_proj {
+                            project_badge(t, &proj)
+                        } else {
+                            svg_icon(&icons::FOLDER, 13.0, t.text_faint)
+                        })
+                        .child(
+                            text(proj)
+                                .font(t.text_sm())
+                                .color(if has_proj { t.text_muted } else { t.text_faint })
+                                .nowrap(),
+                        )
+                        .child(svg_icon(&icons::CHEVRON_DOWN, 11.0, t.text_faint)),
                 )
                 .child(text("/").font(t.text_sm()).color(t.text_faint).nowrap())
                 .child(
@@ -959,13 +978,42 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
         }
     }
 
+    // 0. Filesystem Access Preset selector (strict -> relaxed/unrestricted for this thread)
+    let mut fs_preset_row = row().w_full().gap(4.0).flex_wrap().center_y();
+    for preset in FilesystemAccessPreset::ALL {
+        let active = policy.filesystem_preset == preset;
+        fs_preset_row = fs_preset_row.child(pill_button(
+            t,
+            format!("cap-fs-{}", preset.short_label().to_lowercase()),
+            preset.label(),
+            active,
+            false,
+            move |app: &mut SonicLinuxApp| app.set_thread_filesystem_preset(preset),
+        ));
+    }
+
+    let fs_preset_section = col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            text("Filesystem preset for this thread")
+                .font(t.text_xs_bold())
+                .color(t.text_muted),
+        )
+        .child(fs_preset_row)
+        .child(
+            text(policy.filesystem_preset.description())
+                .font(t.text_2xs())
+                .color(t.text_faint),
+        );
+
     let card = apply_floating_elevation(
         t,
         col()
             .key("effective-capabilities-popover")
-            .w(490.0)
+            .w(510.0)
             .padding(14.0)
-            .gap(12.0)
+            .gap(11.0)
             .radius(12.0)
             .continuous_corners()
             .fill(t.composer_bg)
@@ -976,15 +1024,20 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                     .w_full()
                     .justify_between()
                     .center_y()
+                    .gap(8.0)
                     .child(
                         row()
                             .gap(7.0)
                             .center_y()
+                            .min_w(0.0)
+                            .grow(1.0)
                             .child(svg_icon(&icons::SHIELD, 15.0, t.tone_fg(policy.tone())))
+                            .child(micro_badge(t, "CURRENT THREAD", Tone::Accent))
                             .child(
-                                text("Folders & internet for this thread")
-                                    .font(t.text_sm_bold())
-                                    .color(t.text),
+                                text(s.current_thread_scope_label())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
                             ),
                     )
                     .child(icon_btn(
@@ -996,6 +1049,8 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                         |app: &mut SonicLinuxApp| app.capabilities_popover_open = false,
                     )),
             )
+            .child(fs_preset_section)
+            .child(hairline_h(t))
             .child(
                 col()
                     .w_full()
@@ -1016,6 +1071,7 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                     .w_full()
                     .justify_between()
                     .center_y()
+                    .gap(6.0)
                     .child(pill_button(
                         t,
                         "cap-toggle-secrets",
@@ -1028,18 +1084,31 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                         false,
                         |app: &mut SonicLinuxApp| app.toggle_thread_block_secrets(),
                     ))
-                    .child(pill_button(
-                        t,
-                        "cap-open-full-sandbox",
-                        "All limits",
-                        false,
-                        false,
-                        |app: &mut SonicLinuxApp| {
-                            app.capabilities_popover_open = false;
-                            app.settings_section = SettingsSection::Sandbox;
-                            app.set_center_view(CenterView::Settings);
-                        },
-                    )),
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(pill_button(
+                                t,
+                                "cap-reset-global",
+                                "Reset",
+                                false,
+                                false,
+                                |app: &mut SonicLinuxApp| app.reset_thread_policy_to_global(),
+                            ))
+                            .child(pill_button(
+                                t,
+                                "cap-open-full-sandbox",
+                                "Global defaults...",
+                                false,
+                                false,
+                                |app: &mut SonicLinuxApp| {
+                                    app.capabilities_popover_open = false;
+                                    app.settings_section = SettingsSection::Sandbox;
+                                    app.set_center_view(CenterView::Settings);
+                                },
+                            )),
+                    ),
             ),
     )
     .anchored("hdr-capabilities-pill", Side::Bottom, Align::End, 8.0);
@@ -1050,6 +1119,292 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
         .w_full()
         .h_full()
         .on_press(|app: &mut SonicLinuxApp| app.capabilities_popover_open = false)
+        .child(card)
+}
+
+/// Anchored floating Project Directory Submenu (opencode-desktop / t3code style):
+/// defaults to `No project` unless the user explicitly selects or browses a project folder.
+fn render_project_picker_popover(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let active_dir = s.effective_project_dir();
+    let active_path_str = active_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let no_project_selected = active_dir.is_none();
+
+    let mut list = col().w_full().gap(2.0);
+
+    // 1. Default `No project` entry at the top
+    list = list.child(
+        row()
+            .key("proj-menu-none")
+            .role("button")
+            .label("No project (no working directory)")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(9.0)
+            .justify_between()
+            .center_y()
+            .radius(7.0)
+            .continuous_corners()
+            .fill(if no_project_selected {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.hover)
+            .on_press(|app: &mut SonicLinuxApp| app.select_active_project_dir(None))
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(svg_icon(
+                        &icons::FOLDER,
+                        14.0,
+                        if no_project_selected {
+                            t.accent
+                        } else {
+                            t.text_faint
+                        },
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text("No project")
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text("Default — chat without attaching a project folder")
+                                    .font(t.text_2xs())
+                                    .color(t.text_faint)
+                                    .truncate(),
+                            ),
+                    ),
+            )
+            .child(if no_project_selected {
+                micro_badge(t, "Active", Tone::Accent)
+            } else {
+                row()
+            }),
+    );
+
+    if !s.config.projects.is_empty() {
+        list = list.child(hairline_h(t));
+        for (idx, proj) in s.config.projects.iter().take(8).enumerate() {
+            let selected = !no_project_selected && active_path_str == proj.path;
+            let p_path = PathBuf::from(&proj.path);
+            list = list.child(
+                row()
+                    .key(format!("proj-menu-item-{idx}"))
+                    .role("button")
+                    .label(format!("Select project {}", proj.name))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(9.0)
+                    .justify_between()
+                    .center_y()
+                    .radius(7.0)
+                    .continuous_corners()
+                    .fill(if selected {
+                        t.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.hover)
+                    .on_press(move |app: &mut SonicLinuxApp| {
+                        app.select_active_project_dir(Some(p_path.clone()));
+                    })
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(project_badge(t, &proj.name))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(1.0)
+                                    .child(
+                                        text(proj.name.clone())
+                                            .font(t.text_xs_bold())
+                                            .color(t.text)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(proj.path.clone())
+                                            .font(t.mono_xs())
+                                            .color(t.text_faint)
+                                            .truncate(),
+                                    ),
+                            ),
+                    )
+                    .child(if selected {
+                        micro_badge(t, "Active", Tone::Accent)
+                    } else {
+                        row()
+                    }),
+            );
+        }
+    }
+
+    let add_bar = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(t.panel)
+                .border(t.hairline_width, t.border_strong)
+                .child(
+                    text_input(&s.project_submenu_input, t.mono_xs())
+                        .key("proj-menu-path-input")
+                        .label("Paste project folder path")
+                        .w_full()
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text)
+                        .placeholder("Paste folder path...", t.text_faint)
+                        .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                            &mut app.project_submenu_input
+                        }))
+                        .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                            app.select_project_dir_from_submenu_input();
+                        }),
+                ),
+        )
+        .child(pill_button(
+            t,
+            "proj-menu-use-btn",
+            "Use",
+            false,
+            true,
+            |app: &mut SonicLinuxApp| app.select_project_dir_from_submenu_input(),
+        ))
+        .child(
+            row()
+                .key("proj-menu-browse-btn")
+                .role("button")
+                .label("Browse project folder")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(5.0)
+                .gap(5.0)
+                .radius(7.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_strong)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Choose Project Working Directory".into(),
+                        ..Default::default()
+                    };
+                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => {
+                            app.select_active_project_dir(Some(path));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.last_notice = Some(format!("Folder picker error: {err}"));
+                        }
+                    });
+                })
+                .child(svg_icon(&icons::FOLDER_ADD_LEFT, 12.5, t.accent))
+                .child(
+                    text("Browse...")
+                        .font(t.text_xs_bold())
+                        .color(t.text)
+                        .nowrap(),
+                ),
+        );
+
+    let (anchor_id, anchor_side) = if s.home_landing && s.center_view == CenterView::Session {
+        ("home-project-picker-btn", Side::Top)
+    } else {
+        ("hdr-project-breadcrumb", Side::Bottom)
+    };
+
+    let card = apply_floating_elevation(
+        t,
+        col()
+            .key("project-picker-popover")
+            .w(420.0)
+            .padding(12.0)
+            .gap(10.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(t.composer_bg)
+            .border(t.hairline_width, t.border_strong)
+            .on_press(|_app: &mut SonicLinuxApp| {})
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(svg_icon(&icons::FOLDER, 14.0, t.accent))
+                            .child(
+                                text("Project directory")
+                                    .font(t.text_xs_bold())
+                                    .color(t.text),
+                            ),
+                    )
+                    .child(icon_btn(
+                        t,
+                        "proj-menu-close",
+                        "Close project directory menu",
+                        &icons::CLOSE,
+                        false,
+                        |app: &mut SonicLinuxApp| app.project_picker_open = false,
+                    )),
+            )
+            .child(list)
+            .child(hairline_h(t))
+            .child(add_bar)
+            .child(row().w_full().justify_end().child(pill_button(
+                t,
+                "proj-menu-manage-all",
+                "Manage projects...",
+                false,
+                false,
+                |app: &mut SonicLinuxApp| {
+                    app.project_picker_open = false;
+                    app.settings_section = SettingsSection::Projects;
+                    app.set_center_view(CenterView::Settings);
+                },
+            ))),
+    )
+    .anchored(anchor_id, anchor_side, Align::Start, 6.0);
+
+    col()
+        .key("project-picker-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|app: &mut SonicLinuxApp| app.project_picker_open = false)
         .child(card)
 }
 

@@ -571,12 +571,27 @@ fn render_t3_inbox_row(
     if thr.unread {
         proj_left = proj_left.child(status_dot(t, Tone::Accent, 5.5));
     }
-    proj_left = proj_left.child(project_badge(t, &thr.project)).child(
-        text(thr.project.clone())
+    let is_no_project = thr.project.eq_ignore_ascii_case("No project") || thr.project.is_empty();
+    proj_left = proj_left
+        .child(if is_no_project {
+            svg_icon(&icons::FOLDER, 12.0, t.text_faint)
+        } else {
+            project_badge(t, &thr.project)
+        })
+        .child(
+            text(if is_no_project {
+                "No project".to_owned()
+            } else {
+                thr.project.clone()
+            })
             .font(t.text_xs())
-            .color(t.text_muted)
+            .color(if is_no_project {
+                t.text_faint
+            } else {
+                t.text_muted
+            })
             .truncate(),
-    );
+        );
     if thr.pinned {
         proj_left = proj_left.child(svg_icon(&icons::PIN_ICON, 10.5, t.accent));
     }
@@ -701,12 +716,24 @@ fn render_t3_inbox_row(
                 .center_y()
                 .grow(1.0)
                 .min_w(0.0)
-                .child(svg_icon(&icons::BRANCH, 11.0, t.text_faint))
+                .child(svg_icon(
+                    if thr.branch.is_empty() {
+                        &icons::SHIELD
+                    } else {
+                        &icons::BRANCH
+                    },
+                    11.0,
+                    t.text_faint,
+                ))
                 .child(
-                    text(thr.branch.clone())
-                        .font(t.mono_xs())
-                        .color(t.text_faint)
-                        .truncate(),
+                    text(if thr.branch.is_empty() {
+                        thr.policy.summary_badge()
+                    } else {
+                        thr.branch.clone()
+                    })
+                    .font(t.mono_xs())
+                    .color(t.text_faint)
+                    .truncate(),
                 ),
         )
         .child(right_l3);

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::inbox::{SandboxProfile, ThreadSandboxPolicy};
+use crate::inbox::{FilesystemAccessPreset, SandboxProfile, ThreadSandboxPolicy};
 
 /// KV-cache quantization format for extreme local LLM throughput & VRAM efficiency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,33 +204,73 @@ impl NetworkIsolation {
 /// Filesystem write boundary enforced by AppContainer / bwrap / CoW overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilesystemJailMode {
+    Locked,
+    ReadOnlyAudit,
     WorkspaceOnly,
     WorkspaceAndCaches,
-    ReadOnlyAudit,
+    ReadAllWriteWorkspace,
+    HomeReadWrite,
+    FullDisk,
 }
 
 impl FilesystemJailMode {
-    pub const ALL: [Self; 3] = [
-        Self::WorkspaceOnly,
-        Self::WorkspaceAndCaches,
+    pub const ALL: [Self; 6] = [
+        Self::Locked,
         Self::ReadOnlyAudit,
+        Self::WorkspaceAndCaches,
+        Self::ReadAllWriteWorkspace,
+        Self::HomeReadWrite,
+        Self::FullDisk,
     ];
+
+    #[must_use]
+    pub const fn to_preset(self) -> FilesystemAccessPreset {
+        match self {
+            Self::Locked => FilesystemAccessPreset::Locked,
+            Self::ReadOnlyAudit => FilesystemAccessPreset::ReadOnlyWorkspace,
+            Self::WorkspaceOnly | Self::WorkspaceAndCaches => {
+                FilesystemAccessPreset::WorkspaceWrite
+            }
+            Self::ReadAllWriteWorkspace => FilesystemAccessPreset::ReadAllWriteWorkspace,
+            Self::HomeReadWrite => FilesystemAccessPreset::HomeReadWrite,
+            Self::FullDisk => FilesystemAccessPreset::FullDisk,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_preset(preset: FilesystemAccessPreset) -> Self {
+        match preset {
+            FilesystemAccessPreset::Locked => Self::Locked,
+            FilesystemAccessPreset::ReadOnlyWorkspace => Self::ReadOnlyAudit,
+            FilesystemAccessPreset::WorkspaceWrite => Self::WorkspaceAndCaches,
+            FilesystemAccessPreset::ReadAllWriteWorkspace => Self::ReadAllWriteWorkspace,
+            FilesystemAccessPreset::HomeReadWrite => Self::HomeReadWrite,
+            FilesystemAccessPreset::FullDisk => Self::FullDisk,
+        }
+    }
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::WorkspaceOnly => "This folder only",
-            Self::WorkspaceAndCaches => "Folder + build caches",
+            Self::Locked => "No files",
             Self::ReadOnlyAudit => "Read-only",
+            Self::WorkspaceOnly => "Project only",
+            Self::WorkspaceAndCaches => "Project R/W",
+            Self::ReadAllWriteWorkspace => "Read all · Write proj",
+            Self::HomeReadWrite => "Home folder R/W",
+            Self::FullDisk => "Full disk R/W",
         }
     }
 
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::WorkspaceOnly => Self::WorkspaceAndCaches,
-            Self::WorkspaceAndCaches => Self::ReadOnlyAudit,
-            Self::ReadOnlyAudit => Self::WorkspaceOnly,
+            Self::Locked => Self::ReadOnlyAudit,
+            Self::ReadOnlyAudit => Self::WorkspaceAndCaches,
+            Self::WorkspaceOnly | Self::WorkspaceAndCaches => Self::ReadAllWriteWorkspace,
+            Self::ReadAllWriteWorkspace => Self::HomeReadWrite,
+            Self::HomeReadWrite => Self::FullDisk,
+            Self::FullDisk => Self::Locked,
         }
     }
 }

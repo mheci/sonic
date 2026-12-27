@@ -13,7 +13,10 @@ use sonic_agentd::{
     inspect_local_model_path, scan_local_models,
 };
 
-use crate::config::{ConfiguredLocalModel, KvQuantMode, SettingsSection, SonicConfig};
+use crate::config::{
+    ConfiguredLocalModel, FilesystemJailMode, KvQuantMode, NetworkIsolation, SettingsSection,
+    SonicConfig,
+};
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
     EngineLoadPhase, EngineLoadProgress, LiveGenerationState, LoadEngineModelSpec,
@@ -21,9 +24,9 @@ use crate::daemon_client::{
 };
 use crate::harness::{EffectiveCapabilities, HarnessState};
 use crate::inbox::{
-    InboxFilter, InboxSort, InboxState, SandboxProfile, SnoozePreset, ThreadDirectoryRule,
-    ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry, TimelineEntryKind,
-    fuzzy_score,
+    FilesystemAccessPreset, InboxFilter, InboxSort, InboxState, SandboxProfile, SnoozePreset,
+    ThreadDirectoryRule, ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry,
+    TimelineEntryKind, fuzzy_score,
 };
 use crate::sandbox_tools::{
     SessionSnapshot, TurnPromptContext, build_thread_chat_messages_with_context,
@@ -324,6 +327,7 @@ pub type SonicDesktopApp = SonicLinuxApp;
 /// Complete live or headless state of the `sonic-desktop` Rune application.
 pub struct SonicLinuxApp {
     pub workspace_root: PathBuf,
+    pub active_project_dir: Option<PathBuf>,
     pub theme_mode: ThemeMode,
     pub tokens: SonicTokens,
     pub locale: Locale,
@@ -336,6 +340,7 @@ pub struct SonicLinuxApp {
     pub capabilities_popover_open: bool,
     pub model_picker_open: bool,
     pub context_popover_open: bool,
+    pub project_picker_open: bool,
     pub thread_menu_id: Option<String>,
     pub renaming_thread_id: Option<String>,
     pub rename_input: TextEdit,
@@ -358,8 +363,10 @@ pub struct SonicLinuxApp {
     pub palette_input: TextEdit,
     pub terminal_input: TextEdit,
     pub project_dir_input: TextEdit,
+    pub project_submenu_input: TextEdit,
     pub model_install_input: TextEdit,
     pub sandbox_dir_input: TextEdit,
+    pub global_sandbox_dir_input: TextEdit,
     pub sandbox_domain_input: TextEdit,
     pub skills_search_input: TextEdit,
     pub npx_skills_input: TextEdit,
@@ -369,6 +376,7 @@ pub struct SonicLinuxApp {
     pub checks_running: bool,
     pub live_session_persistence: bool,
     pub default_thread_policy: ThreadSandboxPolicy,
+    pub draft_thread_policy: ThreadSandboxPolicy,
     pub model_loaded: bool,
     pub hardware: HardwareProfile,
     pub onboarding: OnboardingState,
@@ -405,11 +413,13 @@ impl SonicLinuxApp {
         let config = SonicConfig::seeded(&workspace_root);
         let soul = SoulDocument::in_memory(&workspace_root);
         let soul_editor = TextEdit::new(&soul.global_content);
-        let default_thread_policy = ThreadSandboxPolicy::for_workspace(&workspace_root);
+        let default_thread_policy = ThreadSandboxPolicy::default();
+        let draft_thread_policy = default_thread_policy.clone();
         let workspace_files = scan_workspace_file_index(&workspace_root, 240);
 
         Self {
             workspace_root,
+            active_project_dir: None,
             theme_mode: ThemeMode::OpenCodeObsidian,
             tokens,
             locale: Locale::En,
@@ -422,6 +432,7 @@ impl SonicLinuxApp {
             capabilities_popover_open: false,
             model_picker_open: false,
             context_popover_open: false,
+            project_picker_open: false,
             thread_menu_id: None,
             renaming_thread_id: None,
             rename_input: TextEdit::new(""),
@@ -444,8 +455,10 @@ impl SonicLinuxApp {
             palette_input: TextEdit::new(""),
             terminal_input: TextEdit::new(""),
             project_dir_input: TextEdit::new(""),
+            project_submenu_input: TextEdit::new(""),
             model_install_input: TextEdit::new(""),
             sandbox_dir_input: TextEdit::new(""),
+            global_sandbox_dir_input: TextEdit::new(""),
             sandbox_domain_input: TextEdit::new(""),
             skills_search_input: TextEdit::new(""),
             npx_skills_input: TextEdit::new(""),
@@ -455,6 +468,7 @@ impl SonicLinuxApp {
             checks_running: false,
             live_session_persistence: false,
             default_thread_policy,
+            draft_thread_policy,
             model_loaded: false,
             hardware: HardwareProfile::default(),
             onboarding: OnboardingState::default(),
@@ -514,11 +528,24 @@ impl SonicLinuxApp {
         app.runtime = LocalRuntimeStatus::offline();
         app.engine_load = EngineLoadProgress::default();
         app.live_gen = LiveGenerationState::default();
-        app.default_thread_policy = app
-            .config
-            .default_thread_policy
-            .clone()
-            .unwrap_or_else(|| ThreadSandboxPolicy::for_workspace(&ws));
+        app.default_thread_policy =
+            app.config
+                .default_thread_policy
+                .clone()
+                .unwrap_or_else(|| ThreadSandboxPolicy {
+                    filesystem_preset: app.config.sandbox.filesystem.to_preset(),
+                    allowed_dirs: Vec::new(),
+                    network: match app.config.sandbox.network {
+                        NetworkIsolation::LoopbackOnly => ThreadNetworkPolicy::Blocked,
+                        NetworkIsolation::PackageRegistries => ThreadNetworkPolicy::PackagesOnly,
+                        NetworkIsolation::PromptOnEgress => ThreadNetworkPolicy::AllowedDomains,
+                    },
+                    allowed_domains: Vec::new(),
+                    block_secrets: app.config.sandbox.secret_redaction,
+                });
+        app.draft_thread_policy = app.default_thread_policy.clone();
+        app.active_project_dir = None;
+        app.workspace_files.clear();
         app.speed_mode = app.config.engine.speculative_mtp_tree;
         app.tokens.font_scale = (f32::from(app.config.font_scale_pct) / 100.0).clamp(0.85, 1.25);
         app.home_landing = true;
@@ -1198,27 +1225,314 @@ impl SonicLinuxApp {
         EffectiveCapabilities::for_profile(self.active_sandbox_profile())
     }
 
-    /// Returns the granular folder & network policy for the active thread (or default for new threads).
+    /// Returns the active working directory if one has been chosen for this thread or draft (`None` = "No project").
+    #[must_use]
+    pub fn effective_project_dir(&self) -> Option<PathBuf> {
+        if self.home_landing {
+            return self.active_project_dir.clone();
+        }
+        if let Some(thr) = self.inbox.selected() {
+            return thr
+                .project_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+        }
+        self.active_project_dir.clone()
+    }
+
+    /// Plain-English display label for the current working directory (`"No project"` when unset).
+    #[must_use]
+    pub fn active_project_label(&self) -> String {
+        if let Some(dir) = self.effective_project_dir() {
+            return dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| dir.display().to_string());
+        }
+        if !self.home_landing
+            && let Some(thr) = self.inbox.selected()
+            && !thr.project.trim().is_empty()
+        {
+            return thr.project.clone();
+        }
+        "No project".to_owned()
+    }
+
+    /// Label describing which scope the Current Thread Sandbox editor is targeting.
+    #[must_use]
+    pub fn current_thread_scope_label(&self) -> String {
+        if self.home_landing {
+            return "New thread draft (Home)".to_owned();
+        }
+        self.inbox
+            .selected()
+            .map(|t| format!("Thread: {}", t.title))
+            .unwrap_or_else(|| "New thread draft".to_owned())
+    }
+
+    /// Selects or clears (`None` = "No project") the active working directory for the current thread or Home draft.
+    pub fn select_active_project_dir(&mut self, dir: Option<PathBuf>) {
+        self.project_picker_open = false;
+        match dir {
+            None => {
+                self.active_project_dir = None;
+                self.workspace_files.clear();
+                if !self.home_landing
+                    && let Some(thr) = self.inbox.selected_mut()
+                {
+                    thr.project = "No project".to_owned();
+                    thr.project_path = None;
+                    thr.branch.clear();
+                }
+                self.persist_sessions();
+                self.harness
+                    .audit_log
+                    .append("project.select", "No project", "ALLOW");
+                self.last_notice = Some("Working directory set to No project".to_owned());
+            }
+            Some(path) => {
+                let expanded = expand_tilde_path(&path.display().to_string());
+                let path_str = expanded.display().to_string();
+                let name = expanded
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("workspace")
+                    .to_owned();
+                if !self.config.projects.iter().any(|p| p.path == path_str) {
+                    let _ = self.config.add_project_directory(&path_str);
+                }
+                if !self.inbox.projects.iter().any(|p| p == &name) {
+                    self.inbox.projects.push(name.clone());
+                }
+                self.active_project_dir = Some(expanded.clone());
+                self.workspace_files = scan_workspace_file_index(&expanded, 240);
+                self.harness.refresh_real_git_worktrees(&expanded);
+                let writable = !matches!(
+                    self.active_thread_policy().filesystem_preset,
+                    FilesystemAccessPreset::ReadOnlyWorkspace
+                );
+                {
+                    let policy = self.active_thread_policy_mut();
+                    if policy.filesystem_preset == FilesystemAccessPreset::Locked {
+                        policy.filesystem_preset = FilesystemAccessPreset::WorkspaceWrite;
+                    }
+                    if !policy.allowed_dirs.iter().any(|d| d.path == path_str) {
+                        policy.allowed_dirs.push(ThreadDirectoryRule {
+                            path: path_str.clone(),
+                            writable,
+                        });
+                    }
+                }
+                if !self.home_landing
+                    && let Some(thr) = self.inbox.selected_mut()
+                {
+                    thr.project = name.clone();
+                    thr.project_path = Some(path_str.clone());
+                    if thr.branch.is_empty() {
+                        thr.branch = "main".to_owned();
+                    }
+                    thr.preview_snippet = thr.policy.summary_badge();
+                }
+                self.persist_sessions();
+                self.harness
+                    .audit_log
+                    .append("project.select", &path_str, "ALLOW");
+                self.last_notice = Some(format!("Project folder: {name} ({path_str})"));
+            }
+        }
+    }
+
+    pub fn select_project_dir_from_submenu_input(&mut self) {
+        let raw = self.project_submenu_input.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        self.project_submenu_input.text.clear();
+        self.project_submenu_input.focus = 0;
+        self.project_submenu_input.anchor = 0;
+        self.select_active_project_dir(Some(PathBuf::from(raw)));
+    }
+
+    /// Returns the granular folder & network policy for the active thread (or isolated Home draft).
     #[must_use]
     pub fn active_thread_policy(&self) -> &ThreadSandboxPolicy {
         if self.home_landing {
-            return &self.default_thread_policy;
+            return &self.draft_thread_policy;
         }
         self.inbox
             .selected()
             .map(|t| &t.policy)
-            .unwrap_or(&self.default_thread_policy)
+            .unwrap_or(&self.draft_thread_policy)
     }
 
     pub fn active_thread_policy_mut(&mut self) -> &mut ThreadSandboxPolicy {
         if self.home_landing || self.inbox.threads.is_empty() {
-            return &mut self.default_thread_policy;
+            return &mut self.draft_thread_policy;
         }
         let sel = self.inbox.selected_id.clone();
         if let Some(pos) = self.inbox.threads.iter().position(|t| t.id == sel) {
             &mut self.inbox.threads[pos].policy
         } else {
-            &mut self.default_thread_policy
+            &mut self.draft_thread_policy
+        }
+    }
+
+    pub fn set_thread_filesystem_preset(&mut self, preset: FilesystemAccessPreset) {
+        {
+            let policy = self.active_thread_policy_mut();
+            policy.filesystem_preset = preset;
+            if preset == FilesystemAccessPreset::ReadOnlyWorkspace {
+                for rule in &mut policy.allowed_dirs {
+                    rule.writable = false;
+                }
+            }
+        }
+        self.persist_sessions();
+        self.harness
+            .audit_log
+            .append("sandbox.thread.fs_preset", preset.label(), "ALLOW");
+    }
+
+    /// Resets ONLY the active thread (or Home draft) to the current Global Defaults.
+    pub fn reset_thread_policy_to_global(&mut self) {
+        let mut next = self.default_thread_policy.clone();
+        if let Some(proj_dir) = self.effective_project_dir() {
+            let path_str = proj_dir.display().to_string();
+            let writable = !matches!(
+                next.filesystem_preset,
+                FilesystemAccessPreset::ReadOnlyWorkspace
+            );
+            if next.filesystem_preset != FilesystemAccessPreset::Locked
+                && !next.allowed_dirs.iter().any(|d| d.path == path_str)
+            {
+                next.allowed_dirs.push(ThreadDirectoryRule {
+                    path: path_str,
+                    writable,
+                });
+            }
+        }
+        *self.active_thread_policy_mut() = next;
+        self.persist_sessions();
+        self.harness
+            .audit_log
+            .append("sandbox.thread.reset", "global-defaults", "ALLOW");
+        self.last_notice = Some("Reset current thread permissions to Global Defaults".to_owned());
+    }
+
+    /// Promotes the active thread's preset, network, and secret settings into Global Defaults and saves.
+    pub fn save_thread_policy_as_global_default(&mut self) {
+        let cur = self.active_thread_policy().clone();
+        self.default_thread_policy.filesystem_preset = cur.filesystem_preset;
+        self.default_thread_policy.network = cur.network;
+        self.default_thread_policy.allowed_domains = cur.allowed_domains;
+        self.default_thread_policy.block_secrets = cur.block_secrets;
+        self.config.sandbox.filesystem = FilesystemJailMode::from_preset(cur.filesystem_preset);
+        self.config.sandbox.secret_redaction = cur.block_secrets;
+        self.save_config_to_disk();
+        self.harness.audit_log.append(
+            "sandbox.global.promote",
+            cur.filesystem_preset.label(),
+            "ALLOW",
+        );
+        self.last_notice = Some("Saved current thread rules as Global Defaults".to_owned());
+    }
+
+    // ---- Global Sandbox Defaults (affect NEW threads only; never overwrite current thread) ----
+
+    pub fn set_global_filesystem_preset(&mut self, preset: FilesystemAccessPreset) {
+        self.default_thread_policy.filesystem_preset = preset;
+        self.config.sandbox.filesystem = FilesystemJailMode::from_preset(preset);
+        self.config.sandbox.default_profile = SandboxProfile::Custom;
+        self.harness
+            .audit_log
+            .append("sandbox.global.fs_preset", preset.label(), "ALLOW");
+    }
+
+    pub fn set_global_network_policy(&mut self, net: ThreadNetworkPolicy) {
+        self.default_thread_policy.network = net;
+        self.config.sandbox.network = match net {
+            ThreadNetworkPolicy::Blocked => NetworkIsolation::LoopbackOnly,
+            ThreadNetworkPolicy::PackagesOnly => NetworkIsolation::PackageRegistries,
+            ThreadNetworkPolicy::AllowedDomains | ThreadNetworkPolicy::FullInternet => {
+                NetworkIsolation::PromptOnEgress
+            }
+        };
+        self.config.sandbox.default_profile = SandboxProfile::Custom;
+        self.harness
+            .audit_log
+            .append("sandbox.global.network", net.label(), "ALLOW");
+    }
+
+    pub fn toggle_global_block_secrets(&mut self) {
+        let next = !self.default_thread_policy.block_secrets;
+        self.default_thread_policy.block_secrets = next;
+        self.config.sandbox.secret_redaction = next;
+        self.harness.audit_log.append(
+            "sandbox.global.secrets",
+            if next { "hidden" } else { "visible" },
+            "ALLOW",
+        );
+    }
+
+    pub fn add_global_allowed_dir(&mut self, raw_path: &str, writable: bool) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path_str = expand_tilde_path(trimmed).display().to_string();
+        if !self
+            .default_thread_policy
+            .allowed_dirs
+            .iter()
+            .any(|d| d.path == path_str)
+        {
+            self.default_thread_policy
+                .allowed_dirs
+                .push(ThreadDirectoryRule {
+                    path: path_str.clone(),
+                    writable,
+                });
+        }
+        let mode = if writable { "RW" } else { "RO" };
+        self.harness
+            .audit_log
+            .append("sandbox.global.dir.allow", &path_str, mode);
+    }
+
+    pub fn add_global_allowed_dir_from_input(&mut self) {
+        let raw = self.global_sandbox_dir_input.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        self.global_sandbox_dir_input.text.clear();
+        self.global_sandbox_dir_input.focus = 0;
+        self.global_sandbox_dir_input.anchor = 0;
+        self.add_global_allowed_dir(&raw, true);
+    }
+
+    pub fn toggle_global_dir_writable(&mut self, idx: usize) {
+        if let Some(rule) = self.default_thread_policy.allowed_dirs.get_mut(idx) {
+            rule.writable = !rule.writable;
+            let path = rule.path.clone();
+            let rw = rule.writable;
+            self.harness.audit_log.append(
+                "sandbox.global.dir.mode",
+                &path,
+                if rw { "RW" } else { "RO" },
+            );
+        }
+    }
+
+    pub fn remove_global_allowed_dir(&mut self, idx: usize) {
+        if idx < self.default_thread_policy.allowed_dirs.len() {
+            let removed = self.default_thread_policy.allowed_dirs.remove(idx).path;
+            self.harness
+                .audit_log
+                .append("sandbox.global.dir.revoke", &removed, "DENY");
         }
     }
 
@@ -1229,12 +1543,16 @@ impl SonicLinuxApp {
         }
         let path_str = expand_tilde_path(trimmed).display().to_string();
         let policy = self.active_thread_policy_mut();
+        if policy.filesystem_preset == FilesystemAccessPreset::Locked {
+            policy.filesystem_preset = FilesystemAccessPreset::WorkspaceWrite;
+        }
         if !policy.allowed_dirs.iter().any(|d| d.path == path_str) {
             policy.allowed_dirs.push(ThreadDirectoryRule {
                 path: path_str.clone(),
                 writable,
             });
         }
+        self.persist_sessions();
         let mode = if writable { "RW" } else { "RO" };
         self.harness
             .audit_log
@@ -1452,30 +1770,66 @@ impl SonicLinuxApp {
         self.center_view = CenterView::Session;
         self.home_landing = false;
         self.palette_open = false;
+        self.project_picker_open = false;
         self.thread_menu_id = None;
+        if let Some(p) = self
+            .inbox
+            .selected()
+            .and_then(|t| t.project_path.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+        {
+            self.workspace_files = scan_workspace_file_index(&p, 240);
+        }
     }
 
     pub fn new_session(&mut self) {
         let model = self.active_model().to_owned();
-        let proj = self
-            .workspace_root
-            .file_name()
+        let proj_dir = self.active_project_dir.clone();
+        let proj_name = proj_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("workspace")
-            .to_owned();
-        let policy = self.default_thread_policy.clone();
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let policy = if self.home_landing {
+            self.draft_thread_policy.clone()
+        } else {
+            let mut p = self.default_thread_policy.clone();
+            if let Some(ref dir) = proj_dir {
+                let path_str = dir.display().to_string();
+                let writable = !matches!(
+                    p.filesystem_preset,
+                    FilesystemAccessPreset::ReadOnlyWorkspace
+                );
+                if p.filesystem_preset != FilesystemAccessPreset::Locked
+                    && !p.allowed_dirs.iter().any(|d| d.path == path_str)
+                {
+                    p.allowed_dirs.push(ThreadDirectoryRule {
+                        path: path_str,
+                        writable,
+                    });
+                }
+            }
+            p
+        };
         let ctx_k = self.config.engine.context_window_k;
         let enable_thinking = self.config.engine.enable_thinking;
         let id = self.inbox.create_new_session_configured(
-            Some(&proj),
+            proj_name.as_deref(),
             &model,
             None,
             policy,
             ctx_k,
             enable_thinking,
         );
+        if let Some(thr) = self.inbox.selected_mut() {
+            thr.project_path = proj_dir.as_ref().map(|p| p.display().to_string());
+        }
+        self.draft_thread_policy = self.default_thread_policy.clone();
         self.center_view = CenterView::Session;
         self.home_landing = false;
+        self.project_picker_open = false;
         self.thread_menu_id = None;
         self.persist_sessions();
         self.harness
@@ -2575,26 +2929,34 @@ impl SonicLinuxApp {
         let server_online = self.runtime.server_online;
         let speed = self.speed_mode;
         let now = Utc::now();
-        if self.inbox.selected_mut().is_none() {
-            let proj = self
-                .workspace_root
-                .file_name()
+        if self.home_landing || self.inbox.selected_mut().is_none() {
+            let proj_dir = self.active_project_dir.clone();
+            let proj_name = proj_dir
+                .as_ref()
+                .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
-                .unwrap_or("workspace")
-                .to_owned();
-            let policy = self.default_thread_policy.clone();
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let policy = self.draft_thread_policy.clone();
             let ctx_k = self.config.engine.context_window_k;
             let enable_thinking = self.config.engine.enable_thinking;
             let _ = self.inbox.create_new_session_configured(
-                Some(&proj),
+                proj_name.as_deref(),
                 &model,
                 Some(&prompt),
                 policy,
                 ctx_k,
                 enable_thinking,
             );
+            if let Some(thr) = self.inbox.selected_mut() {
+                thr.project_path = proj_dir.as_ref().map(|p| p.display().to_string());
+            }
+            self.draft_thread_policy = self.default_thread_policy.clone();
         }
         self.home_landing = false;
+        let tool_root = self
+            .effective_project_dir()
+            .unwrap_or_else(|| PathBuf::from("."));
 
         let active_enable_thinking = self.active_enable_thinking();
         let current_sid = self
@@ -2699,7 +3061,7 @@ impl SonicLinuxApp {
             let messages = build_thread_chat_messages_with_context(
                 &thr.timeline,
                 &policy,
-                &self.workspace_root,
+                &tool_root,
                 &turn_ctx,
             );
             (thread_id, messages, policy, is_first_user_turn)
@@ -2717,7 +3079,7 @@ impl SonicLinuxApp {
                 messages,
                 prompt,
                 policy,
-                workspace_root: self.workspace_root.clone(),
+                workspace_root: tool_root,
                 speed_mode: speed,
                 temperature: self.config.engine.temperature,
                 max_tokens: self.config.engine.max_output_tokens.clamp(256, 65536),
@@ -3095,13 +3457,8 @@ impl SonicLinuxApp {
     pub fn select_project_workspace(&mut self, idx: usize) {
         if let Some(proj) = self.config.projects.get(idx).cloned() {
             self.inbox.active_project = proj.name.clone();
-            self.workspace_root = PathBuf::from(&proj.path);
+            self.select_active_project_dir(Some(PathBuf::from(&proj.path)));
             self.set_sandbox_profile(proj.sandbox_override);
-            self.last_notice = Some(format!(
-                "Active workspace: {} ({})",
-                proj.name,
-                proj.sandbox_override.label()
-            ));
         }
     }
 
