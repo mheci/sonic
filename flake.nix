@@ -25,6 +25,7 @@
 
           desktopRuntimeLibs = [
             pkgs.zstd
+            pkgs.sqlite
             pkgs.wayland
             pkgs.libxkbcommon
             pkgs.vulkan-loader
@@ -54,6 +55,7 @@
 
             buildInputs = [
               pkgs.zstd
+              pkgs.sqlite
             ];
 
             env.ZSTD_SYS_USE_PKG_CONFIG = true;
@@ -202,6 +204,7 @@
               pkgs.rust-analyzer
               pkgs.pkg-config
               pkgs.zstd
+              pkgs.sqlite
               pkgs.bubblewrap
             ] ++ gpuLibs;
 

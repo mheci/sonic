@@ -142,7 +142,7 @@
         <Exclude Files="$(var.StageDir)\sonic.exe" />
         <Exclude Files="$(var.StageDir)\sonic-agentd.exe" />
         <Exclude Files="$(var.StageDir)\sonic.ico" />
-        <Exclude Files="$(var.StageDir)\Package.appxmanifest" />
+        <Exclude Files="$(var.StageDir)\AppxManifest.xml" />
         <Exclude Files="$(var.StageDir)\Assets\**" />
       </Files>
     </ComponentGroup>
