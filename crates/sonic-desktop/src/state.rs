@@ -376,6 +376,7 @@ pub struct SonicLinuxApp {
     pub git_commit_input: TextEdit,
     pub checks_running: bool,
     pub live_session_persistence: bool,
+    pub config_path: Option<PathBuf>,
     pub default_thread_policy: ThreadSandboxPolicy,
     pub draft_thread_policy: ThreadSandboxPolicy,
     pub model_loaded: bool,
@@ -471,6 +472,7 @@ impl SonicLinuxApp {
             git_commit_input: TextEdit::new(""),
             checks_running: false,
             live_session_persistence: false,
+            config_path: None,
             default_thread_policy,
             draft_thread_policy,
             model_loaded: false,
@@ -528,6 +530,7 @@ impl SonicLinuxApp {
         app.inbox =
             InboxState::load_or_empty(&InboxState::default_sessions_path(), &ws, Utc::now());
         app.live_session_persistence = true;
+        app.config_path = Some(SonicConfig::default_path());
         app.soul = SoulDocument::load_for_workspace(&ws);
         app.soul_editor = TextEdit::new(&app.soul.global_content);
         app.system_prompt_editor = TextEdit::new(app.config.effective_system_prompt());
@@ -972,12 +975,29 @@ impl SonicLinuxApp {
             self.model_loaded = false;
             self.runtime.active_model.clear();
         } else {
-            if !self.config.engine.default_model.is_empty()
-                && let Some(idx) = self
-                    .available_models
+            let matched_by_path = self
+                .config
+                .engine
+                .default_model_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .and_then(|saved_path| {
+                    self.config.local_models.iter().position(|m| {
+                        if cfg!(windows) {
+                            m.path.eq_ignore_ascii_case(saved_path)
+                        } else {
+                            m.path == saved_path
+                        }
+                    })
+                });
+            let matched_by_name = if !self.config.engine.default_model.is_empty() {
+                self.available_models
                     .iter()
                     .position(|m| m == &self.config.engine.default_model)
-            {
+            } else {
+                None
+            };
+            if let Some(idx) = matched_by_path.or(matched_by_name) {
                 self.active_model_idx = idx;
                 self.model_loaded = true;
             } else if self.active_model_idx >= self.available_models.len() {
@@ -986,10 +1006,19 @@ impl SonicLinuxApp {
             } else if !self.model_loaded {
                 self.model_loaded = true;
             }
-            if let Some(active) = self.available_models.get(self.active_model_idx) {
-                self.runtime.active_model = active.clone();
+            if let Some(active) = self.config.local_models.get(self.active_model_idx) {
+                self.runtime.active_model = active.name.clone();
+                self.config.engine.default_model = active.name.clone();
+                self.config.engine.default_model_path = Some(active.path.clone());
             }
         }
+    }
+
+    fn persist_config(&self) -> Result<Option<PathBuf>, String> {
+        let Some(ref path) = self.config_path else {
+            return Ok(None);
+        };
+        self.config.save_to_path(path).map(Some)
     }
 
     /// Opens the Onboarding / Model Setup modal on the requested tab.
@@ -1010,7 +1039,7 @@ impl SonicLinuxApp {
     pub fn skip_onboarding(&mut self) {
         self.onboarding.open = false;
         self.config.onboarding_completed = true;
-        let _ = self.config.save_to_disk();
+        let _ = self.persist_config();
     }
 
     pub fn set_onboarding_platform(&mut self, source: CatalogSource) {
@@ -1213,6 +1242,7 @@ impl SonicLinuxApp {
         }
 
         self.config.engine.default_model = entry_name.clone();
+        self.config.engine.default_model_path = Some(entry_path.clone());
         self.config.onboarding_completed = true;
         self.rebuild_available_models_cache();
         if let Some(idx) = self
@@ -1228,7 +1258,7 @@ impl SonicLinuxApp {
             thr.model = entry_name.clone();
         }
         self.onboarding.open = false;
-        let _ = self.config.save_to_disk();
+        let _ = self.persist_config();
         self.harness
             .audit_log
             .append("model.load", &entry_name, "ALLOW");
@@ -1238,11 +1268,14 @@ impl SonicLinuxApp {
     pub fn remove_local_model(&mut self, idx: usize) {
         if idx < self.config.local_models.len() {
             let removed = self.config.local_models.remove(idx);
-            if self.config.engine.default_model == removed.name {
+            if self.config.engine.default_model == removed.name
+                || self.config.engine.default_model_path.as_deref() == Some(removed.path.as_str())
+            {
                 self.config.engine.default_model.clear();
+                self.config.engine.default_model_path = None;
             }
             self.rebuild_available_models_cache();
-            let _ = self.config.save_to_disk();
+            let _ = self.persist_config();
             self.last_notice = Some(format!(
                 "Removed `{}` from Sonic (file kept on disk).",
                 removed.name
@@ -2106,11 +2139,8 @@ impl SonicLinuxApp {
 
     pub fn cycle_model(&mut self) {
         if !self.available_models.is_empty() {
-            self.active_model_idx = (self.active_model_idx + 1) % self.available_models.len();
-            let m = self.active_model().to_owned();
-            if let Some(thr) = self.inbox.selected_mut() {
-                thr.model = m;
-            }
+            let next_idx = (self.active_model_idx + 1) % self.available_models.len();
+            self.load_or_swap_model(next_idx);
         }
     }
 
@@ -3378,6 +3408,10 @@ impl SonicLinuxApp {
             self.open_onboarding(OnboardingTab::LocalPath);
             return;
         };
+        // Persist the chosen model immediately so Sonic always remembers the last selected LLM
+        self.config.engine.default_model = entry.name.clone();
+        self.config.engine.default_model_path = Some(entry.path.clone());
+        let _ = self.persist_config();
         let kv_dtype_arg = match self.config.engine.kv_quant {
             KvQuantMode::Fp16 => "f16",
             KvQuantMode::Fp8E4m3 => "fp8",
@@ -3683,18 +3717,26 @@ impl SonicLinuxApp {
 
     pub fn save_config_to_disk(&mut self) {
         self.config.engine.speculative_mtp_tree = self.speed_mode;
-        self.config.engine.default_model = self.active_model().to_owned();
+        if let Some(entry) = self.active_model_entry().cloned() {
+            self.config.engine.default_model = entry.name;
+            self.config.engine.default_model_path = Some(entry.path);
+        }
         self.config.theme_id = Some(self.theme_mode.id().to_owned());
         self.config.locale_code = Some(self.locale.code().to_owned());
         self.config.default_thread_policy = Some(self.default_thread_policy.clone());
-        match self.config.save_to_disk() {
-            Ok(path) => {
+        match self.persist_config() {
+            Ok(Some(path)) => {
                 let ts = Utc::now().format("%H:%M:%S").to_string();
                 self.config_saved_at = Some(ts.clone());
                 self.harness
                     .audit_log
                     .append("config.save", &path.display().to_string(), "ALLOW");
                 self.last_notice = Some(format!("Saved settings to {} at {ts}", path.display()));
+            }
+            Ok(None) => {
+                let ts = Utc::now().format("%H:%M:%S").to_string();
+                self.config_saved_at = Some(ts.clone());
+                self.last_notice = Some(format!("Saved settings (in-memory) at {ts}"));
             }
             Err(err) => {
                 self.config_saved_at = None;
@@ -3802,13 +3844,15 @@ impl SonicLinuxApp {
             self.active_model_idx = idx;
             self.model_loaded = true;
             let next = self.active_model().to_owned();
+            let next_path = self.config.local_models.get(idx).map(|m| m.path.clone());
             self.config.engine.default_model = next.clone();
+            self.config.engine.default_model_path = next_path;
             self.runtime.active_model = next.clone();
             self.model_picker_open = false;
             if let Some(thr) = self.inbox.selected_mut() {
                 thr.model = next.clone();
             }
-            let _ = self.config.save_to_disk();
+            let _ = self.persist_config();
             self.harness.audit_log.append("model.load", &next, "ALLOW");
             self.last_notice = Some(if was_loaded && prev != next {
                 format!("Swapped model to `{next}`.")
@@ -3821,14 +3865,15 @@ impl SonicLinuxApp {
     pub fn unload_active_model(&mut self) {
         let prev = self.active_model().to_owned();
         self.model_loaded = false;
-        self.config.engine.default_model.clear();
         self.runtime.active_model.clear();
         self.stop_local_engine();
-        let _ = self.config.save_to_disk();
+        let _ = self.persist_config();
         self.harness
             .audit_log
             .append("model.unload", &prev, "ALLOW");
-        self.last_notice = Some(format!("Unloaded `{prev}` and freed memory."));
+        self.last_notice = Some(format!(
+            "Unloaded `{prev}` from VRAM (still remembered as your last selected model)."
+        ));
     }
 }
 

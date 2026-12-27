@@ -127,6 +127,8 @@ pub struct LocalEngineConfig {
     pub server_url: String,
     pub agentd_url: String,
     pub default_model: String,
+    #[serde(default)]
+    pub default_model_path: Option<String>,
     pub speculative_mtp_tree: bool,
     pub kv_quant: KvQuantMode,
     pub flash_attention: bool,
@@ -151,6 +153,7 @@ impl Default for LocalEngineConfig {
             server_url: "http://127.0.0.1:11435".to_owned(),
             agentd_url: "http://127.0.0.1:11436".to_owned(),
             default_model: String::new(),
+            default_model_path: None,
             speculative_mtp_tree: true,
             kv_quant: KvQuantMode::Q4_0,
             flash_attention: true,
@@ -605,11 +608,10 @@ impl SonicConfig {
             .join("config.toml")
     }
 
-    /// Loads config from disk if present, merging cleanly onto defaults.
+    /// Loads config from an explicit path if present, falling back to seeded defaults.
     #[must_use]
-    pub fn load_or_seeded(workspace_root: &Path) -> Self {
-        let path = Self::default_path();
-        if let Ok(raw) = std::fs::read_to_string(&path)
+    pub fn load_from_path(path: &Path, workspace_root: &Path) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(parsed) = toml::from_str::<Self>(&raw)
         {
             return parsed;
@@ -617,18 +619,28 @@ impl SonicConfig {
         Self::seeded(workspace_root)
     }
 
-    /// Saves config atomically to `~/.sonic/config.toml`.
-    pub fn save_to_disk(&self) -> Result<PathBuf, String> {
-        let path = Self::default_path();
+    /// Loads config from disk if present, merging cleanly onto defaults.
+    #[must_use]
+    pub fn load_or_seeded(workspace_root: &Path) -> Self {
+        Self::load_from_path(&Self::default_path(), workspace_root)
+    }
+
+    /// Saves config atomically to an explicit path.
+    pub fn save_to_path(&self, path: &Path) -> Result<PathBuf, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
         let body =
             toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))?;
-        std::fs::write(&path, body)
+        std::fs::write(path, body)
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-        Ok(path)
+        Ok(path.to_path_buf())
+    }
+
+    /// Saves config atomically to `~/.sonic/config.toml`.
+    pub fn save_to_disk(&self) -> Result<PathBuf, String> {
+        self.save_to_path(&Self::default_path())
     }
 
     /// Adds a new local project directory if not already registered.

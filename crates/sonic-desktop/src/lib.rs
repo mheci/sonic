@@ -1966,4 +1966,79 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn remembers_last_selected_llm_across_restarts_without_touching_user_config() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sonic_remember_llm_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let model_a = tmp.join("alpha-model-Q4_K_M.gguf");
+        let model_b = tmp.join("beta-model-Q8_0.gguf");
+        std::fs::write(&model_a, b"GGUF_ALPHA").expect("write model a");
+        std::fs::write(&model_b, b"GGUF_BETA").expect("write model b");
+        let cfg_path = tmp.join("config.toml");
+
+        let ws = detect_workspace_root();
+        let mut app = SonicLinuxApp::new_headless(ws.clone());
+        assert!(
+            app.config_path.is_none(),
+            "headless tests must never write to the user's real ~/.sonic/config.toml"
+        );
+        app.config_path = Some(cfg_path.clone());
+        app.config.local_models = vec![
+            crate::config::ConfiguredLocalModel {
+                name: "alpha-model-Q4_K_M".to_owned(),
+                path: model_a.display().to_string(),
+                format: "gguf".to_owned(),
+                quant: Some("Q4_K_M".to_owned()),
+                size_bytes: 10,
+                vision_path: None,
+                mtp_path: None,
+                lora_paths: Vec::new(),
+            },
+            crate::config::ConfiguredLocalModel {
+                name: "beta-model-Q8_0".to_owned(),
+                path: model_b.display().to_string(),
+                format: "gguf".to_owned(),
+                quant: Some("Q8_0".to_owned()),
+                size_bytes: 10,
+                vision_path: None,
+                mtp_path: None,
+                lora_paths: Vec::new(),
+            },
+        ];
+        app.sync_real_local_models();
+
+        // Select the second model and verify it persists both name and exact path
+        app.load_or_swap_model(1);
+        assert_eq!(app.active_model(), "beta-model-Q8_0");
+        assert_eq!(
+            app.config.engine.default_model_path.as_deref(),
+            Some(model_b.display().to_string().as_str())
+        );
+
+        // Unloading from VRAM must still preserve the last selected model preference
+        app.unload_active_model();
+        assert_eq!(app.config.engine.default_model, "beta-model-Q8_0");
+        assert_eq!(
+            app.config.engine.default_model_path.as_deref(),
+            Some(model_b.display().to_string().as_str())
+        );
+
+        // Simulate fresh restart reading back the saved config file
+        let mut restarted = SonicLinuxApp::new_headless(ws.clone());
+        restarted.config = crate::config::SonicConfig::load_from_path(&cfg_path, &ws);
+        restarted.config_path = Some(cfg_path.clone());
+        restarted.sync_real_local_models();
+        assert!(restarted.model_loaded);
+        assert_eq!(restarted.active_model(), "beta-model-Q8_0");
+        assert_eq!(
+            restarted.active_model_entry().map(|m| m.path.as_str()),
+            Some(model_b.display().to_string().as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
