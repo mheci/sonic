@@ -8,6 +8,7 @@ members = [
     "crates/sonic-agentd",
     "crates/sonic-lsp",
     "crates/sonic-checkers",
+    "crates/sonic-cli",
 ]
 
 [workspace.package]
