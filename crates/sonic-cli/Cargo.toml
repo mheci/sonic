@@ -1,0 +1,26 @@
+[package]
+name = "sonic-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sonic"
+path = "src/main.rs"
+
+[dependencies]
+sonic-agent = { path = "../sonic-agent" }
+sonic-checkers = { path = "../sonic-checkers" }
+sonic-lsp = { path = "../sonic-lsp" }
+sonic-protocol = { path = "../sonic-protocol" }
+sonic-sandbox = { path = "../sonic-sandbox" }
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }
+dirs.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
