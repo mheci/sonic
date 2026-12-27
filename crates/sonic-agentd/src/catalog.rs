@@ -373,21 +373,340 @@ pub struct LocalModelsResponse {
     pub models: Vec<CatalogModel>,
 }
 
-/// Default local model scan directories.
+/// Default platform-agnostic local model directories (`~/.sonic/models`).
 #[must_use]
 pub fn default_local_model_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let candidates = [
-        Some(PathBuf::from(r"C:\Users\mah\GUFFs")),
-        Some(PathBuf::from(r"D:\Huihui-gemma-4-E4B-it-qat")),
-        dirs::home_dir().map(|h| h.join(".sonic").join("models")),
-    ];
-    for path in candidates.into_iter().flatten() {
-        if !dirs.contains(&path) {
-            dirs.push(path);
-        }
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".sonic").join("models"));
     }
     dirs
+}
+
+/// Companion module category auto-detected alongside a local or remote base model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionKind {
+    Vision,
+    Mtp,
+    Lora,
+}
+
+impl CompanionKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vision => "Vision",
+            Self::Mtp => "MTP Fast Decode",
+            Self::Lora => "LoRA Adapter",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Vision => "Vision",
+            Self::Mtp => "MTP",
+            Self::Lora => "LoRA",
+        }
+    }
+}
+
+/// A detected Vision (`mmproj`), MTP speculative draft, or LoRA adapter module on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedModule {
+    pub kind: CompanionKind,
+    pub path: PathBuf,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub quant: Option<String>,
+    pub enabled: bool,
+}
+
+/// Result of smart-inspecting a user-chosen local model file or directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedLocalModel {
+    pub display_name: String,
+    pub base_path: PathBuf,
+    pub directory: PathBuf,
+    pub format: String,
+    pub quant: Option<String>,
+    pub size_bytes: u64,
+    pub fit: HardwareFitEstimate,
+    pub vision_modules: Vec<DetectedModule>,
+    pub mtp_modules: Vec<DetectedModule>,
+    pub lora_modules: Vec<DetectedModule>,
+    pub alternative_weights: Vec<PathBuf>,
+    pub builtin_vision_config: bool,
+}
+
+/// Formats a byte size in plain human-readable units (e.g. `4.8 GB`, `512 MB`).
+#[must_use]
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Smartly inspects a local `.gguf`/`.safetensors` file or folder, locating the base model
+/// weights and auto-detecting companion Vision (`mmproj`), MTP draft, and LoRA adapter modules.
+pub fn inspect_local_model_path(
+    input_path: &Path,
+    hw: &HardwareProfile,
+) -> Result<DetectedLocalModel, String> {
+    if !input_path.exists() {
+        return Err(format!("Path does not exist: {}", input_path.display()));
+    }
+
+    let (base_dir, explicit_file) = if input_path.is_file() {
+        let name = input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !is_model_artifact_path(&name) && name != "config.json" && name != "adapter_config.json"
+        {
+            return Err(
+                "Please choose a .gguf or .safetensors model file, or a folder containing one."
+                    .to_owned(),
+            );
+        }
+        let parent = input_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let picked = if is_model_artifact_path(&name) {
+            Some(input_path.to_path_buf())
+        } else {
+            None
+        };
+        (parent, picked)
+    } else {
+        (input_path.to_path_buf(), None)
+    };
+
+    let mut weights: Vec<(PathBuf, u64)> = Vec::new();
+    let mut vision_modules: Vec<DetectedModule> = Vec::new();
+    let mut mtp_modules: Vec<DetectedModule> = Vec::new();
+    let mut lora_modules: Vec<DetectedModule> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut builtin_vision_config = base_dir.join("preprocessor_config.json").is_file();
+
+    let max_depth = if explicit_file.is_some() { 2 } else { 3 };
+    for entry in WalkDir::new(&base_dir)
+        .max_depth(max_depth)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let rel_lower = path
+            .strip_prefix(&base_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let fname_lower = filename.to_ascii_lowercase();
+
+        if fname_lower == "preprocessor_config.json" {
+            builtin_vision_config = true;
+            continue;
+        }
+        if !is_model_artifact_path(&fname_lower) {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let role = classify_local_artifact(&fname_lower, &rel_lower);
+        let quant = detect_quantization(&filename);
+
+        match role {
+            "mmproj" => vision_modules.push(DetectedModule {
+                kind: CompanionKind::Vision,
+                path: path.to_path_buf(),
+                filename,
+                size_bytes,
+                quant,
+                enabled: true,
+            }),
+            "mtp" => mtp_modules.push(DetectedModule {
+                kind: CompanionKind::Mtp,
+                path: path.to_path_buf(),
+                filename,
+                size_bytes,
+                quant,
+                enabled: true,
+            }),
+            "lora" => lora_modules.push(DetectedModule {
+                kind: CompanionKind::Lora,
+                path: path.to_path_buf(),
+                filename,
+                size_bytes,
+                quant,
+                enabled: true,
+            }),
+            _ => weights.push((path.to_path_buf(), size_bytes)),
+        }
+    }
+
+    // If user explicitly clicked a file that got classified as a companion, still check weights.
+    let selected_base = if let Some(ref picked) = explicit_file {
+        let picked_role = detect_file_role(
+            picked
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+        );
+        if picked_role == "weight" {
+            let size = std::fs::metadata(picked).map(|m| m.len()).unwrap_or(0);
+            Some((picked.clone(), size))
+        } else {
+            weights.iter().max_by_key(|(_, sz)| *sz).cloned()
+        }
+    } else {
+        // Prefer GGUF weights over safetensors if both exist, otherwise largest weight file.
+        weights
+            .iter()
+            .max_by_key(|(p, sz)| {
+                let is_gguf = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                (u8::from(is_gguf), *sz)
+            })
+            .cloned()
+    };
+
+    let Some((base_path, single_weight_size)) = selected_base else {
+        return Err(format!(
+            "No base .gguf or .safetensors model file found in {}",
+            base_dir.display()
+        ));
+    };
+
+    // If the base file is part of a sharded safetensors/gguf set, sum shard sizes in its folder.
+    let base_parent = base_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base_dir.clone());
+    let base_fname = base_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model")
+        .to_owned();
+    let is_sharded = base_fname.contains("-of-");
+    let total_size = if is_sharded {
+        weights
+            .iter()
+            .filter(|(p, _)| {
+                p.parent() == Some(base_parent.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("-of-"))
+            })
+            .map(|(_, sz)| *sz)
+            .sum::<u64>()
+            .max(single_weight_size)
+    } else {
+        single_weight_size
+    };
+
+    vision_modules.sort_by(|a, b| a.filename.cmp(&b.filename));
+    mtp_modules.sort_by(|a, b| a.filename.cmp(&b.filename));
+    lora_modules.sort_by(|a, b| a.filename.cmp(&b.filename));
+
+    let alternative_weights: Vec<PathBuf> = weights
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| p != &base_path)
+        .collect();
+
+    let format = detect_file_format(&base_fname);
+    let quant = detect_quantization(&base_fname);
+    let display_name = derive_friendly_model_name(&base_path, &base_dir);
+    let fit = compute_hardware_fit(total_size, hw);
+
+    Ok(DetectedLocalModel {
+        display_name,
+        base_path,
+        directory: base_dir,
+        format,
+        quant,
+        size_bytes: total_size,
+        fit,
+        vision_modules,
+        mtp_modules,
+        lora_modules,
+        alternative_weights,
+        builtin_vision_config,
+    })
+}
+
+fn classify_local_artifact(filename_lower: &str, rel_path_lower: &str) -> &'static str {
+    let base_role = detect_file_role(filename_lower);
+    if base_role != "weight" {
+        return match base_role.as_str() {
+            "mmproj" => "mmproj",
+            "mtp" => "mtp",
+            "lora" => "lora",
+            _ => "other",
+        };
+    }
+    if rel_path_lower.contains("/lora/")
+        || rel_path_lower.contains("\\lora\\")
+        || rel_path_lower.contains("/loras/")
+        || rel_path_lower.contains("\\loras\\")
+        || rel_path_lower.contains("/adapters/")
+        || rel_path_lower.contains("\\adapters\\")
+    {
+        return "lora";
+    }
+    if rel_path_lower.contains("/mtp/") || rel_path_lower.contains("\\mtp\\") {
+        return "mtp";
+    }
+    if rel_path_lower.contains("/vision/")
+        || rel_path_lower.contains("\\vision\\")
+        || rel_path_lower.contains("/mmproj/")
+        || rel_path_lower.contains("\\mmproj\\")
+    {
+        return "mmproj";
+    }
+    "weight"
+}
+
+fn derive_friendly_model_name(base_path: &Path, base_dir: &Path) -> String {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-model");
+    let lower = stem.to_ascii_lowercase();
+    if (lower.starts_with("model") || lower.contains("-00001-of-"))
+        && let Some(folder) = base_dir.file_name().and_then(|n| n.to_str())
+        && !folder.is_empty()
+    {
+        return folder.to_owned();
+    }
+    stem.to_owned()
 }
 
 /// Configurable base URLs allowing deterministic local mock HTTP servers in tests.
@@ -1978,6 +2297,9 @@ pub fn scan_local_models(dirs: &[PathBuf], hw: &HardwareProfile) -> Vec<CatalogM
             tags.push("mtp".to_owned());
             tags.push("speculative".to_owned());
         }
+        if companions.iter().any(|c| c.role == "lora") {
+            tags.push("lora".to_owned());
+        }
 
         let repo = format!("local/{folder_name}");
         models.push(CatalogModel {
@@ -2069,15 +2391,34 @@ fn detect_file_format(filename: &str) -> String {
 
 fn detect_file_role(filename: &str) -> String {
     let lower = filename.to_ascii_lowercase();
-    if lower.contains("mmproj") || lower.contains("projector") {
+    if lower.contains("mmproj")
+        || lower.contains("projector")
+        || lower.contains("clip-vit")
+        || lower.contains("siglip")
+        || lower.contains("-vision")
+        || lower.contains("_vision")
+        || lower.starts_with("vision-")
+        || lower.starts_with("vision_")
+    {
         "mmproj".to_owned()
     } else if lower.starts_with("mtp")
-        || lower.contains("-mtp-")
-        || lower.contains("_mtp_")
-        || lower.contains("mtp-")
+        || lower.contains("-mtp")
+        || lower.contains("_mtp")
+        || lower.contains(".mtp")
+        || lower.contains("-draft")
+        || lower.contains("_draft")
+        || lower.contains("-eagle")
+        || lower.contains("_eagle")
         || lower.contains("-assistant")
     {
         "mtp".to_owned()
+    } else if lower.contains("lora")
+        || lower.contains("dora")
+        || lower.starts_with("adapter_model")
+        || lower.contains("-adapter")
+        || lower.contains("_adapter")
+    {
+        "lora".to_owned()
     } else if lower.ends_with(".gguf") || lower.ends_with(".safetensors") {
         "weight".to_owned()
     } else {
@@ -2103,7 +2444,7 @@ fn detect_quantization(filename: &str) -> Option<String> {
 fn extract_companions(files: &[CatalogFile]) -> Vec<CatalogFile> {
     files
         .iter()
-        .filter(|f| f.role == "mmproj" || f.role == "mtp")
+        .filter(|f| f.role == "mmproj" || f.role == "mtp" || f.role == "lora")
         .cloned()
         .collect()
 }

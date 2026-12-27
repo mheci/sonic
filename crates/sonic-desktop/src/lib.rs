@@ -40,10 +40,19 @@ fn on_poll(s: &mut SonicLinuxApp, _secs: f64, _tx: &mut Tx) -> bool {
 fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
-            if s.palette_open || s.capabilities_popover_open || s.search_bar_open {
+            if s.palette_open
+                || s.capabilities_popover_open
+                || s.model_picker_open
+                || s.search_bar_open
+                || s.onboarding.open
+            {
                 s.palette_open = false;
                 s.capabilities_popover_open = false;
+                s.model_picker_open = false;
                 s.search_bar_open = false;
+                if s.onboarding.open {
+                    s.skip_onboarding();
+                }
                 return true;
             }
             false
@@ -110,6 +119,135 @@ fn scene_light(app: &mut SonicLinuxApp) {
     app.open_drawer_tab(DrawerTab::Swarm);
 }
 
+fn scene_onboarding_local(app: &mut SonicLinuxApp) {
+    use sonic_agentd::{CompanionKind, DetectedLocalModel, DetectedModule, compute_hardware_fit};
+    use std::path::PathBuf;
+
+    app.select_thread("thr-desktop-shell");
+    app.open_drawer_tab(DrawerTab::Swarm);
+    app.onboarding.open = true;
+    app.onboarding.tab = crate::state::OnboardingTab::LocalPath;
+    let base_dir = PathBuf::from("~/models/gemma-4-E4B-it-qat");
+    let base_path = base_dir.join("gemma-4-E4B-it-Q4_K_M.gguf");
+    let size_bytes = 4_920_000_000;
+    app.onboarding.local_path_input.text = base_dir.display().to_string();
+    app.onboarding.detected_local = Some(DetectedLocalModel {
+        display_name: "gemma-4-E4B-it-Q4_K_M".to_owned(),
+        base_path: base_path.clone(),
+        directory: base_dir.clone(),
+        format: "gguf".to_owned(),
+        quant: Some("Q4_K_M".to_owned()),
+        size_bytes,
+        fit: compute_hardware_fit(size_bytes, &app.hardware),
+        vision_modules: vec![DetectedModule {
+            kind: CompanionKind::Vision,
+            path: base_dir.join("mmproj-gemma-4-bf16.gguf"),
+            filename: "mmproj-gemma-4-bf16.gguf".to_owned(),
+            size_bytes: 890_000_000,
+            quant: Some("BF16".to_owned()),
+            enabled: true,
+        }],
+        mtp_modules: vec![DetectedModule {
+            kind: CompanionKind::Mtp,
+            path: base_dir.join("mtp-gemma-4-draft-bf16.gguf"),
+            filename: "mtp-gemma-4-draft-bf16.gguf".to_owned(),
+            size_bytes: 172_000_000,
+            quant: Some("BF16".to_owned()),
+            enabled: true,
+        }],
+        lora_modules: vec![DetectedModule {
+            kind: CompanionKind::Lora,
+            path: base_dir.join("lora/rust-systems-lora-f16.gguf"),
+            filename: "rust-systems-lora-f16.gguf".to_owned(),
+            size_bytes: 94_000_000,
+            quant: Some("F16".to_owned()),
+            enabled: true,
+        }],
+        alternative_weights: vec![base_dir.join("gemma-4-E4B-it-Q8_0.gguf")],
+        builtin_vision_config: false,
+    });
+}
+
+fn scene_onboarding_download(app: &mut SonicLinuxApp) {
+    use sonic_agentd::{CatalogModel, CatalogSource, compute_hardware_fit};
+
+    app.select_thread("thr-desktop-shell");
+    app.open_drawer_tab(DrawerTab::Swarm);
+    app.onboarding.open = true;
+    app.onboarding.tab = crate::state::OnboardingTab::Download;
+    app.onboarding.platform = CatalogSource::HuggingFace;
+    app.onboarding.search_input.text = "gemma-4 gguf".to_owned();
+    let hw = app.hardware.clone();
+    app.onboarding.search_results = vec![
+        CatalogModel {
+            id: "huggingface:unsloth/gemma-4-E4B-it-GGUF".to_owned(),
+            source: CatalogSource::HuggingFace,
+            repo: "unsloth/gemma-4-E4B-it-GGUF".to_owned(),
+            owner: "unsloth".to_owned(),
+            name: "gemma-4-E4B-it-GGUF".to_owned(),
+            artifact_id: None,
+            revision: Some("main".to_owned()),
+            task: Some("text-generation".to_owned()),
+            summary: None,
+            license: Some("gemma".to_owned()),
+            tags: vec!["gguf".to_owned()],
+            formats: vec!["gguf".to_owned()],
+            downloads: 142_800,
+            likes: 920,
+            size_bytes: 4_920_000_000,
+            min_quant_bytes: Some(4_920_000_000),
+            seeder_count: None,
+            leecher_count: None,
+            swarm_health: None,
+            verified_org: Some(true),
+            verification_status: None,
+            scan_status: None,
+            magnet_uri: None,
+            infohash: None,
+            webseeds: Vec::new(),
+            mirrors: Vec::new(),
+            web_url: None,
+            updated_at: None,
+            files: Vec::new(),
+            companions: Vec::new(),
+            fit: compute_hardware_fit(4_920_000_000, &hw),
+        },
+        CatalogModel {
+            id: "huggingface:bartowski/Qwen3-Coder-30B-A3B-GGUF".to_owned(),
+            source: CatalogSource::HuggingFace,
+            repo: "bartowski/Qwen3-Coder-30B-A3B-GGUF".to_owned(),
+            owner: "bartowski".to_owned(),
+            name: "Qwen3-Coder-30B-A3B-GGUF".to_owned(),
+            artifact_id: None,
+            revision: Some("main".to_owned()),
+            task: Some("text-generation".to_owned()),
+            summary: None,
+            license: Some("apache-2.0".to_owned()),
+            tags: vec!["gguf".to_owned()],
+            formats: vec!["gguf".to_owned()],
+            downloads: 89_400,
+            likes: 640,
+            size_bytes: 17_200_000_000,
+            min_quant_bytes: Some(17_200_000_000),
+            seeder_count: None,
+            leecher_count: None,
+            swarm_health: None,
+            verified_org: Some(true),
+            verification_status: None,
+            scan_status: None,
+            magnet_uri: None,
+            infohash: None,
+            webseeds: Vec::new(),
+            mirrors: Vec::new(),
+            web_url: None,
+            updated_at: None,
+            files: Vec::new(),
+            companions: Vec::new(),
+            fit: compute_hardware_fit(17_200_000_000, &hw),
+        },
+    ];
+}
+
 type SceneInit = fn(&mut SonicLinuxApp);
 
 const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
@@ -125,6 +263,8 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("diagnostics", scene_diagnostics),
     ("worktrees", scene_worktrees),
     ("light", scene_light),
+    ("onboarding-local", scene_onboarding_local),
+    ("onboarding-download", scene_onboarding_download),
 ];
 
 /// Launches the interactive GPU-rendered Sonic Desktop GUI window.
@@ -708,5 +848,63 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.presented("view-settings").is_some());
         }
+    }
+
+    #[test]
+    fn no_fake_models_and_smart_local_vision_mtp_lora_detection() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        // Zero fake hardcoded models before user configures or downloads one
+        assert!(app.available_models.is_empty());
+        assert!(app.config.local_models.is_empty());
+        assert!(!app.model_loaded);
+        assert!(app.active_model().is_empty());
+
+        // Create a temporary model directory with base GGUF + Vision + MTP + LoRA companions
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sonic_smart_detect_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let lora_dir = temp_dir.join("lora");
+        std::fs::create_dir_all(&lora_dir).expect("create temp model dir");
+        let base_file = temp_dir.join("gemma-4-E4B-it-Q4_K_M.gguf");
+        std::fs::write(&base_file, vec![0u8; 4096]).expect("write base");
+        std::fs::write(temp_dir.join("mmproj-gemma-4-bf16.gguf"), vec![0u8; 1024])
+            .expect("write vision");
+        std::fs::write(temp_dir.join("mtp-gemma-4-draft-bf16.gguf"), vec![0u8; 512])
+            .expect("write mtp");
+        std::fs::write(lora_dir.join("rust-systems-lora-f16.gguf"), vec![0u8; 256])
+            .expect("write lora");
+
+        app.inspect_local_path(&temp_dir);
+        assert!(app.onboarding.local_scan_error.is_none());
+        let det = app
+            .onboarding
+            .detected_local
+            .as_ref()
+            .expect("detected local model");
+        assert_eq!(det.quant.as_deref(), Some("Q4_K_M"));
+        assert_eq!(det.vision_modules.len(), 1);
+        assert_eq!(det.mtp_modules.len(), 1);
+        assert_eq!(det.lora_modules.len(), 1);
+
+        // Toggle MTP off, then confirm and verify real model + Vision + LoRA saved & active
+        app.toggle_detected_module(sonic_agentd::CompanionKind::Mtp, 0);
+        app.confirm_detected_local_model();
+        assert_eq!(app.config.local_models.len(), 1);
+        assert_eq!(app.available_models.len(), 1);
+        assert!(app.model_loaded);
+        let active = app.active_model_entry().expect("active local model");
+        assert!(active.vision_path.is_some());
+        assert!(active.mtp_path.is_none());
+        assert_eq!(active.lora_paths.len(), 1);
+
+        // Render onboarding modal cleanly in Rune headless Runtime
+        app.onboarding.open = true;
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(app, workbench_view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+        assert!(rt.presented("onboarding-modal").is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

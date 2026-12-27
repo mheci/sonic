@@ -12,7 +12,7 @@ use rune::{Color, Cursor, El, Icon, ScrollSpec, col, edit_access, el, row, text,
 
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
-use crate::state::{CenterView, DrawerTab, SonicLinuxApp};
+use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     SonicTokens, Tone, apply_composer_elevation, ghost_icon_button, icons, pill_button,
     render_markdown, status_dot, svg_icon,
@@ -458,7 +458,20 @@ fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 }
 
 fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) -> El {
-    let model_short = s.active_model().split(' ').next().unwrap_or("gemma-4-e4b");
+    let has_any_model = !s.config.local_models.is_empty();
+    let active_entry = s.active_model_entry();
+    let model_label = if let Some(entry) = active_entry {
+        let mods = entry.module_summary();
+        if mods.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{} · {}", entry.name, mods.join("+"))
+        }
+    } else if has_any_model {
+        "Choose local model".to_owned()
+    } else {
+        "Add a model".to_owned()
+    };
     let profile = s.active_sandbox_profile();
 
     let mut box_col = col()
@@ -590,24 +603,54 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
             row()
                 .key("picker-model")
                 .role("button")
-                .label("Cycle local LLM model")
+                .label(if has_any_model {
+                    "Switch local AI model"
+                } else {
+                    "Set up a local AI model"
+                })
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(7.0)
+                .px(8.0)
                 .py(4.0)
                 .gap(5.0)
                 .radius(6.0)
                 .continuous_corners()
+                .fill(if !has_any_model {
+                    t.accent_subtle
+                } else if s.model_picker_open {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(t.hover)
                 .center_y()
-                .on_press(|app: &mut SonicLinuxApp| app.cycle_model())
-                .child(svg_icon(&icons::SONIC_MARK_ICON, 13.0, t.accent))
+                .on_press(|app: &mut SonicLinuxApp| {
+                    if app.config.local_models.is_empty() {
+                        app.open_onboarding(OnboardingTab::Download);
+                    } else {
+                        app.model_picker_open = !app.model_picker_open;
+                    }
+                })
+                .child(svg_icon(
+                    if has_any_model {
+                        &icons::SONIC_MARK_ICON
+                    } else {
+                        &icons::PLUS
+                    },
+                    13.0,
+                    t.accent,
+                ))
                 .child(
-                    text(model_short)
+                    text(model_label)
                         .font(t.text_xs_bold())
-                        .color(t.text)
+                        .color(if has_any_model { t.text } else { t.accent })
                         .nowrap(),
-                ),
+                )
+                .child(if has_any_model {
+                    svg_icon(&icons::CHEVRON_DOWN, 11.0, t.text_faint)
+                } else {
+                    el()
+                }),
         )
         .child(
             row()

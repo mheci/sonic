@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::inbox::SandboxProfile;
 
 /// KV-cache quantization format for extreme local LLM throughput & VRAM efficiency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KvQuantMode {
     Fp16,
     Fp8E4m3,
@@ -96,7 +96,7 @@ impl Default for LocalEngineConfig {
         Self {
             server_url: "http://127.0.0.1:11435".to_owned(),
             agentd_url: "http://127.0.0.1:11436".to_owned(),
-            default_model: "gemma-4-e4b-q4k · local".to_owned(),
+            default_model: String::new(),
             speculative_mtp_tree: true,
             kv_quant: KvQuantMode::Fp8E4m3,
             flash_attention: true,
@@ -302,13 +302,48 @@ impl SettingsSection {
     }
 }
 
-fn default_installed_models() -> Vec<String> {
-    vec![
-        "gemma-4-e4b-q4k".to_owned(),
-        "gemma-4-26b-a4b".to_owned(),
-        "qwen3-coder-30b".to_owned(),
-        "deepseek-r1-14b".to_owned(),
-    ]
+/// A real verified local model on disk with optional smart-detected companion modules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfiguredLocalModel {
+    pub name: String,
+    pub path: String,
+    pub format: String,
+    #[serde(default)]
+    pub quant: Option<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub vision_path: Option<String>,
+    #[serde(default)]
+    pub mtp_path: Option<String>,
+    #[serde(default)]
+    pub lora_paths: Vec<String>,
+}
+
+impl ConfiguredLocalModel {
+    #[must_use]
+    pub fn exists_on_disk(&self) -> bool {
+        !self.path.is_empty() && Path::new(&self.path).exists()
+    }
+
+    #[must_use]
+    pub fn module_summary(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        if self.vision_path.is_some() {
+            tags.push("Vision".to_owned());
+        }
+        if self.mtp_path.is_some() {
+            tags.push("MTP".to_owned());
+        }
+        if !self.lora_paths.is_empty() {
+            if self.lora_paths.len() == 1 {
+                tags.push("LoRA".to_owned());
+            } else {
+                tags.push(format!("LoRA ({})", self.lora_paths.len()));
+            }
+        }
+        tags
+    }
 }
 
 /// Root persisted Sonic desktop & CLI configuration (`~/.sonic/config.toml`).
@@ -318,8 +353,14 @@ pub struct SonicConfig {
     pub sandbox: CustomSandboxPrefs,
     pub projects: Vec<ProjectWorkspaceEntry>,
     pub font_scale_pct: u16,
-    #[serde(default = "default_installed_models")]
+    #[serde(default)]
     pub installed_models: Vec<String>,
+    #[serde(default)]
+    pub local_models: Vec<ConfiguredLocalModel>,
+    #[serde(default)]
+    pub local_model_dirs: Vec<String>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl SonicConfig {
@@ -362,7 +403,10 @@ impl SonicConfig {
                 },
             ],
             font_scale_pct: 100,
-            installed_models: default_installed_models(),
+            installed_models: Vec::new(),
+            local_models: Vec::new(),
+            local_model_dirs: Vec::new(),
+            onboarding_completed: false,
         }
     }
 

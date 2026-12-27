@@ -18,9 +18,10 @@ pub use benchmarks::{
 };
 pub use catalog::{
     CatalogEndpoints, CatalogFile, CatalogModel, CatalogSearchResponse, CatalogService,
-    CatalogSource, HardwareFitEstimate, HardwareProfile, LocalModelsResponse, ModelFilesResponse,
-    OpenFaceStats, PirateFaceCategory, PirateFaceSwarm, PirateFaceTorrentInfo, SourceQueryError,
-    VramFitTier, compute_hardware_fit, default_local_model_dirs, parse_hf_models_json,
+    CatalogSource, CompanionKind, DetectedLocalModel, DetectedModule, HardwareFitEstimate,
+    HardwareProfile, LocalModelsResponse, ModelFilesResponse, OpenFaceStats, PirateFaceCategory,
+    PirateFaceSwarm, PirateFaceTorrentInfo, SourceQueryError, VramFitTier, compute_hardware_fit,
+    default_local_model_dirs, format_bytes_human, inspect_local_model_path, parse_hf_models_json,
     parse_hf_tree_json, parse_huggingbay_download_plan_json, parse_huggingbay_search_json,
     parse_openface_repos_json, parse_openface_stats_json, parse_pirateface_cards_json,
     parse_pirateface_categories_json, parse_pirateface_detail_json, parse_pirateface_home_json,

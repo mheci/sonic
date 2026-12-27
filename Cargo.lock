@@ -3183,6 +3183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sonic-agent",
+ "sonic-agentd",
  "sonic-ext",
  "sonic-protocol",
  "sonic-sandbox",

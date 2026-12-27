@@ -13,6 +13,7 @@ path = "src/lib.rs"
 sonic-protocol = { path = "../sonic-protocol" }
 sonic-sandbox = { path = "../sonic-sandbox" }
 sonic-agent = { path = "../sonic-agent" }
+sonic-agentd = { path = "../sonic-agentd" }
 sonic-ext = { path = "../sonic-ext" }
 rune.workspace = true
 rune-kit.workspace = true

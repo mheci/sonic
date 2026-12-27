@@ -668,44 +668,31 @@ pub fn parse_color(hex: &str, fallback: Color) -> Color {
 // ---- Multi-Layer Elevation Helpers ----
 
 /// Subtle ambient separation for the main inset workspace canvas and right review pane.
+/// Kept free of large-radius Gaussian blurs so live window resizes stay locked at 60/120fps.
 #[must_use]
 pub fn apply_canvas_elevation(t: &SonicTokens, el_in: El) -> El {
     if matches!(t.mode, ThemeMode::HighContrast) {
         return el_in;
     }
     if t.is_dark {
-        el_in
-            .box_shadow(Shadow {
-                y: 1.0,
-                blur: 0.0,
-                color: Color::WHITE.alpha(0.045),
-                inset: true,
-                ..Shadow::default()
-            })
-            .box_shadow(Shadow {
-                y: 4.0,
-                blur: 18.0,
-                color: Color::BLACK.alpha(0.32),
-                ..Shadow::default()
-            })
+        el_in.box_shadow(Shadow {
+            y: 1.0,
+            blur: 0.0,
+            color: Color::WHITE.alpha(0.05),
+            inset: true,
+            ..Shadow::default()
+        })
     } else {
-        el_in
-            .box_shadow(Shadow {
-                y: 1.0,
-                blur: 3.0,
-                color: Color::BLACK.alpha(0.06),
-                ..Shadow::default()
-            })
-            .box_shadow(Shadow {
-                y: 6.0,
-                blur: 20.0,
-                color: Color::BLACK.alpha(0.05),
-                ..Shadow::default()
-            })
+        el_in.box_shadow(Shadow {
+            y: 1.0,
+            blur: 3.0,
+            color: Color::BLACK.alpha(0.06),
+            ..Shadow::default()
+        })
     }
 }
 
-/// Tactile raised depth for the prompt composer (matches OpenCode + Codex composer elevation).
+/// Tactile raised depth for the prompt composer without expensive resize-frame blur passes.
 #[must_use]
 pub fn apply_composer_elevation(t: &SonicTokens, el_in: El) -> El {
     if matches!(t.mode, ThemeMode::HighContrast) {
@@ -726,30 +713,17 @@ pub fn apply_composer_elevation(t: &SonicTokens, el_in: El) -> El {
                 color: Color::BLACK.alpha(0.28),
                 ..Shadow::default()
             })
-            .box_shadow(Shadow {
-                y: 12.0,
-                blur: 32.0,
-                color: Color::BLACK.alpha(0.36),
-                ..Shadow::default()
-            })
     } else {
-        el_in
-            .box_shadow(Shadow {
-                y: 1.0,
-                blur: 2.0,
-                color: Color::BLACK.alpha(0.05),
-                ..Shadow::default()
-            })
-            .box_shadow(Shadow {
-                y: 8.0,
-                blur: 24.0,
-                color: Color::BLACK.alpha(0.08),
-                ..Shadow::default()
-            })
+        el_in.box_shadow(Shadow {
+            y: 2.0,
+            blur: 6.0,
+            color: Color::BLACK.alpha(0.07),
+            ..Shadow::default()
+        })
     }
 }
 
-/// Deep floating elevation for the Command Palette modal and Capabilities popover.
+/// Floating elevation for modals (Onboarding, Command Palette) and anchored popovers.
 #[must_use]
 pub fn apply_floating_elevation(t: &SonicTokens, el_in: El) -> El {
     if matches!(t.mode, ThemeMode::HighContrast) {
@@ -765,25 +739,18 @@ pub fn apply_floating_elevation(t: &SonicTokens, el_in: El) -> El {
                 ..Shadow::default()
             })
             .box_shadow(Shadow {
-                y: 16.0,
-                blur: 48.0,
-                color: Color::BLACK.alpha(0.62),
+                y: 10.0,
+                blur: 22.0,
+                color: Color::BLACK.alpha(0.55),
                 ..Shadow::default()
             })
     } else {
-        el_in
-            .box_shadow(Shadow {
-                y: 14.0,
-                blur: 40.0,
-                color: Color::BLACK.alpha(0.16),
-                ..Shadow::default()
-            })
-            .box_shadow(Shadow {
-                y: 2.0,
-                blur: 8.0,
-                color: Color::BLACK.alpha(0.08),
-                ..Shadow::default()
-            })
+        el_in.box_shadow(Shadow {
+            y: 8.0,
+            blur: 20.0,
+            color: Color::BLACK.alpha(0.14),
+            ..Shadow::default()
+        })
     }
 }
 
@@ -938,14 +905,17 @@ pub fn icon_btn<S: 'static>(
 }
 
 /// Renders Markdown prose (headings, bold, inline code, lists, syntax-highlighted fenced blocks)
-/// using `rune-kit`'s native parser & highlighter styled to match `SonicTokens`.
+/// using `rune-kit`'s native parser & highlighter, memoized by content & theme so window resizes
+/// never re-parse or re-highlight unchanged messages.
 #[must_use]
 pub fn render_markdown(t: &SonicTokens, key: impl Into<String>, source: &str) -> El {
-    let style = MarkdownStyle::from_kit(t.kit());
-    col()
-        .key(key.into())
-        .w_full()
-        .child(Markdown::new(source).render(&style))
+    let key_str = key.into();
+    let scale_key = (t.font_scale * 100.0).round() as u16;
+    let mode = t.mode;
+    rune::memo(key_str.clone(), (mode, scale_key, source), || {
+        let style = MarkdownStyle::from_kit(t.kit());
+        col().w_full().child(Markdown::new(source).render(&style))
+    })
 }
 
 #[must_use]

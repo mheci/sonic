@@ -19,7 +19,7 @@ use crate::config::{
 };
 use crate::harness::AgentRoleStatus;
 use crate::inbox::SandboxProfile;
-use crate::state::SonicLinuxApp;
+use crate::state::{OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     Locale, SonicTokens, ThemeMode, Tone, code_block, icon_pill_button, icons, keycap, kv_pair,
     micro_badge, pill_button, progress_meter, project_badge, render_markdown, status_dot,
@@ -1216,7 +1216,7 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             Tone::Success,
         ));
 
-    // Plain-English Install / Download New Model bar
+    // Plain-English Download or Point to Local Model bar
     let install_bar = row()
         .w_full()
         .px(12.0)
@@ -1231,12 +1231,12 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(
             text_input(&s.model_install_input, t.mono_sm())
                 .key("cfg-model-install-input")
-                .label("Install new local model")
+                .label("Search model to download or paste local path")
                 .grow(1.0)
                 .fill(Color::TRANSPARENT)
                 .color(t.text)
                 .placeholder(
-                    "Install a model (e.g. llama-3.3-8b-q4k or qwen3-coder-30b)...",
+                    "Search a model to download (e.g. gemma 4) or paste a local .gguf path...",
                     t.text_faint,
                 )
                 .on_edit(edit_access(|app: &mut SonicLinuxApp| {
@@ -1246,14 +1246,22 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         )
         .child(pill_button(
             t,
+            "cfg-model-open-local",
+            "Use local file...",
+            false,
+            false,
+            |app: &mut SonicLinuxApp| app.open_onboarding(OnboardingTab::LocalPath),
+        ))
+        .child(pill_button(
+            t,
             "cfg-model-install-btn",
-            "Install",
+            "Browse & download",
             false,
             true,
             |app: &mut SonicLinuxApp| app.install_model_from_input(),
         ));
 
-    // Local model roster with clear Loaded / Unload / Swap / Load buttons
+    // Real local model roster (verified on disk — never shows fake models)
     let mut model_rows = col()
         .w_full()
         .radius(10.0)
@@ -1261,62 +1269,133 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .fill(t.panel_subtle)
         .border(t.hairline_width, t.border_subtle);
 
-    for (idx, m) in s.available_models.iter().enumerate() {
-        let active = s.model_loaded && idx == s.active_model_idx;
-        let is_last = idx + 1 == s.available_models.len();
-        let display_name = m.split(" · ").next().unwrap_or(m).to_owned();
+    if s.config.local_models.is_empty() {
         model_rows = model_rows.child(
             row()
-                .key(format!("settings-model-{idx}"))
                 .w_full()
-                .px(14.0)
-                .py(10.0)
+                .px(16.0)
+                .py(18.0)
                 .justify_between()
                 .center_y()
-                .fill(if active {
-                    t.surface_active
-                } else {
-                    Color::TRANSPARENT
-                })
-                .border_sides(
-                    [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
-                    t.border_subtle,
-                )
+                .gap(12.0)
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(svg_icon(
-                            &icons::SONIC_MARK_ICON,
-                            14.0,
-                            if active { t.accent } else { t.text_faint },
-                        ))
-                        .child(text(display_name).font(t.mono_sm()).color(t.text)),
+                    col()
+                        .gap(3.0)
+                        .child(
+                            text("No local models configured yet")
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        )
+                        .child(
+                            text("Download a model from Hugging Face, OpenFace, PirateFace, or HuggingBay — or point Sonic at an existing model folder.")
+                                .font(t.text_xs())
+                                .color(t.text_faint)
+                                .wrap(),
+                        ),
                 )
-                .child(if active {
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(micro_badge(t, "Loaded", Tone::Accent))
-                        .child(pill_button(
-                            t,
-                            format!("settings-model-unload-{idx}"),
-                            "Unload",
-                            false,
-                            false,
-                            |app: &mut SonicLinuxApp| app.unload_active_model(),
-                        ))
-                } else {
-                    pill_button(
-                        t,
-                        format!("settings-model-swap-{idx}"),
-                        if s.model_loaded { "Swap" } else { "Load" },
-                        false,
-                        false,
-                        move |app: &mut SonicLinuxApp| app.load_or_swap_model(idx),
-                    )
-                }),
+                .child(pill_button(
+                    t,
+                    "settings-open-onboarding",
+                    "Set up model",
+                    false,
+                    true,
+                    |app: &mut SonicLinuxApp| app.open_onboarding(OnboardingTab::Download),
+                )),
         );
+    } else {
+        for (idx, m) in s.config.local_models.iter().enumerate() {
+            let active = s.model_loaded && idx == s.active_model_idx;
+            let is_last = idx + 1 == s.config.local_models.len();
+            let mods = m.module_summary();
+            let size_label = sonic_agentd::format_bytes_human(m.size_bytes);
+            let meta = match &m.quant {
+                Some(q) => format!("{q} · {size_label} · {}", m.path),
+                None => format!("{} · {size_label} · {}", m.format.to_uppercase(), m.path),
+            };
+            let mut mod_badges = row().gap(4.0).center_y();
+            for tag in mods {
+                mod_badges = mod_badges.child(micro_badge(t, tag, Tone::Success));
+            }
+            model_rows = model_rows.child(
+                row()
+                    .key(format!("settings-model-{idx}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .justify_between()
+                    .center_y()
+                    .fill(if active {
+                        t.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border_sides(
+                        [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
+                        t.border_subtle,
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(svg_icon(
+                                        &icons::SONIC_MARK_ICON,
+                                        14.0,
+                                        if active { t.accent } else { t.text_faint },
+                                    ))
+                                    .child(
+                                        text(m.name.clone())
+                                            .font(t.mono_sm())
+                                            .color(t.text)
+                                            .truncate(),
+                                    )
+                                    .child(mod_badges),
+                            )
+                            .child(text(meta).font(t.text_2xs()).color(t.text_faint).truncate()),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(if active {
+                                row()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(micro_badge(t, "Loaded", Tone::Accent))
+                                    .child(pill_button(
+                                        t,
+                                        format!("settings-model-unload-{idx}"),
+                                        "Unload",
+                                        false,
+                                        false,
+                                        |app: &mut SonicLinuxApp| app.unload_active_model(),
+                                    ))
+                            } else {
+                                pill_button(
+                                    t,
+                                    format!("settings-model-swap-{idx}"),
+                                    if s.model_loaded { "Swap" } else { "Load" },
+                                    false,
+                                    false,
+                                    move |app: &mut SonicLinuxApp| app.load_or_swap_model(idx),
+                                )
+                            })
+                            .child(pill_button(
+                                t,
+                                format!("settings-model-rm-{idx}"),
+                                "Remove",
+                                false,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.remove_local_model(idx),
+                            )),
+                    ),
+            );
+        }
     }
 
     // Plain-English Memory Compression selector

@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
+use sonic_agentd::{
+    CatalogFile, CatalogModel, CatalogSource, CompanionKind, DetectedLocalModel, DetectedModule,
+    DownloadStatus, DownloadTaskInfo, HardwareProfile, default_local_model_dirs,
+    inspect_local_model_path, scan_local_models,
+};
 
-use crate::config::{SettingsSection, SonicConfig};
+use crate::config::{ConfiguredLocalModel, SettingsSection, SonicConfig};
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
     LocalRuntimeStatus,
@@ -193,6 +198,70 @@ impl ReasoningEffort {
     }
 }
 
+/// Active tab inside the First-Run Onboarding / Model Setup modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OnboardingTab {
+    Download,
+    LocalPath,
+}
+
+impl OnboardingTab {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Download => "Download a model",
+            Self::LocalPath => "Use a local model",
+        }
+    }
+}
+
+/// Interactive state for First-Run Onboarding & Model Setup (4 platforms + smart local detector).
+pub struct OnboardingState {
+    pub open: bool,
+    pub tab: OnboardingTab,
+    pub platform: CatalogSource,
+    pub search_input: TextEdit,
+    pub searching: bool,
+    pub search_results: Vec<CatalogModel>,
+    pub search_error: Option<String>,
+    pub selected_repo: Option<(CatalogSource, String)>,
+    pub loading_files: bool,
+    pub repo_files: Vec<CatalogFile>,
+    pub repo_companions: Vec<CatalogFile>,
+    pub include_remote_vision: bool,
+    pub include_remote_mtp: bool,
+    pub include_remote_lora: bool,
+    pub active_download: Option<DownloadTaskInfo>,
+    pub local_path_input: TextEdit,
+    pub local_scan_error: Option<String>,
+    pub detected_local: Option<DetectedLocalModel>,
+}
+
+impl Default for OnboardingState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: OnboardingTab::Download,
+            platform: CatalogSource::HuggingFace,
+            search_input: TextEdit::new(""),
+            searching: false,
+            search_results: Vec::new(),
+            search_error: None,
+            selected_repo: None,
+            loading_files: false,
+            repo_files: Vec::new(),
+            repo_companions: Vec::new(),
+            include_remote_vision: true,
+            include_remote_mtp: true,
+            include_remote_lora: false,
+            active_download: None,
+            local_path_input: TextEdit::new(""),
+            local_scan_error: None,
+            detected_local: None,
+        }
+    }
+}
+
 /// Unified desktop application alias for `sonic-desktop`.
 pub type SonicDesktopApp = SonicLinuxApp;
 
@@ -209,6 +278,7 @@ pub struct SonicLinuxApp {
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
     pub capabilities_popover_open: bool,
+    pub model_picker_open: bool,
     pub palette_open: bool,
     pub search_bar_open: bool,
     pub speed_mode: bool,
@@ -226,6 +296,8 @@ pub struct SonicLinuxApp {
     pub project_dir_input: TextEdit,
     pub model_install_input: TextEdit,
     pub model_loaded: bool,
+    pub hardware: HardwareProfile,
+    pub onboarding: OnboardingState,
     pub settings_section: SettingsSection,
     pub working_expanded: bool,
     pub subagents_expanded: bool,
@@ -238,7 +310,7 @@ pub struct SonicLinuxApp {
 }
 
 impl SonicLinuxApp {
-    /// Creates a deterministic headless instance (no background network threads).
+    /// Creates a deterministic headless instance (no background network threads, zero fake models).
     #[must_use]
     pub fn new_headless(workspace_root: PathBuf) -> Self {
         let mut tokens = SonicTokens::for_mode(ThemeMode::OpenCodeObsidian);
@@ -262,18 +334,14 @@ impl SonicLinuxApp {
             drawer_open: false,
             drawer_tab: DrawerTab::Swarm,
             capabilities_popover_open: false,
+            model_picker_open: false,
             palette_open: false,
             search_bar_open: false,
             speed_mode: config.engine.speculative_mtp_tree,
             autonomy: AutonomyLevel::AutoSafe,
             reasoning_effort: ReasoningEffort::High,
             active_model_idx: 0,
-            available_models: vec![
-                "gemma-4-e4b-q4k · local".to_owned(),
-                "gemma-4-26b-a4b · local".to_owned(),
-                "qwen3-coder-30b · local".to_owned(),
-                "deepseek-r1-14b · local".to_owned(),
-            ],
+            available_models: Vec::new(),
             active_subagent_idx: 0,
             context_pills: Vec::new(),
             spinner_tick: 0,
@@ -283,7 +351,9 @@ impl SonicLinuxApp {
             terminal_input: TextEdit::new(""),
             project_dir_input: TextEdit::new(""),
             model_install_input: TextEdit::new(""),
-            model_loaded: true,
+            model_loaded: false,
+            hardware: HardwareProfile::default(),
+            onboarding: OnboardingState::default(),
             settings_section: SettingsSection::LocalLlm,
             working_expanded: true,
             subagents_expanded: true,
@@ -297,7 +367,8 @@ impl SonicLinuxApp {
     }
 
     /// Creates the live desktop instance bound to the detected workspace root,
-    /// loading persisted `~/.sonic/config.toml` and opening directly into the active workstation.
+    /// loading persisted `~/.sonic/config.toml`, discovering real local models on disk,
+    /// and launching first-run onboarding when zero real models are configured yet.
     #[must_use]
     pub fn new_live() -> Self {
         let ws = detect_workspace_root();
@@ -308,6 +379,10 @@ impl SonicLinuxApp {
         app.home_landing = false;
         app.drawer_open = true;
         app.drawer_tab = DrawerTab::Swarm;
+        app.sync_real_local_models();
+        if app.config.local_models.is_empty() && !app.config.onboarding_completed {
+            app.onboarding.open = true;
+        }
         app
     }
 
@@ -318,6 +393,12 @@ impl SonicLinuxApp {
             self.runtime.server_url.clone(),
             waker,
         ));
+        if self.onboarding.open
+            && self.onboarding.tab == OnboardingTab::Download
+            && self.onboarding.search_results.is_empty()
+        {
+            self.trigger_catalog_search(Some("gemma-4 gguf"));
+        }
     }
 
     /// Rune `poll` hook: drains async events from the local daemon bridge.
@@ -377,17 +458,420 @@ impl SonicLinuxApp {
                         self.harness.terminal_lines.drain(0..drain);
                     }
                 }
+                DaemonEvent::HardwareDetected { hardware } => {
+                    self.runtime.vram_total_gib = hardware.vram_bytes as f64 / 1_073_741_824.0;
+                    self.hardware = hardware;
+                }
+                DaemonEvent::CatalogSearchResults {
+                    source,
+                    query: _,
+                    models,
+                    error,
+                } => {
+                    if self.onboarding.platform == source {
+                        self.onboarding.searching = false;
+                        self.onboarding.search_results = models;
+                        self.onboarding.search_error = error;
+                    }
+                }
+                DaemonEvent::RepoFilesLoaded {
+                    source,
+                    repo,
+                    files,
+                    companions,
+                    error,
+                } => {
+                    if self.onboarding.selected_repo.as_ref() == Some(&(source, repo)) {
+                        self.onboarding.loading_files = false;
+                        self.onboarding.repo_files = files;
+                        self.onboarding.repo_companions = companions;
+                        if error.is_some() {
+                            self.onboarding.search_error = error;
+                        }
+                    }
+                }
+                DaemonEvent::DownloadProgress { task } => {
+                    self.onboarding.active_download = Some(*task);
+                }
+                DaemonEvent::DownloadFinished { task, detected } => {
+                    let status = task.status;
+                    let err_msg = task.error.clone();
+                    self.onboarding.active_download = Some(*task);
+                    match status {
+                        DownloadStatus::Completed => {
+                            if let Some(det) = detected {
+                                self.onboarding.detected_local = Some(*det);
+                                self.confirm_detected_local_model();
+                            } else {
+                                self.sync_real_local_models();
+                                self.last_notice = Some(
+                                    "Model download finished and added to local library."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        DownloadStatus::Failed => {
+                            self.onboarding.search_error =
+                                Some(err_msg.unwrap_or_else(|| "Download failed".to_owned()));
+                        }
+                        DownloadStatus::Cancelled => {
+                            self.onboarding.active_download = None;
+                            self.last_notice = Some("Download cancelled.".to_owned());
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         true
     }
 
     #[must_use]
+    pub fn active_model_entry(&self) -> Option<&ConfiguredLocalModel> {
+        if !self.model_loaded {
+            return None;
+        }
+        self.config.local_models.get(self.active_model_idx)
+    }
+
+    #[must_use]
     pub fn active_model(&self) -> &str {
+        if !self.model_loaded {
+            return "";
+        }
         self.available_models
             .get(self.active_model_idx)
             .map(String::as_str)
-            .unwrap_or("gemma-4-e4b-q4k · local")
+            .unwrap_or("")
+    }
+
+    /// Scans `~/.sonic/models` plus any user-added model folders and keeps only verified
+    /// real local model files on disk (never lists nonexistent hardcoded models).
+    pub fn sync_real_local_models(&mut self) {
+        self.config.local_models.retain(|m| m.exists_on_disk());
+
+        let mut dirs = default_local_model_dirs();
+        for extra in &self.config.local_model_dirs {
+            let pb = PathBuf::from(extra);
+            if !dirs.contains(&pb) {
+                dirs.push(pb);
+            }
+        }
+
+        let scanned = scan_local_models(&dirs, &self.hardware);
+        for model in scanned {
+            let Some(dir_str) = model.id.strip_prefix("local:") else {
+                continue;
+            };
+            let dir_path = PathBuf::from(dir_str);
+            if let Ok(det) = inspect_local_model_path(&dir_path, &self.hardware) {
+                let path_str = det.base_path.display().to_string();
+                if !self
+                    .config
+                    .local_models
+                    .iter()
+                    .any(|existing| existing.path == path_str)
+                {
+                    self.config
+                        .local_models
+                        .push(configured_from_detected(&det));
+                }
+            }
+        }
+
+        self.rebuild_available_models_cache();
+    }
+
+    fn rebuild_available_models_cache(&mut self) {
+        self.available_models = self
+            .config
+            .local_models
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        self.config.installed_models = self.available_models.clone();
+
+        if self.available_models.is_empty() {
+            self.active_model_idx = 0;
+            self.model_loaded = false;
+            self.runtime.active_model.clear();
+        } else {
+            if !self.config.engine.default_model.is_empty()
+                && let Some(idx) = self
+                    .available_models
+                    .iter()
+                    .position(|m| m == &self.config.engine.default_model)
+            {
+                self.active_model_idx = idx;
+                self.model_loaded = true;
+            } else if self.active_model_idx >= self.available_models.len() {
+                self.active_model_idx = 0;
+                self.model_loaded = true;
+            } else if !self.model_loaded {
+                self.model_loaded = true;
+            }
+            if let Some(active) = self.available_models.get(self.active_model_idx) {
+                self.runtime.active_model = active.clone();
+            }
+        }
+    }
+
+    /// Opens the Onboarding / Model Setup modal on the requested tab.
+    pub fn open_onboarding(&mut self, tab: OnboardingTab) {
+        self.onboarding.open = true;
+        self.onboarding.tab = tab;
+        self.model_picker_open = false;
+        self.palette_open = false;
+        self.capabilities_popover_open = false;
+        if tab == OnboardingTab::Download
+            && self.onboarding.search_results.is_empty()
+            && !self.onboarding.searching
+        {
+            self.trigger_catalog_search(None);
+        }
+    }
+
+    pub fn skip_onboarding(&mut self) {
+        self.onboarding.open = false;
+        self.config.onboarding_completed = true;
+        let _ = self.config.save_to_disk();
+    }
+
+    pub fn set_onboarding_platform(&mut self, source: CatalogSource) {
+        self.onboarding.platform = source;
+        self.onboarding.selected_repo = None;
+        self.onboarding.repo_files.clear();
+        self.onboarding.repo_companions.clear();
+        self.onboarding.search_error = None;
+        self.trigger_catalog_search(None);
+    }
+
+    pub fn trigger_catalog_search(&mut self, override_query: Option<&str>) {
+        if let Some(q) = override_query {
+            self.onboarding.search_input.text = q.to_owned();
+            let len = self.onboarding.search_input.text.len();
+            self.onboarding.search_input.focus = len;
+            self.onboarding.search_input.anchor = len;
+        }
+        let query = self.onboarding.search_input.text.trim().to_owned();
+        let source = self.onboarding.platform;
+        self.onboarding.search_error = None;
+        self.onboarding.selected_repo = None;
+        self.onboarding.repo_files.clear();
+        self.onboarding.repo_companions.clear();
+
+        if let Some(ref bridge) = self.bridge {
+            self.onboarding.searching = true;
+            bridge.send(DaemonCommand::SearchCatalog { source, query });
+        } else {
+            self.onboarding.searching = false;
+        }
+    }
+
+    pub fn select_catalog_model(&mut self, idx: usize) {
+        let Some(model) = self.onboarding.search_results.get(idx).cloned() else {
+            return;
+        };
+        let key = (model.source, model.repo.clone());
+        self.onboarding.selected_repo = Some(key);
+        self.onboarding.search_error = None;
+        if !model.files.is_empty() {
+            self.onboarding.repo_files = model.files;
+            self.onboarding.repo_companions = model.companions;
+            self.onboarding.loading_files = false;
+            return;
+        }
+        self.onboarding.repo_files.clear();
+        self.onboarding.repo_companions.clear();
+        if let Some(ref bridge) = self.bridge {
+            self.onboarding.loading_files = true;
+            bridge.send(DaemonCommand::FetchRepoFiles {
+                source: model.source,
+                repo: model.repo,
+                artifact_id: model.artifact_id,
+            });
+        }
+    }
+
+    pub fn start_remote_file_download(&mut self, file_idx: usize) {
+        let Some(primary) = self.onboarding.repo_files.get(file_idx).cloned() else {
+            return;
+        };
+        let Some((source, repo)) = self.onboarding.selected_repo.clone() else {
+            return;
+        };
+        let companions: Vec<CatalogFile> = self
+            .onboarding
+            .repo_companions
+            .iter()
+            .filter(|c| {
+                (c.role == "mmproj" && self.onboarding.include_remote_vision)
+                    || (c.role == "mtp" && self.onboarding.include_remote_mtp)
+                    || (c.role == "lora" && self.onboarding.include_remote_lora)
+            })
+            .cloned()
+            .collect();
+        let dest_dir = default_local_model_dirs()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from(".sonic/models"));
+
+        if let Some(ref bridge) = self.bridge {
+            self.onboarding.search_error = None;
+            bridge.send(DaemonCommand::StartModelDownload {
+                source,
+                repo,
+                primary: Box::new(primary),
+                companions,
+                dest_dir,
+            });
+        }
+    }
+
+    pub fn cancel_active_download(&mut self) {
+        if let Some(ref task) = self.onboarding.active_download
+            && let Some(ref bridge) = self.bridge
+        {
+            bridge.send(DaemonCommand::CancelDownload {
+                download_id: task.id.clone(),
+            });
+        }
+    }
+
+    /// Runs the Smart Local Model Detector on a file or directory path (detects Vision/MTP/LoRA).
+    pub fn inspect_local_path(&mut self, path: &Path) {
+        let raw = path.display().to_string();
+        self.onboarding.local_path_input.text = raw.clone();
+        let len = self.onboarding.local_path_input.text.len();
+        self.onboarding.local_path_input.focus = len;
+        self.onboarding.local_path_input.anchor = len;
+        self.onboarding.tab = OnboardingTab::LocalPath;
+
+        match inspect_local_model_path(path, &self.hardware) {
+            Ok(det) => {
+                self.onboarding.local_scan_error = None;
+                self.onboarding.detected_local = Some(det);
+            }
+            Err(err) => {
+                self.onboarding.detected_local = None;
+                self.onboarding.local_scan_error = Some(err);
+            }
+        }
+    }
+
+    pub fn inspect_local_path_from_input(&mut self) {
+        let raw = self.onboarding.local_path_input.text.trim().to_owned();
+        if raw.is_empty() {
+            self.onboarding.local_scan_error =
+                Some("Choose a model file/folder or paste a local path first.".to_owned());
+            return;
+        }
+        let expanded = expand_tilde_path(&raw);
+        self.inspect_local_path(&expanded);
+    }
+
+    pub fn toggle_detected_module(&mut self, kind: CompanionKind, idx: usize) {
+        let Some(ref mut det) = self.onboarding.detected_local else {
+            return;
+        };
+        let list = match kind {
+            CompanionKind::Vision => &mut det.vision_modules,
+            CompanionKind::Mtp => &mut det.mtp_modules,
+            CompanionKind::Lora => &mut det.lora_modules,
+        };
+        if let Some(m) = list.get_mut(idx) {
+            m.enabled = !m.enabled;
+        }
+    }
+
+    pub fn attach_manual_companion(&mut self, kind: CompanionKind, path: PathBuf) {
+        let Some(ref mut det) = self.onboarding.detected_local else {
+            return;
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("module")
+            .to_owned();
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let module = DetectedModule {
+            kind,
+            path: path.clone(),
+            filename,
+            size_bytes,
+            quant: None,
+            enabled: true,
+        };
+        let list = match kind {
+            CompanionKind::Vision => &mut det.vision_modules,
+            CompanionKind::Mtp => &mut det.mtp_modules,
+            CompanionKind::Lora => &mut det.lora_modules,
+        };
+        if !list.iter().any(|existing| existing.path == path) {
+            list.push(module);
+        }
+    }
+
+    /// Saves the smart-detected local model (+ enabled Vision/MTP/LoRA companions) and activates it.
+    pub fn confirm_detected_local_model(&mut self) {
+        let Some(det) = self.onboarding.detected_local.clone() else {
+            return;
+        };
+        let entry = configured_from_detected(&det);
+        let entry_name = entry.name.clone();
+        let entry_path = entry.path.clone();
+        let dir_str = det.directory.display().to_string();
+
+        if !self.config.local_model_dirs.iter().any(|d| d == &dir_str) {
+            self.config.local_model_dirs.push(dir_str);
+        }
+        if let Some(existing) = self
+            .config
+            .local_models
+            .iter_mut()
+            .find(|m| m.path == entry_path)
+        {
+            *existing = entry;
+        } else {
+            self.config.local_models.push(entry);
+        }
+
+        self.config.engine.default_model = entry_name.clone();
+        self.config.onboarding_completed = true;
+        self.rebuild_available_models_cache();
+        if let Some(idx) = self
+            .config
+            .local_models
+            .iter()
+            .position(|m| m.path == entry_path)
+        {
+            self.active_model_idx = idx;
+            self.model_loaded = true;
+        }
+        if let Some(thr) = self.inbox.selected_mut() {
+            thr.model = entry_name.clone();
+        }
+        self.onboarding.open = false;
+        let _ = self.config.save_to_disk();
+        self.harness
+            .audit_log
+            .append("model.load", &entry_name, "ALLOW");
+        self.last_notice = Some(format!("Loaded local model `{entry_name}`."));
+    }
+
+    pub fn remove_local_model(&mut self, idx: usize) {
+        if idx < self.config.local_models.len() {
+            let removed = self.config.local_models.remove(idx);
+            if self.config.engine.default_model == removed.name {
+                self.config.engine.default_model.clear();
+            }
+            self.rebuild_available_models_cache();
+            let _ = self.config.save_to_disk();
+            self.last_notice = Some(format!(
+                "Removed `{}` from Sonic (file kept on disk).",
+                removed.name
+            ));
+        }
     }
 
     #[must_use]
@@ -917,30 +1401,22 @@ impl SonicLinuxApp {
     }
 
     pub fn install_model_from_input(&mut self) {
-        let name = self.model_install_input.text.trim().to_owned();
-        if name.is_empty() {
-            self.last_notice =
-                Some("Enter a model name to install (e.g. llama-3.3-8b).".to_owned());
-            return;
-        }
-        let entry = if name.contains("·") {
-            name.clone()
-        } else {
-            format!("{name} · local")
-        };
-        if !self.available_models.iter().any(|m| m == &entry) {
-            self.available_models.push(entry);
-        }
-        if !self.config.installed_models.iter().any(|m| m == &name) {
-            self.config.installed_models.push(name.clone());
-        }
+        let raw = self.model_install_input.text.trim().to_owned();
         self.model_install_input.text.clear();
         self.model_install_input.focus = 0;
         self.model_install_input.anchor = 0;
-        self.harness
-            .audit_log
-            .append("model.install", &name, "ALLOW");
-        self.last_notice = Some(format!("Installed local model `{name}`."));
+        if raw.is_empty() {
+            self.open_onboarding(OnboardingTab::Download);
+            return;
+        }
+        let expanded = expand_tilde_path(&raw);
+        if expanded.exists() {
+            self.open_onboarding(OnboardingTab::LocalPath);
+            self.inspect_local_path(&expanded);
+        } else {
+            self.open_onboarding(OnboardingTab::Download);
+            self.trigger_catalog_search(Some(&raw));
+        }
     }
 
     pub fn load_or_swap_model(&mut self, idx: usize) {
@@ -951,9 +1427,12 @@ impl SonicLinuxApp {
             self.model_loaded = true;
             let next = self.active_model().to_owned();
             self.config.engine.default_model = next.clone();
+            self.runtime.active_model = next.clone();
+            self.model_picker_open = false;
             if let Some(thr) = self.inbox.selected_mut() {
                 thr.model = next.clone();
             }
+            let _ = self.config.save_to_disk();
             self.harness.audit_log.append("model.load", &next, "ALLOW");
             self.last_notice = Some(if was_loaded && prev != next {
                 format!("Swapped model to `{next}`.")
@@ -967,11 +1446,51 @@ impl SonicLinuxApp {
         let prev = self.active_model().to_owned();
         self.model_loaded = false;
         self.config.engine.default_model.clear();
+        self.runtime.active_model.clear();
+        let _ = self.config.save_to_disk();
         self.harness
             .audit_log
             .append("model.unload", &prev, "ALLOW");
         self.last_notice = Some(format!("Unloaded `{prev}` and freed memory."));
     }
+}
+
+fn configured_from_detected(det: &DetectedLocalModel) -> ConfiguredLocalModel {
+    let vision_path = det
+        .vision_modules
+        .iter()
+        .find(|m| m.enabled)
+        .map(|m| m.path.display().to_string());
+    let mtp_path = det
+        .mtp_modules
+        .iter()
+        .find(|m| m.enabled)
+        .map(|m| m.path.display().to_string());
+    let lora_paths = det
+        .lora_modules
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.path.display().to_string())
+        .collect();
+    ConfiguredLocalModel {
+        name: det.display_name.clone(),
+        path: det.base_path.display().to_string(),
+        format: det.format.clone(),
+        quant: det.quant.clone(),
+        size_bytes: det.size_bytes,
+        vision_path,
+        mtp_path,
+        lora_paths,
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
 }
 
 /// Detects the Sonic workspace root from current dir or executable ancestors.

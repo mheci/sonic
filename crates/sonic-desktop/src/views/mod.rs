@@ -7,17 +7,18 @@
 //!   anchored per-session Effective-Capabilities sandbox popover
 
 pub mod drawer;
+pub mod onboarding;
 pub mod panels;
 pub mod session;
 pub mod sidebar;
 
 use rune::{
-    Align, Color, Cursor, Cx, El, ScrollSpec, Side, col, edit_access, row, text, text_input,
+    Align, Color, Cursor, Cx, El, ScrollSpec, Side, col, edit_access, memo, row, text, text_input,
 };
 
 use crate::config::SettingsSection;
 use crate::inbox::SandboxProfile;
-use crate::state::{CenterView, DrawerTab, SonicLinuxApp};
+use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     SonicTokens, Tone, apply_floating_elevation, hairline_h, hairline_v, icon_btn, icons, keycap,
     micro_badge, pill_button, project_badge, svg_icon,
@@ -29,7 +30,32 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
     let is_rtl = s.locale.is_rtl();
 
     let left_rail = if s.sidebar_open {
-        Some(sidebar::render_left_rail(s, t))
+        let sidebar_ver = (
+            (
+                s.theme_mode,
+                s.locale,
+                s.config.font_scale_pct,
+                s.center_view,
+                s.home_landing,
+                s.inbox_filters_open,
+                s.search_bar_open,
+                s.working_expanded,
+            ),
+            (
+                s.inbox.selected_id.as_str(),
+                s.inbox.filter,
+                s.inbox.settled_expanded,
+                s.inbox.search_query.as_str(),
+                s.search_input.text.as_str(),
+                s.inbox.threads.len(),
+                s.speed_mode,
+                s.config.projects.len(),
+            ),
+            (s.model_loaded, s.active_model_idx, s.available_models.len()),
+        );
+        Some(memo("sonic-left-sidebar", sidebar_ver, || {
+            sidebar::render_left_rail(s, t)
+        }))
     } else {
         None
     };
@@ -61,9 +87,19 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
         root = root.child(render_capabilities_popover_overlay(s, t));
     }
 
+    // Anchored floating real local model switcher above composer picker
+    if s.model_picker_open {
+        root = root.child(render_model_picker_popover(s, t));
+    }
+
     // Centered floating Ctrl+K Command Palette modal over dim scrim
     if s.palette_open {
         root = root.child(render_command_palette_modal(s, t));
+    }
+
+    // First-run Onboarding / Model Setup modal
+    if s.onboarding.open {
+        root = root.child(onboarding::render_onboarding_modal(s, t));
     }
 
     root
@@ -85,7 +121,28 @@ fn render_center_stage(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     // Floating right inspector card sits cleanly alongside the session stage (matching reference)
     let stage_row = if s.drawer_open {
-        let right_card = drawer::render_right_drawer(s, t);
+        let drawer_ver = (
+            (
+                s.theme_mode,
+                s.locale,
+                s.config.font_scale_pct,
+                s.drawer_tab,
+                s.inbox.selected_id.as_str(),
+                s.active_sandbox_profile(),
+            ),
+            (
+                s.harness.selected_worktree_idx,
+                s.harness.open_diagnostic_count(),
+                s.harness.terminal_lines.len(),
+                s.terminal_input.text.as_str(),
+                s.runtime.decode_tok_per_sec.to_bits(),
+                s.config.engine.kv_quant,
+                s.harness.audit_log.entries().len(),
+            ),
+        );
+        let right_card = memo("sonic-right-drawer", drawer_ver, || {
+            drawer::render_right_drawer(s, t)
+        });
         if s.locale.is_rtl() {
             row()
                 .w_full()
@@ -280,6 +337,153 @@ fn render_top_breadcrumb_header(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .center_y()
         .child(left)
         .child(right)
+}
+
+/// Anchored floating model switcher listing ONLY real verified local models on disk.
+fn render_model_picker_popover(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let mut rows = col().w_full().gap(2.0);
+    if s.config.local_models.is_empty() {
+        rows = rows.child(
+            col()
+                .w_full()
+                .px(10.0)
+                .py(10.0)
+                .gap(4.0)
+                .child(
+                    text("No local models configured yet")
+                        .font(t.text_xs_bold())
+                        .color(t.text),
+                )
+                .child(
+                    text("Download one or point Sonic at an existing .gguf / .safetensors file.")
+                        .font(t.text_xs())
+                        .color(t.text_faint)
+                        .wrap(),
+                ),
+        );
+    } else {
+        for (idx, m) in s.config.local_models.iter().enumerate() {
+            let active = s.model_loaded && idx == s.active_model_idx;
+            let mods = m.module_summary();
+            let sub = if mods.is_empty() {
+                m.quant.clone().unwrap_or_else(|| m.format.to_uppercase())
+            } else {
+                mods.join(" · ")
+            };
+            rows = rows.child(
+                row()
+                    .key(format!("model-pop-item-{idx}"))
+                    .role("button")
+                    .label(m.name.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .radius(7.0)
+                    .fill(if active {
+                        t.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.hover)
+                    .justify_between()
+                    .center_y()
+                    .on_press(move |app: &mut SonicLinuxApp| app.load_or_swap_model(idx))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(m.name.clone())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(text(sub).font(t.text_2xs()).color(t.text_faint).truncate()),
+                    )
+                    .child(if active {
+                        svg_icon(&icons::CIRCLE_CHECK, 13.0, t.accent)
+                    } else {
+                        rune::el()
+                    }),
+            );
+        }
+    }
+
+    let card = apply_floating_elevation(
+        t,
+        col()
+            .key("model-picker-popover")
+            .w(320.0)
+            .padding(8.0)
+            .gap(6.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(t.composer_bg)
+            .border(t.hairline_width, t.border_strong)
+            .child(
+                row()
+                    .w_full()
+                    .px(6.0)
+                    .py(2.0)
+                    .justify_between()
+                    .center_y()
+                    .child(text("Local models").font(t.text_2xs()).color(t.text_faint))
+                    .child(if s.model_loaded {
+                        pill_button(
+                            t,
+                            "model-pop-unload",
+                            "Unload",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.unload_active_model();
+                                app.model_picker_open = false;
+                            },
+                        )
+                    } else {
+                        rune::el()
+                    }),
+            )
+            .child(rows)
+            .child(hairline_h(t))
+            .child(
+                row()
+                    .key("model-pop-add-btn")
+                    .role("button")
+                    .label("Add or download model")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(7.0)
+                    .radius(7.0)
+                    .hover(t.hover)
+                    .center_y()
+                    .on_press(|app: &mut SonicLinuxApp| {
+                        app.open_onboarding(OnboardingTab::Download);
+                    })
+                    .child(svg_icon(&icons::PLUS, 13.0, t.accent))
+                    .child(
+                        text("Download or add local model...")
+                            .font(t.text_xs_bold())
+                            .color(t.accent),
+                    ),
+            ),
+    )
+    .anchored("picker-model", Side::Top, Align::End, 8.0);
+
+    col()
+        .key("model-picker-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|app: &mut SonicLinuxApp| app.model_picker_open = false)
+        .child(card)
 }
 
 /// Anchored floating per-session sandbox preferences popover.

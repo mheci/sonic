@@ -4,11 +4,19 @@
 //! Enforces loopback-only endpoints (`127.0.0.1`, `localhost`, `[::1]`) — zero cloud auth,
 //! zero remote sync, and zero outbound telemetry.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sonic_agentd::{
+    CatalogEndpoints, CatalogFile, CatalogModel, CatalogService, CatalogSource,
+    CompanionDownloadSpec, DetectedLocalModel, DownloadManager, DownloadStatus, DownloadTaskInfo,
+    HardwareProfile, StartDownloadRequest, default_local_model_dirs, inspect_local_model_path,
+};
 use sonic_protocol::{ChatCompletionRequest, ChatMessage, ChatRole, MessageContent};
+use tokio::sync::mpsc as tokio_mpsc;
 
 /// Default local `sonic-agentd` daemon endpoint.
 pub const DEFAULT_AGENTD_URL: &str = "http://127.0.0.1:11436";
@@ -54,7 +62,7 @@ impl Default for LocalRuntimeStatus {
             server_url: DEFAULT_SERVER_URL.to_owned(),
             agentd_online: false,
             server_online: false,
-            active_model: "gemma-4-e4b-q4k · local".to_owned(),
+            active_model: String::new(),
             decode_tok_per_sec: 134.0,
             vram_used_gib: 4.83,
             vram_total_gib: 8.0,
@@ -75,6 +83,25 @@ pub enum DaemonCommand {
     RunLocalCommand {
         command: String,
     },
+    SearchCatalog {
+        source: CatalogSource,
+        query: String,
+    },
+    FetchRepoFiles {
+        source: CatalogSource,
+        repo: String,
+        artifact_id: Option<String>,
+    },
+    StartModelDownload {
+        source: CatalogSource,
+        repo: String,
+        primary: Box<CatalogFile>,
+        companions: Vec<CatalogFile>,
+        dest_dir: PathBuf,
+    },
+    CancelDownload {
+        download_id: String,
+    },
 }
 
 /// Events sent back from the background Tokio runtime to the Rune UI thread.
@@ -94,6 +121,29 @@ pub enum DaemonEvent {
     },
     TerminalOutput {
         lines: Vec<String>,
+    },
+    HardwareDetected {
+        hardware: HardwareProfile,
+    },
+    CatalogSearchResults {
+        source: CatalogSource,
+        query: String,
+        models: Vec<CatalogModel>,
+        error: Option<String>,
+    },
+    RepoFilesLoaded {
+        source: CatalogSource,
+        repo: String,
+        files: Vec<CatalogFile>,
+        companions: Vec<CatalogFile>,
+        error: Option<String>,
+    },
+    DownloadProgress {
+        task: Box<DownloadTaskInfo>,
+    },
+    DownloadFinished {
+        task: Box<DownloadTaskInfo>,
+        detected: Option<Box<DetectedLocalModel>>,
     },
 }
 
@@ -132,7 +182,7 @@ fn parse_server_telemetry_json(val: &serde_json::Value) -> ParsedServerTelemetry
 
 /// Non-blocking bridge spawning a dedicated Tokio runtime on a background OS thread.
 pub struct DaemonBridge {
-    cmd_tx: Sender<DaemonCommand>,
+    cmd_tx: tokio_mpsc::UnboundedSender<DaemonCommand>,
     evt_rx: Receiver<DaemonEvent>,
 }
 
@@ -151,13 +201,14 @@ impl DaemonBridge {
             DEFAULT_SERVER_URL.to_owned()
         };
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>();
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<DaemonCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<DaemonEvent>();
 
         let _ = std::thread::Builder::new()
             .name("sonic-desktop-daemon-bridge".to_owned())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
                     .enable_all()
                     .build()
                 else {
@@ -171,21 +222,43 @@ impl DaemonBridge {
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new());
 
+                    let hardware = tokio::task::spawn_blocking(HardwareProfile::detect)
+                        .await
+                        .unwrap_or_default();
+                    let _ = evt_tx.send(DaemonEvent::HardwareDetected {
+                        hardware: hardware.clone(),
+                    });
+                    waker();
+
+                    let local_dirs = default_local_model_dirs();
+                    let default_dl_dir = local_dirs
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(".sonic/models"));
+                    let catalog = CatalogService::new(
+                        hardware.clone(),
+                        local_dirs,
+                        CatalogEndpoints::default(),
+                    )
+                    .ok()
+                    .map(Arc::new);
+                    let downloader = DownloadManager::new(default_dl_dir).ok().map(Arc::new);
+
                     // Initial local loopback probe
                     probe_local_endpoints(&client, &safe_agentd, &safe_server, &evt_tx, &waker)
                         .await;
 
-                    while let Ok(cmd) = cmd_rx.recv() {
+                    while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
                             DaemonCommand::RefreshHealth => {
-                                probe_local_endpoints(
-                                    &client,
-                                    &safe_agentd,
-                                    &safe_server,
-                                    &evt_tx,
-                                    &waker,
-                                )
-                                .await;
+                                let c = client.clone();
+                                let a = safe_agentd.clone();
+                                let s = safe_server.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    probe_local_endpoints(&c, &a, &s, &tx, &w).await;
+                                });
                             }
                             DaemonCommand::SendChat {
                                 thread_id,
@@ -193,27 +266,303 @@ impl DaemonBridge {
                                 prompt,
                                 speed_mode,
                             } => {
-                                let (reply, tokens_est) = dispatch_local_chat(
-                                    &client,
-                                    &safe_server,
-                                    &model,
-                                    &prompt,
-                                    speed_mode,
-                                )
-                                .await;
-                                let _ = evt_tx.send(DaemonEvent::ChatReply {
-                                    thread_id,
-                                    reply,
-                                    tokens_est,
+                                let c = client.clone();
+                                let s = safe_server.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let (reply, tokens_est) =
+                                        dispatch_local_chat(&c, &s, &model, &prompt, speed_mode)
+                                            .await;
+                                    let _ = tx.send(DaemonEvent::ChatReply {
+                                        thread_id,
+                                        reply,
+                                        tokens_est,
+                                    });
+                                    w();
                                 });
-                                waker();
                             }
                             DaemonCommand::RunLocalCommand { command } => {
-                                let lines =
-                                    execute_agentd_sandbox_cmd(&client, &safe_agentd, &command)
-                                        .await;
-                                let _ = evt_tx.send(DaemonEvent::TerminalOutput { lines });
-                                waker();
+                                let c = client.clone();
+                                let a = safe_agentd.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let lines = execute_agentd_sandbox_cmd(&c, &a, &command).await;
+                                    let _ = tx.send(DaemonEvent::TerminalOutput { lines });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::SearchCatalog { source, query } => {
+                                let Some(cat) = catalog.clone() else {
+                                    continue;
+                                };
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    match cat.search(source.as_str(), &query, "all", 16).await {
+                                        Ok(resp) => {
+                                            let _ = tx.send(DaemonEvent::CatalogSearchResults {
+                                                source,
+                                                query,
+                                                models: resp.models,
+                                                error: None,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(DaemonEvent::CatalogSearchResults {
+                                                source,
+                                                query,
+                                                models: Vec::new(),
+                                                error: Some(err.to_string()),
+                                            });
+                                        }
+                                    }
+                                    w();
+                                });
+                            }
+                            DaemonCommand::FetchRepoFiles {
+                                source,
+                                repo,
+                                artifact_id,
+                            } => {
+                                let Some(cat) = catalog.clone() else {
+                                    continue;
+                                };
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    match cat
+                                        .fetch_files(source, &repo, artifact_id.as_deref())
+                                        .await
+                                    {
+                                        Ok(resp) => {
+                                            let _ = tx.send(DaemonEvent::RepoFilesLoaded {
+                                                source,
+                                                repo,
+                                                files: resp.files,
+                                                companions: resp.companions,
+                                                error: None,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(DaemonEvent::RepoFilesLoaded {
+                                                source,
+                                                repo,
+                                                files: Vec::new(),
+                                                companions: Vec::new(),
+                                                error: Some(err.to_string()),
+                                            });
+                                        }
+                                    }
+                                    w();
+                                });
+                            }
+                            DaemonCommand::StartModelDownload {
+                                source,
+                                repo,
+                                primary,
+                                companions,
+                                dest_dir,
+                            } => {
+                                let Some(dm) = downloader.clone() else {
+                                    continue;
+                                };
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                let hw = hardware.clone();
+                                tokio::spawn(async move {
+                                    let Some(primary_url) = primary.download_url.clone() else {
+                                        return;
+                                    };
+                                    let repo_slug: String = repo
+                                        .chars()
+                                        .map(|c| {
+                                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                                c
+                                            } else {
+                                                '-'
+                                            }
+                                        })
+                                        .collect();
+                                    let target_dir = dest_dir.join(repo_slug);
+                                    let companion_specs: Vec<CompanionDownloadSpec> = companions
+                                        .into_iter()
+                                        .filter_map(|c| {
+                                            let url = c.download_url?;
+                                            Some(CompanionDownloadSpec {
+                                                url,
+                                                filename: Some(c.filename),
+                                                expected_sha256: c.sha256,
+                                                mirror_urls: c.mirror_urls,
+                                            })
+                                        })
+                                        .collect();
+
+                                    let req = StartDownloadRequest {
+                                        url: primary_url,
+                                        filename: Some(primary.filename.clone()),
+                                        dest_dir: Some(target_dir.clone()),
+                                        model_repo: Some(repo.clone()),
+                                        source: Some(source),
+                                        expected_sha256: primary.sha256.clone(),
+                                        connections: Some(4),
+                                        mirror_urls: primary.mirror_urls.clone(),
+                                        companions: companion_specs,
+                                        auth_token: std::env::var("HF_TOKEN")
+                                            .ok()
+                                            .filter(|t| !t.is_empty()),
+                                    };
+
+                                    match dm.start(req).await {
+                                        Ok(started) => {
+                                            let task_id = started.download.id.clone();
+                                            let _ = tx.send(DaemonEvent::DownloadProgress {
+                                                task: Box::new(started.download),
+                                            });
+                                            w();
+
+                                            let mut rx = dm.subscribe();
+                                            loop {
+                                                match tokio::time::timeout(
+                                                    Duration::from_millis(400),
+                                                    rx.recv(),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(info)) if info.id == task_id => {
+                                                        let done = matches!(
+                                                            info.status,
+                                                            DownloadStatus::Completed
+                                                                | DownloadStatus::Failed
+                                                                | DownloadStatus::Cancelled
+                                                        );
+                                                        if done {
+                                                            let detected = if info.status
+                                                                == DownloadStatus::Completed
+                                                            {
+                                                                let p = info.dest_path.clone();
+                                                                let hw_c = hw.clone();
+                                                                tokio::task::spawn_blocking(
+                                                                    move || {
+                                                                        inspect_local_model_path(
+                                                                            &p, &hw_c,
+                                                                        )
+                                                                        .ok()
+                                                                        .map(Box::new)
+                                                                    },
+                                                                )
+                                                                .await
+                                                                .ok()
+                                                                .flatten()
+                                                            } else {
+                                                                None
+                                                            };
+                                                            let _ = tx.send(
+                                                                DaemonEvent::DownloadFinished {
+                                                                    task: Box::new(info),
+                                                                    detected,
+                                                                },
+                                                            );
+                                                            w();
+                                                            break;
+                                                        } else {
+                                                            let _ = tx.send(
+                                                                DaemonEvent::DownloadProgress {
+                                                                    task: Box::new(info),
+                                                                },
+                                                            );
+                                                            w();
+                                                        }
+                                                    }
+                                                    Ok(Ok(_)) => {}
+                                                    Ok(Err(
+                                                        tokio::sync::broadcast::error::RecvError::Lagged(
+                                                            _,
+                                                        ),
+                                                    )) => {
+                                                        if let Some(info) = dm.get(&task_id).await {
+                                                            let _ = tx.send(
+                                                                DaemonEvent::DownloadProgress {
+                                                                    task: Box::new(info),
+                                                                },
+                                                            );
+                                                            w();
+                                                        }
+                                                    }
+                                                    Ok(Err(
+                                                        tokio::sync::broadcast::error::RecvError::Closed,
+                                                    )) => break,
+                                                    Err(_) => {
+                                                        if let Some(info) = dm.get(&task_id).await {
+                                                            let done = matches!(
+                                                                info.status,
+                                                                DownloadStatus::Completed
+                                                                    | DownloadStatus::Failed
+                                                                    | DownloadStatus::Cancelled
+                                                            );
+                                                            if done {
+                                                                let detected = if info.status
+                                                                    == DownloadStatus::Completed
+                                                                {
+                                                                    let p = info.dest_path.clone();
+                                                                    let hw_c = hw.clone();
+                                                                    tokio::task::spawn_blocking(
+                                                                        move || {
+                                                                            inspect_local_model_path(
+                                                                                &p, &hw_c,
+                                                                            )
+                                                                            .ok()
+                                                                            .map(Box::new)
+                                                                        },
+                                                                    )
+                                                                    .await
+                                                                    .ok()
+                                                                    .flatten()
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                let _ = tx.send(
+                                                                    DaemonEvent::DownloadFinished {
+                                                                        task: Box::new(info),
+                                                                        detected,
+                                                                    },
+                                                                );
+                                                                w();
+                                                                break;
+                                                            }
+                                                            let _ = tx.send(
+                                                                DaemonEvent::DownloadProgress {
+                                                                    task: Box::new(info),
+                                                                },
+                                                            );
+                                                            w();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(DaemonEvent::RepoFilesLoaded {
+                                                source,
+                                                repo,
+                                                files: Vec::new(),
+                                                companions: Vec::new(),
+                                                error: Some(format!(
+                                                    "Download failed to start: {err}"
+                                                )),
+                                            });
+                                            w();
+                                        }
+                                    }
+                                });
+                            }
+                            DaemonCommand::CancelDownload { download_id } => {
+                                if let Some(dm) = downloader.clone() {
+                                    tokio::spawn(async move {
+                                        let _ = dm.cancel(&download_id).await;
+                                    });
+                                }
                             }
                         }
                     }
