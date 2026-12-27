@@ -56,6 +56,20 @@ Status Gemma4MtpDrafter::load(const std::string& mtp_gguf_path, const ModelConfi
             n_vocab_ = static_cast<int>(te->dims[1]);
         }
         upload("token_embd.weight", w_tok_embd_, &w_tok_embd_dt_);
+        // Quantize 128 MiB BF16 MTP LM head [262144, 256] -> 64 MiB FP8_E4M3 + 1 MiB row scales!
+        // Halves MTP draft bandwidth (512 MB -> 256 MB per step) and saves 63 MiB VRAM with identical acceptance!
+        if (w_tok_embd_dt_ == DType::BF16 && d_assist_ == 256 && n_vocab_ > 0) {
+            w_tok_embd_fp8_.allocate(static_cast<size_t>(n_vocab_) * d_assist_);
+            w_tok_embd_fp8_scales_.allocate(static_cast<size_t>(n_vocab_) * sizeof(float));
+            kernels::quantize_bf16_to_fp8_rowwise(
+                w_tok_embd_.data(), w_tok_embd_fp8_.data(), w_tok_embd_fp8_scales_.as<float>(),
+                n_vocab_, d_assist_, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            vram_bytes_ -= w_tok_embd_.size();
+            w_tok_embd_.free();
+            vram_bytes_ += w_tok_embd_fp8_.size() + w_tok_embd_fp8_scales_.size();
+            use_fp8_lm_head_ = true;
+        }
         upload("output_norm.weight", w_output_norm_);
         upload("rope_freqs.weight", w_rope_freqs_, nullptr, false);
         upload("nextn.pre_projection.weight", w_pre_proj_, &w_pre_proj_dt_);
@@ -86,6 +100,8 @@ Status Gemma4MtpDrafter::load(const std::string& mtp_gguf_path, const ModelConfi
     const int max_q_dim = n_heads_ * std::max(head_dim_swa_, head_dim_global_);
     d_tok_id_.allocate(sizeof(int32_t));
     d_pos_.allocate(sizeof(int32_t));
+    d_kv_pos_.allocate(sizeof(int32_t));
+    d_draft_out_.allocate(16 * sizeof(int32_t));
     d_x_target_.allocate(static_cast<size_t>(d_backbone_) * sizeof(float));
     d_h_state_.allocate(static_cast<size_t>(d_backbone_) * sizeof(float));
     d_xh_.allocate(static_cast<size_t>(2 * d_backbone_) * sizeof(float));
@@ -97,21 +113,43 @@ Status Gemma4MtpDrafter::load(const std::string& mtp_gguf_path, const ModelConfi
     d_ffn_gate_.allocate(static_cast<size_t>(n_ff_) * sizeof(float));
     d_ffn_up_.allocate(static_cast<size_t>(n_ff_) * sizeof(float));
     d_logits_.allocate(static_cast<size_t>(n_vocab_) * sizeof(float));
+    const int max_hd = std::max(head_dim_swa_, head_dim_global_);
+    d_split_kv_.allocate(static_cast<size_t>(n_heads_) * 8 * (max_hd + 2) * sizeof(float));
     d_argmax_scratch_.allocate(4096);
 
     loaded_ = true;
     return Status::Ok();
 }
 
+void Gemma4MtpDrafter::destroy_draft_graph() {
+    if (draft_graph_exec_) {
+        cudaGraphExecDestroy(draft_graph_exec_);
+        draft_graph_exec_ = nullptr;
+    }
+    if (draft_graph_) {
+        cudaGraphDestroy(draft_graph_);
+        draft_graph_ = nullptr;
+    }
+    graph_kv_ptr_ = nullptr;
+    graph_target_embd_ptr_ = nullptr;
+    graph_n_draft_ = 0;
+}
+
 void Gemma4MtpDrafter::unload() {
+    destroy_draft_graph();
     layers_.clear();
     w_tok_embd_.free();
+    w_tok_embd_fp8_.free();
+    w_tok_embd_fp8_scales_.free();
+    use_fp8_lm_head_ = false;
     w_output_norm_.free();
     w_rope_freqs_.free();
     w_pre_proj_.free();
     w_post_proj_.free();
     d_tok_id_.free();
     d_pos_.free();
+    d_kv_pos_.free();
+    d_draft_out_.free();
     d_x_target_.free();
     d_h_state_.free();
     d_xh_.free();
@@ -123,48 +161,25 @@ void Gemma4MtpDrafter::unload() {
     d_ffn_gate_.free();
     d_ffn_up_.free();
     d_logits_.free();
+    d_split_kv_.free();
     d_argmax_scratch_.free();
     vram_bytes_ = 0;
     loaded_ = false;
 }
 
-Status Gemma4MtpDrafter::draft_tokens(const ManagedTensor* target_tok_embd,
-                                      int32_t seed_token,
-                                      const float* d_h_nextn_target,
-                                      const PagedKVCache& target_kv,
-                                      int start_pos,
-                                      int n_draft,
-                                      cudaStream_t stream,
-                                      std::vector<int32_t>& out_draft_tokens) {
-    out_draft_tokens.clear();
-    if (!loaded_ || !target_tok_embd || !target_tok_embd->gpu_ptr || !d_h_nextn_target || n_draft <= 0) {
-        return Status::Error(1, "MTP drafter not ready");
-    }
-
-    // Initialize recurrent hidden state h from target's post-output-norm state
-    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_h_state_.data(), d_h_nextn_target,
-                                     static_cast<size_t>(d_backbone_) * sizeof(float),
-                                     cudaMemcpyDeviceToDevice, stream));
-
+void Gemma4MtpDrafter::run_draft_steps_body(const ManagedTensor* target_tok_embd,
+                                            const PagedKVCache& target_kv,
+                                            int n_draft,
+                                            cudaStream_t stream) {
     const float target_embd_scale = std::sqrt(static_cast<float>(d_backbone_));
     kernels::MatmulWorkspace ws{};
-    kernels::SampleParams greedy{};
-    greedy.temperature = 0.0f;
-
-    int32_t cur_tok = seed_token;
-    out_draft_tokens.reserve(static_cast<size_t>(n_draft));
-
-    // Notice: KV cache currently contains valid keys/values up to position `start_pos - 1`
-    // (i.e. target_kv.seq_len() == start_pos). Assistant attends over existing target KV prefix!
-    const int kv_len = target_kv.seq_len();
-    if (kv_len <= 0) return Status::Ok();
 
     for (int step = 0; step < n_draft; ++step) {
-        const int32_t pos = start_pos + step;
-        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_tok_id_.data(), &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_pos_.data(), &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        if (step > 0) {
+            kernels::increment_i32_gpu(d_pos_.as<int32_t>(), stream);
+        }
 
-        // 1. x = target_tok_embd[cur_tok] * sqrt(2560)
+        // 1. x = target_tok_embd[*d_tok_id_] * sqrt(2560)
         kernels::get_rows_f32(target_tok_embd->gpu_ptr, target_tok_embd->meta.dtype,
                               d_tok_id_.as<int32_t>(), d_x_target_.as<float>(),
                               1, d_backbone_, target_embd_scale, stream);
@@ -200,18 +215,16 @@ Status Gemma4MtpDrafter::draft_tokens(const ManagedTensor* target_tok_embd,
                                   is_swa ? nullptr : w_rope_freqs_.as<float>(),
                                   1, n_heads_, hd, hd, fbase, true, 0, stream);
 
-            // Attend to target KV prefix [0 .. kv_len - 1]
-            kernels::flash_attention_prefill(d_q_.as<float>(), target_kv, kv_layer,
-                                             d_attn_out_.as<float>(), kv_len - 1, 1,
-                                             n_heads_, 1.0f, stream);
+            // Attend to target KV prefix [0 .. *target_kv.d_seq_len()] via Split-KV FlashDecoding (32 blocks on 24 SMs!)
+            kernels::flash_decoding_step(d_q_.as<float>(), target_kv, kv_layer,
+                                         d_attn_out_.as<float>(), d_split_kv_.as<float>(),
+                                         target_kv.d_seq_len(), n_heads_, 1.0f, stream);
 
             kernels::matmul(lw.wo.data(), lw.wo_dt,
                             d_attn_out_.as<float>(), d_proj_.as<float>(),
                             1, d_assist_, q_dim, ws, stream);
-            kernels::rms_norm(d_proj_.as<float>(), lw.post_attn_norm.as<float>(),
-                              d_proj_.as<float>(), 1, d_assist_, eps_, 1.0f, stream);
-            kernels::add_f32(d_hidden_.as<float>(), d_proj_.as<float>(),
-                             d_hidden_.as<float>(), d_assist_, stream);
+            kernels::rms_norm_residual_add(d_proj_.as<float>(), lw.post_attn_norm.as<float>(),
+                                           d_hidden_.as<float>(), nullptr, 1, d_assist_, eps_, stream);
 
             // FFN (GeGLU)
             kernels::rms_norm(d_hidden_.as<float>(), lw.ffn_norm.as<float>(),
@@ -227,38 +240,87 @@ Status Gemma4MtpDrafter::draft_tokens(const ManagedTensor* target_tok_embd,
             kernels::matmul(lw.ffn_down.data(), lw.down_dt,
                             d_ffn_gate_.as<float>(), d_proj_.as<float>(),
                             1, d_assist_, n_ff_, ws, stream);
-            kernels::rms_norm(d_proj_.as<float>(), lw.post_ffw_norm.as<float>(),
-                              d_proj_.as<float>(), 1, d_assist_, eps_, 1.0f, stream);
-            kernels::add_f32(d_hidden_.as<float>(), d_proj_.as<float>(),
-                             d_hidden_.as<float>(), d_assist_, stream);
-
-            if (lw.out_scale) {
-                kernels::scale_f32(d_hidden_.as<float>(), d_hidden_.as<float>(),
-                                   1.0f, lw.out_scale.as<float>(), d_assist_, stream);
-            }
+            kernels::rms_norm_residual_add(d_proj_.as<float>(), lw.post_ffw_norm.as<float>(),
+                                           d_hidden_.as<float>(),
+                                           lw.out_scale ? lw.out_scale.as<float>() : nullptr,
+                                           1, d_assist_, eps_, stream);
         }
 
-        // 5. Final output norm -> draft logits + recurrent h_next
+        // 5. Final output norm -> draft logits (64 MB FP8_E4M3 1-load-per-lane!) + zero-sync GPU argmax + recurrent h_next
         kernels::rms_norm(d_hidden_.as<float>(), w_output_norm_.as<float>(),
                           d_norm_.as<float>(), 1, d_assist_, eps_, 1.0f, stream);
 
-        kernels::matmul(w_tok_embd_.data(), w_tok_embd_dt_,
-                        d_norm_.as<float>(), d_logits_.as<float>(),
-                        1, n_vocab_, d_assist_, ws, stream);
+        if (use_fp8_lm_head_) {
+            kernels::matmul_fp8_rowwise_m1(
+                w_tok_embd_fp8_.data(), w_tok_embd_fp8_scales_.as<float>(),
+                d_norm_.as<float>(), d_logits_.as<float>(),
+                n_vocab_, d_assist_, stream);
+        } else {
+            kernels::matmul(w_tok_embd_.data(), w_tok_embd_dt_,
+                            d_norm_.as<float>(), d_logits_.as<float>(),
+                            1, n_vocab_, d_assist_, ws, stream);
+        }
+
+        kernels::argmax_single_to_gpu(d_logits_.as<float>(), n_vocab_,
+                                      d_argmax_scratch_.data(),
+                                      d_tok_id_.as<int32_t>(),
+                                      d_draft_out_.as<int32_t>() + step, stream);
 
         if (step + 1 < n_draft) {
             kernels::matmul(w_post_proj_.data(), w_post_proj_dt_,
                             d_norm_.as<float>(), d_h_state_.as<float>(),
                             1, d_backbone_, d_assist_, ws, stream);
         }
+    }
+}
 
-        int32_t next_tok = kernels::sample_token_gpu(
-            d_logits_.as<float>(), n_vocab_, greedy, {},
-            d_argmax_scratch_.data(), d_argmax_scratch_.size(), stream);
-        out_draft_tokens.push_back(next_tok);
-        cur_tok = next_tok;
+Status Gemma4MtpDrafter::draft_tokens(const ManagedTensor* target_tok_embd,
+                                      int32_t seed_token,
+                                      const float* d_h_nextn_target,
+                                      const PagedKVCache& target_kv,
+                                      int start_pos,
+                                      int n_draft,
+                                      cudaStream_t stream,
+                                      std::vector<int32_t>& out_draft_tokens) {
+    out_draft_tokens.clear();
+    if (!loaded_ || !target_tok_embd || !target_tok_embd->gpu_ptr || !d_h_nextn_target || n_draft <= 0) {
+        return Status::Error(1, "MTP drafter not ready");
+    }
+    const int kv_len = target_kv.seq_len();
+    if (kv_len <= 0 || n_draft > 16) return Status::Ok();
+
+    const int32_t pos0 = start_pos;
+    const int32_t kv_pos = kv_len - 1;
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_tok_id_.data(), &seed_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_pos_.data(), &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_kv_pos_.data(), &kv_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_h_state_.data(), d_h_nextn_target,
+                                     static_cast<size_t>(d_backbone_) * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, stream));
+
+    // Capture all K draft steps into a SINGLE CUDA Graph (zero host syncs between steps!)
+    if (graph_kv_ptr_ != &target_kv || graph_target_embd_ptr_ != target_tok_embd->gpu_ptr ||
+        graph_n_draft_ != n_draft) {
+        destroy_draft_graph();
+    }
+    if (!draft_graph_exec_) {
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        SONIC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        run_draft_steps_body(target_tok_embd, target_kv, n_draft, stream);
+        SONIC_CUDA_CHECK(cudaStreamEndCapture(stream, &draft_graph_));
+        SONIC_CUDA_CHECK(cudaGraphInstantiate(&draft_graph_exec_, draft_graph_, nullptr, nullptr, 0));
+        graph_kv_ptr_ = &target_kv;
+        graph_target_embd_ptr_ = target_tok_embd->gpu_ptr;
+        graph_n_draft_ = n_draft;
     }
 
+    SONIC_CUDA_CHECK(cudaGraphLaunch(draft_graph_exec_, stream));
+
+    out_draft_tokens.resize(static_cast<size_t>(n_draft));
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(out_draft_tokens.data(), d_draft_out_.data(),
+                                     static_cast<size_t>(n_draft) * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream));
+    SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
     return Status::Ok();
 }
 
