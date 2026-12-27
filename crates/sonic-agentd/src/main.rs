@@ -7,8 +7,37 @@ use sonic_agentd::{DaemonConfig, DaemonState, build_router};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+fn print_help() {
+    println!(
+        "sonic-agentd {} — Sonic local agent & desktop harness daemon\n\n\
+         USAGE:\n  sonic-agentd [--host 127.0.0.1] [--port 11436] [--workspace <dir>] [--data-dir <dir>]\n\n\
+         OPTIONS:\n  -V, --version          Print version information and exit\n  \
+         -h, --help             Print help information and exit\n  \
+         --host <addr>          Bind address (default: 127.0.0.1)\n  \
+         --port <port>          Bind port (default: 11436)\n  \
+         --workspace <dir>      Workspace directory (default: current directory)\n  \
+         --data-dir <dir>       Daemon data directory (default: ~/.sonic)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 #[tokio::main]
 async fn main() {
+    // Handle --version / -V and --help / -h immediately before starting tracing or daemon state.
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("sonic-agentd {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                print_help();
+                return;
+            }
+            _ => {}
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -51,11 +80,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     data_dir = Some(PathBuf::from(val));
                 }
             }
+            "--version" | "-V" => {
+                println!("sonic-agentd {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--help" | "-h" => {
-                println!(
-                    "sonic-agentd — Sonic local agent & 4-source model catalog daemon\n\n\
-                     USAGE:\n  sonic-agentd [--host 127.0.0.1] [--port 11436] [--workspace <dir>] [--data-dir <dir>]"
-                );
+                print_help();
                 return Ok(());
             }
             other => {

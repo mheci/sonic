@@ -7,6 +7,7 @@ pub mod benchmarks;
 pub mod catalog;
 pub mod downloader;
 pub mod error;
+pub(crate) mod harness_routes;
 pub mod server;
 pub mod state;
 
