@@ -30,6 +30,18 @@ pub enum AgentError {
     #[error("scheduler error: {0}")]
     Scheduler(String),
 
+    #[error("inbox thread or message not found: {0}")]
+    InboxNotFound(String),
+
+    #[error("provider routing error: {0}")]
+    Provider(String),
+
+    #[error("swarm error: {0}")]
+    Swarm(String),
+
+    #[error("sub-agent roster error: {0}")]
+    Roster(String),
+
     #[error("agent cancelled")]
     Cancelled,
 
