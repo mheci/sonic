@@ -56,6 +56,15 @@ public:
     Status read_exact(uint64_t offset, size_t nbytes, void* dst,
                       void* aligned_staging, size_t staging_cap);
 
+    // Concurrent multi-chunk overlapped direct NVMe reader (QD=8 on Windows 11 OVERLAPPED IO)
+    // Used for high-bandwidth streaming & sustained NVMe throughput measurement.
+    Status read_concurrent(uint64_t offset, size_t total_bytes, void* aligned_buf,
+                           size_t buf_bytes, int queue_depth = 8);
+
+    // Concurrent batch scatter-gather of `n_items` random 4 KiB-aligned slices (QD=16 on Windows 11!)
+    Status read_batch_exact(const uint64_t* offsets, size_t item_bytes, int n_items,
+                            uint8_t* dst_contiguous, void* aligned_staging, size_t staging_cap);
+
     uint64_t bytes_read() const { return bytes_read_.load(std::memory_order_relaxed); }
     uint64_t read_ops() const { return read_ops_.load(std::memory_order_relaxed); }
     double   avg_bandwidth_gbps() const;

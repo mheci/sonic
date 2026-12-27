@@ -64,6 +64,7 @@ struct ForwardRequest {
     int start_pos = 0;
     bool return_all_logits = false;         // true for MTP verification batch
     bool return_embeddings = false;
+    bool skip_logits = false;               // true for intermediate prefill chunks (skips shared-KV layers & LM head!)
 };
 
 struct ForwardResult {
@@ -146,6 +147,8 @@ private:
     void ensure_scratch(int max_tokens, int max_out);
     void destroy_cuda_graph();
     void run_single_decode_body(PagedKVCache& kv, cudaStream_t stream);
+    void run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream);
+    void run_pruned_tail_body(PagedKVCache& kv, cudaStream_t stream);
 
     ModelConfig cfg_;
     TieredMemoryManager* mem_ = nullptr;
@@ -186,10 +189,17 @@ private:
     CudaBuffer d_split_kv_;    // Split-KV FlashDecoding scratch
     CudaBuffer d_f16_w_scratch_;
     CudaBuffer d_f16_x_scratch_;
+    CudaBuffer d_f16_y_scratch_;
+    CudaBuffer d_q8_x_;        // DP4A Q8_1 quantized activation scratch
 
-    // Single-token decode CUDA Graph state
+    // Single-token decode, MTP M=2..8 verify & Prefill pruned-tail CUDA Graph state
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
+    cudaGraph_t verify_graph_ = nullptr;
+    cudaGraphExec_t verify_graph_exec_ = nullptr;
+    cudaGraph_t tail_graph_ = nullptr;
+    cudaGraphExec_t tail_graph_exec_ = nullptr;
+    int verify_graph_m_ = 0;
     const PagedKVCache* graph_kv_ptr_ = nullptr;
     uint32_t cuda_graph_hits_ = 0;
 };

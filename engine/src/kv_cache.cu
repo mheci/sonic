@@ -233,8 +233,9 @@ Status PagedKVCache::init(const KVCacheConfig& cfg) {
             pool.head_dim = is_swa ? cfg_.head_dim_swa : cfg_.head_dim_global;
 
             if (is_swa && cfg_.swa_window > 0 && cfg_.swa_window < cfg_.max_context) {
-                // Ring buffer large enough for sliding window + prefill/speculative slack
-                const int ring = align_up(static_cast<size_t>(cfg_.swa_window + 128),
+                // Ring buffer >= swa_window + 1024 so 1024-token prefill chunks never wrap mid-chunk
+                // and always hit Tensor Core Prefill Attention with half the weight dequantization!
+                const int ring = align_up(static_cast<size_t>(cfg_.swa_window + 1024),
                                           static_cast<size_t>(cfg_.page_tokens));
                 pool.max_tokens = std::min(cfg_.max_context, static_cast<int>(ring));
             } else {
@@ -408,10 +409,19 @@ void PagedKVCache::append_kv_single_gpu(int layer,
                                         const float* d_v,
                                         const int32_t* d_pos,
                                         cudaStream_t stream) {
-    if (!layer_owns_kv(layer)) return;
+    append_kv_gpu_pos(layer, d_k, d_v, d_pos, 1, stream);
+}
+
+void PagedKVCache::append_kv_gpu_pos(int layer,
+                                     const float* d_k,
+                                     const float* d_v,
+                                     const int32_t* d_pos,
+                                     int n_tokens,
+                                     cudaStream_t stream) {
+    if (!layer_owns_kv(layer) || n_tokens <= 0) return;
     auto& pool = phys_layers_[layer_meta_[layer].physical_layer];
 
-    dim3 grid(1u, static_cast<unsigned>(cfg_.n_kv_heads));
+    dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>(cfg_.n_kv_heads));
     if (cfg_.dtype == KVCacheDType::F16 || cfg_.dtype == KVCacheDType::BF16) {
         const int threads = std::min(256, pool.head_dim);
         kernel_append_kv_f16<<<grid, threads, 0, stream>>>(
@@ -419,7 +429,7 @@ void PagedKVCache::append_kv_single_gpu(int layer,
             pool.k_pool.as<uint8_t>(), pool.v_pool.as<uint8_t>(),
             pool.d_page_table.as<int32_t>(),
             pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
-            0, d_pos, 1, cfg_.n_kv_heads, pool.head_dim,
+            0, d_pos, n_tokens, cfg_.n_kv_heads, pool.head_dim,
             cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
     } else if (cfg_.dtype == KVCacheDType::FP8_E4M3) {
         kernel_append_kv_fp8<<<grid, 256, 0, stream>>>(
@@ -428,7 +438,7 @@ void PagedKVCache::append_kv_single_gpu(int layer,
             pool.k_scales.as<float>(), pool.v_scales.as<float>(),
             pool.d_page_table.as<int32_t>(),
             pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
-            0, d_pos, 1, cfg_.n_kv_heads, pool.head_dim,
+            0, d_pos, n_tokens, cfg_.n_kv_heads, pool.head_dim,
             cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
     } else if (cfg_.dtype == KVCacheDType::Q8_0) {
         kernel_append_kv_q8<<<grid, 256, 0, stream>>>(
@@ -437,7 +447,7 @@ void PagedKVCache::append_kv_single_gpu(int layer,
             pool.k_scales.as<float>(), pool.v_scales.as<float>(),
             pool.d_page_table.as<int32_t>(),
             pool.d_lru_stamps.as<uint32_t>(), d_lru_clock_.as<uint32_t>(),
-            0, d_pos, 1, cfg_.n_kv_heads, pool.head_dim,
+            0, d_pos, n_tokens, cfg_.n_kv_heads, pool.head_dim,
             cfg_.page_tokens, pool.max_tokens, pool.page_bytes);
     }
 }

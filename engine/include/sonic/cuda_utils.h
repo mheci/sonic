@@ -254,7 +254,7 @@ public:
     void create(cudaStream_t stream = nullptr) {
         destroy();
         SONIC_CUBLAS_CHECK(cublasCreate(&handle_));
-        SONIC_CUBLAS_CHECK(cublasSetMathMode(handle_, CUBLAS_DEFAULT_MATH));
+        SONIC_CUBLAS_CHECK(cublasSetMathMode(handle_, CUBLAS_TENSOR_OP_MATH));
         if (stream) {
             SONIC_CUBLAS_CHECK(cublasSetStream(handle_, stream));
         }

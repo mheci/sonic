@@ -1,6 +1,8 @@
 #include "sonic/kernels.h"
 #include "sonic/cuda_utils.h"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -91,6 +93,93 @@ __global__ void kernel_rms_norm(
         for (int i = threadIdx.x; i < dim; i += blockDim.x) {
             yr[i] = xr[i] * sc;
         }
+    }
+}
+
+__global__ void kernel_rms_norm_to_f16(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    __half* __restrict__ out_f16,
+    int n_rows,
+    int dim,
+    float eps) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const float* xr = x + static_cast<size_t>(row) * dim;
+    __half* yr = out_f16 + static_cast<size_t>(row) * dim;
+
+    const int dim4 = dim >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(xr);
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+        const float4 v = __ldg(xr4 + i);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv_rms = rsqrtf(block_sum(ss) / static_cast<float>(dim) + eps);
+    uint2* yr4 = reinterpret_cast<uint2*>(yr);
+    if (weight) {
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+            const float4 v = __ldg(xr4 + i);
+            const float4 w = __ldg(w4 + i);
+            __half2 h0 = __floats2half2_rn(v.x * inv_rms * w.x, v.y * inv_rms * w.y);
+            __half2 h1 = __floats2half2_rn(v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+            uint2 pack;
+            memcpy(&pack.x, &h0, 4);
+            memcpy(&pack.y, &h1, 4);
+            yr4[i] = pack;
+        }
+    } else {
+        for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+            const float4 v = __ldg(xr4 + i);
+            __half2 h0 = __floats2half2_rn(v.x * inv_rms, v.y * inv_rms);
+            __half2 h1 = __floats2half2_rn(v.z * inv_rms, v.w * inv_rms);
+            uint2 pack;
+            memcpy(&pack.x, &h0, 4);
+            memcpy(&pack.y, &h1, 4);
+            yr4[i] = pack;
+        }
+    }
+}
+
+__global__ void kernel_rms_norm_residual_add(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ residual,
+    const float* __restrict__ d_out_scale,
+    int n_rows,
+    int dim,
+    float eps) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const float* xr = x + static_cast<size_t>(row) * dim;
+    float* rr = residual + static_cast<size_t>(row) * dim;
+
+    const int dim4 = dim >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(xr);
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+        const float4 v = __ldg(xr4 + i);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv_rms = rsqrtf(block_sum(ss) / static_cast<float>(dim) + eps);
+    const float out_sc = d_out_scale ? __ldg(d_out_scale) : 1.0f;
+
+    float4* rr4 = reinterpret_cast<float4*>(rr);
+    const float4* w4 = weight ? reinterpret_cast<const float4*>(weight) : nullptr;
+    for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+        const float4 v = __ldg(xr4 + i);
+        const float4 r = rr4[i];
+        float4 nv;
+        if (w4) {
+            const float4 w = __ldg(w4 + i);
+            nv = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y,
+                             v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+        } else {
+            nv = make_float4(v.x * inv_rms, v.y * inv_rms, v.z * inv_rms, v.w * inv_rms);
+        }
+        rr4[i] = make_float4((r.x + nv.x) * out_sc, (r.y + nv.y) * out_sc,
+                             (r.z + nv.z) * out_sc, (r.w + nv.w) * out_sc);
     }
 }
 
@@ -334,6 +423,47 @@ __global__ void kernel_argmax_stage2(
     }
 }
 
+__global__ void kernel_argmax_stage2_dual(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idxs,
+    int32_t* __restrict__ out_a,
+    int32_t* __restrict__ out_b,
+    int n_blocks) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+
+    const int tid = threadIdx.x;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < n_blocks; i += blockDim.x) {
+        if (block_vals[i] > best_v) {
+            best_v = block_vals[i];
+            best_i = block_idxs[i];
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_val[tid + s] > s_val[tid]) {
+            s_val[tid] = s_val[tid + s];
+            s_idx[tid] = s_idx[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (out_a) *out_a = s_idx[0];
+        if (out_b) *out_b = s_idx[0];
+    }
+}
+
+__global__ void kernel_inc_i32(int32_t* v) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *v = *v + 1;
+    }
+}
+
 __global__ void kernel_moe_topk_softmax(
     const float* __restrict__ router_logits,
     int32_t* __restrict__ topk_indices,
@@ -389,6 +519,22 @@ void rms_norm(const float* x, const float* weight, float* out,
     if (dim <= 64) threads = 64;
     else if (dim <= 128) threads = 128;
     kernel_rms_norm<<<n_rows, threads, 0, stream>>>(x, weight, out, n_rows, dim, eps, weight_scale);
+}
+
+void rms_norm_to_f16(const float* x, const float* weight, void* out_f16,
+                     int n_rows, int dim, float eps, cudaStream_t stream) {
+    if (n_rows <= 0 || dim <= 0) return;
+    int threads = (dim <= 128) ? 128 : 256;
+    kernel_rms_norm_to_f16<<<n_rows, threads, 0, stream>>>(
+        x, weight, static_cast<__half*>(out_f16), n_rows, dim, eps);
+}
+
+void rms_norm_residual_add(const float* x, const float* weight, float* residual_inout,
+                           const float* d_out_scale, int n_rows, int dim, float eps, cudaStream_t stream) {
+    if (n_rows <= 0 || dim <= 0) return;
+    int threads = (dim <= 128) ? 128 : 256;
+    kernel_rms_norm_residual_add<<<n_rows, threads, 0, stream>>>(
+        x, weight, residual_inout, d_out_scale, n_rows, dim, eps);
 }
 
 void layer_norm(const float* x, const float* weight, const float* bias, float* out,
@@ -579,6 +725,39 @@ int32_t sample_token_gpu(const float* d_logits,
         if (acc >= r) return c.second;
     }
     return cands.back().second;
+}
+
+void argmax_single_to_gpu(const float* d_logits,
+                          int vocab_size,
+                          void* d_scratch,
+                          int32_t* d_out_a,
+                          int32_t* d_out_b,
+                          cudaStream_t stream) {
+    constexpr int NBLK = 128;
+    float* b_vals = static_cast<float*>(d_scratch);
+    int32_t* b_idxs = reinterpret_cast<int32_t*>(b_vals + NBLK);
+    kernel_argmax_stage1<<<NBLK, 256, 0, stream>>>(d_logits, b_vals, b_idxs, vocab_size);
+    kernel_argmax_stage2_dual<<<1, 256, 0, stream>>>(b_vals, b_idxs, d_out_a, d_out_b, NBLK);
+}
+
+void argmax_batch_gpu(const float* d_logits,
+                      int M,
+                      int vocab_size,
+                      int32_t* d_out_ids,
+                      void* d_scratch,
+                      cudaStream_t stream) {
+    constexpr int NBLK = 128;
+    float* b_vals = static_cast<float*>(d_scratch);
+    int32_t* b_idxs = reinterpret_cast<int32_t*>(b_vals + NBLK);
+    for (int m = 0; m < M; ++m) {
+        const float* row = d_logits + static_cast<size_t>(m) * vocab_size;
+        kernel_argmax_stage1<<<NBLK, 256, 0, stream>>>(row, b_vals, b_idxs, vocab_size);
+        kernel_argmax_stage2_dual<<<1, 256, 0, stream>>>(b_vals, b_idxs, d_out_ids + m, nullptr, NBLK);
+    }
+}
+
+void increment_i32_gpu(int32_t* d_val, cudaStream_t stream) {
+    kernel_inc_i32<<<1, 1, 0, stream>>>(d_val);
 }
 
 void moe_topk_softmax(const float* router_logits, int32_t* topk_indices, float* topk_weights,
