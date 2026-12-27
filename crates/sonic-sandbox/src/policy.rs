@@ -335,6 +335,11 @@ impl SandboxPolicy {
     }
 
     #[must_use]
+    pub fn extra_allowed_roots(&self) -> &[PathBuf] {
+        &self.extra_allowed_roots
+    }
+
+    #[must_use]
     pub fn approval_mode(&self) -> ApprovalMode {
         self.approval_mode
     }
