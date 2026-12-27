@@ -1,5 +1,5 @@
 //! View 9: A/B Benchmark Arena (`Sonic` vs `llama-cpp-cuda`) — side-by-side comparison table
-//! and visual bar charts loaded from `docs/BENCHMARKS.md` + live head-to-head trigger.
+//! and visual bar charts loaded from `docs/BENCHMARKS.md` + live `scripts/run-benchmarks.ps1` trigger.
 
 use rune::{El, ScrollSpec, col, el, row, text};
 use sonic_ext::{ButtonVariant, RadiusToken, ToneToken};
@@ -11,26 +11,25 @@ use crate::theme_tokens::{
 
 #[must_use]
 pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
-    let mean_speedup = if s.bench_rows.is_empty() {
-        1.0
-    } else {
-        s.bench_rows.iter().map(|r| r.speedup()).sum::<f64>() / s.bench_rows.len() as f64
-    };
-
     let header = row()
         .w_full()
         .justify_between()
         .center_y()
-        .child(section_header(
-            t,
-            "A/B Benchmark Arena — Sonic vs llama-cpp-cuda",
-            Some(s.bench_status.clone()),
-        ))
+        .gap(10.0)
+        .child(
+            section_header(
+                t,
+                "A/B Benchmark Arena — Sonic vs llama-cpp-cuda",
+                Some(s.bench_status.clone()),
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        )
         .child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(badge(t, "RTX 4060 8GB sm_89", ToneToken::Accent))
+                .child(badge(t, "RTX 4060 sm_89", ToneToken::Accent))
                 .child(button_el(
                     t,
                     "bench-run-live",
@@ -50,50 +49,55 @@ pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
         .gap(10.0)
         .child(metric_tile(
             t,
-            "Geometric Mean Gain",
-            format!("{mean_speedup:.2}"),
-            Some("x"),
-            Some("across 7 workloads"),
+            "MTP K=4 Peak / Mean",
+            "141.6",
+            Some("tok/s"),
+            Some("134.0 mean (+15.5% vs b13723)"),
             ToneToken::Success,
         ))
         .child(metric_tile(
             t,
-            "MTP K=4 Peak Decode",
-            "124.8",
+            "FP8_E4M3 KV (tg128)",
+            "59.46",
             Some("tok/s"),
-            Some("vs 116.0 llama-cpp"),
+            Some("+22.4% vs q8_0 (70.3 MiB KV)"),
             ToneToken::Accent,
         ))
         .child(metric_tile(
             t,
-            "3-Tier FP8 KV (4K)",
-            "61.2",
-            Some("tok/s"),
-            Some("+35.9% vs q8_0 KV"),
+            "Vision / Audio",
+            "7.7x / 22.5x",
+            None,
+            Some("38.6 ms / 20.1 ms"),
             ToneToken::AccentSecondary,
         ))
         .child(metric_tile(
             t,
-            "Greedy Parity",
-            "3 / 3",
-            Some("exact"),
-            Some("temp=0 seed=42"),
-            ToneToken::Success,
+            "3-Tier NVMe (0 MiB RAM)",
+            "56.08",
+            Some("tok/s"),
+            Some("2.96 GB/s • 100% greedy match"),
+            ToneToken::Warning,
         ));
 
     // Side-by-side comparison table & visual dual horizontal bar charts
-    let mut rows_col = col().w_full().gap(8.0);
+    let mut rows_col = col().w_full().gap(6.0);
     for b in &s.bench_rows {
         let max_v = b.llama_cpp_value.max(b.sonic_value).max(1.0);
-        let llama_frac = (b.llama_cpp_value / max_v).clamp(0.08, 1.0) as f32;
-        let sonic_frac = (b.sonic_value / max_v).clamp(0.08, 1.0) as f32;
+        let llama_frac = (b.llama_cpp_value / max_v).clamp(0.05, 1.0) as f32;
+        let sonic_frac = (b.sonic_value / max_v).clamp(0.05, 1.0) as f32;
         let gain = b.speedup();
+        let baseline_label = if b.category == "3-Tier" {
+            "Sonic GPU_ONLY"
+        } else {
+            "llama-cpp b13723"
+        };
 
         rows_col = rows_col.child(
             col()
                 .w_full()
-                .padding(10.0)
-                .gap(6.0)
+                .padding(8.0)
+                .gap(5.0)
                 .radius(t.radius(RadiusToken::Md))
                 .fill(t.surface_elevated)
                 .border(1.0, t.border)
@@ -107,14 +111,14 @@ pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
                                 .gap(8.0)
                                 .center_y()
                                 .child(badge(t, b.category.clone(), ToneToken::Default))
-                                .child(text(b.test_name.clone()).font(t.body_bold()).color(t.text)),
+                                .child(text(b.test_name.clone()).font(t.sm_bold()).color(t.text)),
                         )
                         .child(
                             row()
                                 .gap(8.0)
                                 .center_y()
                                 .child(
-                                    text(format!("VRAM +{:.0} MiB", b.vram_delta_mib))
+                                    text(format!("VRAM {:.0} MiB", b.vram_delta_mib))
                                         .font(t.mono_xs())
                                         .color(t.text_muted),
                                 )
@@ -144,16 +148,16 @@ pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
                         .child(
                             row()
                                 .grow(1.0)
-                                .h(10.0)
+                                .h(9.0)
                                 .radius(5.0)
                                 .fill(t.code_bg)
                                 .child(el().w_frac(sonic_frac).h_full().radius(5.0).fill(t.accent)),
                         )
                         .child(
-                            text(format!("{:.1} {}", b.sonic_value, b.unit))
+                            text(format!("{:.2} {}", b.sonic_value, b.unit))
                                 .font(t.mono_xs())
                                 .color(t.text)
-                                .w(92.0)
+                                .w(96.0)
                                 .nowrap(),
                         ),
                 )
@@ -163,14 +167,14 @@ pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
                         .gap(10.0)
                         .center_y()
                         .child(
-                            text("llama-cpp b13723")
+                            text(baseline_label)
                                 .font(t.mono_xs())
                                 .color(t.text_muted)
                                 .w(108.0)
                                 .nowrap(),
                         )
                         .child(
-                            row().grow(1.0).h(10.0).radius(5.0).fill(t.code_bg).child(
+                            row().grow(1.0).h(9.0).radius(5.0).fill(t.code_bg).child(
                                 el().w_frac(llama_frac)
                                     .h_full()
                                     .radius(5.0)
@@ -178,10 +182,10 @@ pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
                             ),
                         )
                         .child(
-                            text(format!("{:.1} {}", b.llama_cpp_value, b.unit))
+                            text(format!("{:.2} {}", b.llama_cpp_value, b.unit))
                                 .font(t.mono_xs())
                                 .color(t.text_muted)
-                                .w(92.0)
+                                .w(96.0)
                                 .nowrap(),
                         ),
                 )
@@ -209,7 +213,7 @@ pub fn render(s: &SonicApp, t: &ResolvedTheme) -> El {
                 .child(
                     card(t, false)
                         .child(
-                            text("HEAD-TO-HEAD WORKLOAD COMPARISON (docs/BENCHMARKS.md)")
+                            text("VERIFIED HEAD-TO-HEAD WORKLOAD COMPARISON (docs/BENCHMARKS.md)")
                                 .font(t.xs_bold())
                                 .color(t.text_muted),
                         )
