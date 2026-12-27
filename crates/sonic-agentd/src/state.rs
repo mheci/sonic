@@ -6,11 +6,16 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sonic_agent::{
-    BoxFuture, ContextManager, CronScheduler, JobExecutor, McpManager, MemoryStore, ScheduledJob,
-    SchedulerHandle, SkillManager, WorktreeManager,
+    BoxFuture, ContextManager, CronScheduler, InboxStore, JobExecutor, McpManager, MemoryStore,
+    ProviderRegistry, ScheduledJob, SchedulerHandle, SkillCliEngine, SkillManager, SubAgentRoster,
+    WorktreeManager,
 };
+use sonic_checkers::{CheckerRegistry, CheckerRunner};
 use sonic_ext::{ExtensionManager, ExtensionPaths, HotReloadHandle};
-use sonic_sandbox::{ApprovalMode, RuleSet, SandboxPolicy, SandboxRuntime};
+use sonic_lsp::{LspProjectConfig, ServerCatalog};
+use sonic_sandbox::{
+    ApprovalMode, AuditLog, AuditOutcome, AuditRecord, RuleSet, SandboxPolicy, SandboxRuntime,
+};
 use tokio::sync::RwLock;
 
 use crate::benchmarks::BenchmarkRunner;
@@ -81,10 +86,18 @@ pub struct DaemonState {
     pub downloader: Arc<DownloadManager>,
     pub worktree_manager: Option<Arc<WorktreeManager>>,
     pub memory_store: Arc<MemoryStore>,
+    pub inbox_store: Arc<InboxStore>,
     pub context_manager: Arc<RwLock<ContextManager>>,
     pub skill_manager: Arc<RwLock<SkillManager>>,
+    pub skill_cli: Arc<RwLock<SkillCliEngine>>,
+    pub subagent_roster: Arc<RwLock<SubAgentRoster>>,
+    pub provider_registry: Arc<RwLock<ProviderRegistry>>,
+    pub lsp_catalog: Arc<ServerCatalog>,
+    pub lsp_config: Arc<LspProjectConfig>,
+    pub checker_runner: Arc<CheckerRunner>,
     pub mcp_manager: Arc<RwLock<McpManager>>,
     pub sandbox_runtime: Arc<RwLock<SandboxRuntime>>,
+    pub audit_log: AuditLog,
     pub cron_scheduler: Arc<CronScheduler>,
     pub ext_manager: Arc<StdRwLock<ExtensionManager>>,
     pub benchmark_runner: Arc<BenchmarkRunner>,
@@ -113,6 +126,8 @@ impl DaemonState {
         let memory_dir = config.data_dir.join("memory");
         let memory_store = Arc::new(MemoryStore::open(&memory_dir)?);
 
+        let inbox_store = Arc::new(InboxStore::open(config.data_dir.join("inbox.db"))?);
+
         let mut context_manager = ContextManager::new(32_768);
         context_manager.set_bucket_item(
             "system-default",
@@ -126,6 +141,19 @@ impl DaemonState {
         let mut skill_mgr = SkillManager::with_default_roots(&config.workspace_root, None);
         let _ = skill_mgr.discover();
         let skill_manager = Arc::new(RwLock::new(skill_mgr));
+
+        let skill_cli = Arc::new(RwLock::new(SkillCliEngine::new(
+            &config.workspace_root,
+            Some(config.data_dir.clone()),
+        )));
+
+        let subagent_roster = Arc::new(RwLock::new(SubAgentRoster::with_builtins()));
+        let provider_registry = Arc::new(RwLock::new(ProviderRegistry::with_defaults()));
+        let lsp_catalog = Arc::new(ServerCatalog::new());
+        let lsp_config = Arc::new(
+            LspProjectConfig::load_from_workspace(&config.workspace_root).unwrap_or_default(),
+        );
+        let checker_runner = Arc::new(CheckerRunner::new(CheckerRegistry::with_builtins(), 4));
 
         let mcp_manager = Arc::new(RwLock::new(McpManager::new()));
 
@@ -141,7 +169,17 @@ impl DaemonState {
         };
         let policy =
             SandboxPolicy::new(&config.workspace_root, config.default_approval_mode, rules)?;
-        let sandbox_runtime = Arc::new(RwLock::new(SandboxRuntime::new(policy)));
+        let audit_log = AuditLog::open(config.data_dir.join("audit.jsonl"))?;
+        let _ = audit_log.append(AuditRecord::new(
+            "daemon",
+            "daemon_init",
+            "standard",
+            AuditOutcome::Info,
+            format!("initialized workspace {}", config.workspace_root.display()),
+        ));
+        let sandbox_runtime = Arc::new(RwLock::new(
+            SandboxRuntime::new(policy).with_audit_log(audit_log.clone()),
+        ));
 
         let cron_db = config.data_dir.join("scheduler.db");
         let executor: Arc<dyn JobExecutor> = Arc::new(DaemonCronExecutor {
@@ -176,10 +214,18 @@ impl DaemonState {
             downloader,
             worktree_manager,
             memory_store,
+            inbox_store,
             context_manager,
             skill_manager,
+            skill_cli,
+            subagent_roster,
+            provider_registry,
+            lsp_catalog,
+            lsp_config,
+            checker_runner,
             mcp_manager,
             sandbox_runtime,
+            audit_log,
             cron_scheduler,
             ext_manager,
             benchmark_runner,
