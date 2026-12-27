@@ -1,6 +1,6 @@
 # Sonic Threat Model (STRIDE)
 
-**Scope**: Local-first native desktop agentic coding harness (`SonicStudio.WinUI`, `sonic-linux`, `sonic`, `sonic-agentd`, `sonic-sandbox`, `sonic-agent`, `sonic-lsp`, `sonic-checkers`, `sonic-ext`, and optional CUDA `sonic-server`).
+**Scope**: Local-first native desktop agentic coding harness (`sonic-desktop`, `sonic`, `sonic-agentd`, `sonic-sandbox`, `sonic-agent`, `sonic-lsp`, `sonic-checkers`, `sonic-ext`, and optional CUDA `sonic-server`).
 **Last reviewed**: 2026-12-27
 
 ---

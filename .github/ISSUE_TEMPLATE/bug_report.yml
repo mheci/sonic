@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a defect in Sonic CLI, daemon, sandbox, WinUI 3, Linux Rune, or CUDA engine
+description: Report a defect in Sonic Desktop (Rune), CLI, daemon, sandbox, or CUDA engine
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
@@ -12,8 +12,7 @@ body:
     attributes:
       label: Component
       options:
-        - Windows 11 Desktop (SonicStudio.WinUI)
-        - Linux Desktop (sonic-linux / Rune)
+        - Desktop App (sonic-desktop / Rune — Windows & Linux)
         - Rust Core / Agent / Skills (sonic-agent / sonic-agentd)
         - Built-in LSP / Checkers (sonic-lsp / sonic-checkers)
         - Per-Session Sandbox (sonic-sandbox)

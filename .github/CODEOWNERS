@@ -19,9 +19,8 @@
 /crates/sonic-sandbox/ @mheci
 /crates/sonic-ext/ @mheci
 
-# Native desktop shells
-/gui/SonicStudio.WinUI/ @mheci
-/crates/sonic-linux/ @mheci
+# Unified native GPU desktop shell (Windows 11, Debian, Fedora, NixOS)
+/crates/sonic-desktop/ @mheci
 
 # CUDA C++20/23 local inference engine
 /engine/ @mheci

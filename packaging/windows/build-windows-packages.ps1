@@ -2,8 +2,8 @@
 .SYNOPSIS
     Stages Sonic Windows binaries and builds MSIX, WiX v4 MSI, AppInstaller, Portable ZIP, and SHA-256 checksums.
 .DESCRIPTION
-    Packages SonicStudio.WinUI (WinUI 3), sonic.exe (CLI), sonic-agentd.exe (local daemon), and brand logo assets
-    into both a Windows MSIX package (makeappx.exe) and a per-user WiX v4 MSI installer (wix build).
+    Packages sonic-desktop.exe (native GPU-rendered Rune desktop app), sonic.exe (CLI), sonic-agentd.exe (local daemon), and brand logo assets
+    into both a Windows MSIX package (makeappx.exe) and a per-user WiX v5 MSI installer (wix build).
     Optionally code-signs outputs via a PFX certificate (file or base64 SIGNING_CERT_PFX) or Azure Trusted Signing.
 #>
 [CmdletBinding()]
@@ -12,7 +12,6 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [string]$OutDir = "dist\windows",
-    [string]$WinUiBuildDir = "",
     [string]$RustTargetDir = "",
     [switch]$SkipMsix,
     [switch]$SkipMsi,
@@ -27,9 +26,6 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $WindowsPkgDir = $PSScriptRoot
 
-if ([string]::IsNullOrWhiteSpace($WinUiBuildDir)) {
-    $WinUiBuildDir = Join-Path $RepoRoot "gui\SonicStudio.WinUI\SonicStudio.WinUI\bin\x64\$Configuration\net10.0-windows10.0.26100.0\win-x64"
-}
 if ([string]::IsNullOrWhiteSpace($RustTargetDir)) {
     $profileDir = if ($Configuration -eq "Debug") { "debug" } else { "release" }
     $RustTargetDir = Join-Path $RepoRoot "target\$profileDir"
@@ -202,11 +198,11 @@ function Invoke-CodeSigning {
 }
 
 # Verify required build outputs exist before staging
-$WinUiExe = Join-Path $WinUiBuildDir "SonicStudio.WinUI.exe"
+$DesktopExe = Join-Path $RustTargetDir "sonic-desktop.exe"
 $SonicCliExe = Join-Path $RustTargetDir "sonic.exe"
 $SonicAgentdExe = Join-Path $RustTargetDir "sonic-agentd.exe"
 
-foreach ($required in @($WinUiExe, $SonicCliExe, $SonicAgentdExe)) {
+foreach ($required in @($DesktopExe, $SonicCliExe, $SonicAgentdExe)) {
     if (-not (Test-Path $required)) {
         throw "Required build artifact not found: $required"
     }
@@ -218,8 +214,8 @@ if (Test-Path $StageRoot) {
 }
 New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
 
-Write-Host "==> Staging SonicStudio.WinUI, sonic.exe, and sonic-agentd.exe into $StageRoot..." -ForegroundColor Cyan
-Copy-Item -Path (Join-Path $WinUiBuildDir "*") -Destination $StageRoot -Recurse -Force
+Write-Host "==> Staging sonic-desktop.exe, sonic.exe, and sonic-agentd.exe into $StageRoot..." -ForegroundColor Cyan
+Copy-Item -Path $DesktopExe -Destination (Join-Path $StageRoot "sonic-desktop.exe") -Force
 Copy-Item -Path $SonicCliExe -Destination (Join-Path $StageRoot "sonic.exe") -Force
 Copy-Item -Path $SonicAgentdExe -Destination (Join-Path $StageRoot "sonic-agentd.exe") -Force
 
@@ -323,6 +319,7 @@ if (-not $SkipPortableZip) {
         Remove-Item -Path $PortableStage -Recurse -Force
     }
     Copy-Item -Path $StageRoot -Destination $PortableStage -Recurse -Force
+    Remove-Item -Path (Join-Path $PortableStage "AppxManifest.xml") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $PortableStage "Package.appxmanifest") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $PortableStage "Assets") -Recurse -Force -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $PortableStage "*") -DestinationPath $ZipPath -CompressionLevel Optimal

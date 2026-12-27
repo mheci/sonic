@@ -17,8 +17,7 @@ Sonic is a **local-first, native desktop agentic coding harness** paired with a 
   - `crates/sonic-ext` — Hot-reload TOML themes/skins (`presets/themes/`), 16-node UI DSL, embedded Rhai scripting, capability-gated `wasmtime` WASM plugins, and `ui.*` control tools.
   - `crates/sonic-agentd` — Local HTTP/SSE + IPC background harness daemon (`127.0.0.1:11436`).
   - `crates/sonic-cli` — Headless CLI (`sonic`) for automation, `sonic doctor --json`, and `sonic bench --json --check-budgets`.
-- **Native Windows 11 Desktop Shell (`gui/SonicStudio.WinUI/`)**: `.NET 10` + `Microsoft.WindowsAppSDK 1.8` **WinUI 3** app (`MicaBackdrop`, Inbox Sidebar V2, 60 Hz `TokenStreamCoalescer`, DirectComposition sparklines, EN/AR RTL `.resw` localization).
-- **Native Linux GPU Desktop Shell (`crates/sonic-linux/`)**: Hardware-accelerated Rust UI built on **`anomalyco/rune`** replicating the minimalist **`opencode-desktop`** workstation look & feel, strictly **local-only** (no cloud auth, no remote sync, no hosted dashboard), with `--headless-check` for container CI smoke tests.
+- **Unified Native GPU Desktop App (`crates/sonic-desktop/`)**: Hardware-accelerated Rust UI built on **`anomalyco/rune`** running natively on **Windows 11, Debian, Fedora, and NixOS**, replicating the exact **`opencode-desktop`** workstation look & feel fused with **T3 Code's Inbox Sidebar V2** integration, strictly **local-only** (no cloud auth, no remote sync, no hosted dashboard), with `--headless-check` and `--screenshot <path>` for deterministic CI and visual verification.
 - **Built-in Local CUDA Engine (`engine/`)**: Zero-dependency C++20/23 CUDA (`sm_89`, CUDA 13.5+) inference server (`sonic-server` on `127.0.0.1:11435` + binary IPC) treated cleanly as a built-in local provider.
 - **Project Config, Packaging & Docs**: `.sonic/` (sandbox, policy, LSP, repo skills), `presets/` (themes, MCP recipes, starter skills), `packaging/` + `flake.nix` (MSIX, WiX v4 MSI, Debian `.deb`, Fedora `.rpm`, NixOS), `design/tokens.json`, `BRANDING.md`, `docs/adr/`, `docs/ROADMAP.md` (600 features), `docs/THREAT_MODEL.md`.
 
@@ -28,9 +27,8 @@ Sonic is a **local-first, native desktop agentic coding harness** paired with a 
 
 1. **Zero Diagnostic Silencing**:
    - **Rust**: Never add `#[allow(...)]`, `#![allow(...)]`, `#[ignore]` on failing tests, or unjustified `.unwrap()`/`unsafe`. Fix root causes so `cargo clippy --workspace --all-targets -- -D warnings` is spotless.
-   - **C# / WinUI 3**: `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` is mandatory. Never add `#pragma warning disable`, `[SuppressMessage]`, `<NoWarn>`, `#nullable disable`, or unverified `!` operators.
    - **C++ / CUDA**: Never add `#pragma warning(disable: ...)`, `-Wno-*`, or suppress compiler warnings.
-   - **Tests & Configs**: Never delete, weaken, skip, or mock out failing tests, and never loosen `Cargo.toml`, `.csproj`, or CI gates to manufacture green results.
+   - **Tests & Configs**: Never delete, weaken, skip, or mock out failing tests, and never loosen `Cargo.toml` or CI gates to manufacture green results.
 2. **Fail Fast with Typed Errors**:
    - Use `thiserror` in Rust and typed exceptions/results in C#. Never swallow errors silently or invent fake fallback stub outputs.
 3. **Isolation & Git Hygiene**:
@@ -41,7 +39,7 @@ Sonic is a **local-first, native desktop agentic coding harness** paired with a 
 4. **Security & Local-First Invariants**:
    - Keep `sonic-agentd` (`127.0.0.1:11436`) and `sonic-server` (`127.0.0.1:11435`) strictly loopback-bound.
    - Preserve OS sandbox boundaries, secret redaction, prompt-injection screening, and SHA-256 hash-chained audit logging.
-   - Keep `sonic-linux` and desktop shells strictly local-first (zero forced cloud login or telemetry).
+   - Keep `sonic-desktop` strictly local-first (zero forced cloud login or telemetry).
 5. **Design Tokens, WCAG & RTL**:
    - Consume tokens from [`design/tokens.json`](design/tokens.json) and follow [`BRANDING.md`](BRANDING.md).
    - Maintain WCAG 2.1 AA contrast (`>= 4.5:1`), pair status colors with icons/labels, and keep both English (`en-US`) and Arabic RTL (`ar-SA`) localization keys in sync (code/diffs/terminal always forced LTR).
@@ -57,17 +55,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Linux Rune Desktop Shell (`crates/sonic-linux`)
+### Unified Rune Desktop App (`crates/sonic-desktop`)
 ```bash
-cargo clippy -p sonic-linux --all-targets -- -D warnings
-cargo test -p sonic-linux
-cargo run -p sonic-linux -- --headless-check
-```
-
-### Windows 11 WinUI 3 Shell (`gui/SonicStudio.WinUI`)
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-gui.ps1 -Configuration Release
-dotnet test gui/SonicStudio.WinUI/SonicStudio.Tests/SonicStudio.Tests.csproj
+cargo clippy -p sonic-desktop --all-targets -- -D warnings
+cargo test -p sonic-desktop
+cargo run -p sonic-desktop -- --headless-check
+cargo run -p sonic-desktop -- --screenshot sonic-desktop.png
 ```
 
 ### Built-in CUDA C++20/23 Engine (`engine/`, NVIDIA GPU Hosts)

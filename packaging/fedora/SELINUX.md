@@ -10,7 +10,7 @@ When installed from the Fedora `.rpm` package, binaries are placed under
 `/usr/bin` with standard `bin_t` file contexts and run inside your interactive
 user session (`unconfined_t` on Fedora Workstation):
 
-- `sonic` (CLI) and `sonic-linux` (native Rune GPU shell) require no custom
+- `sonic` (CLI) and `sonic-desktop` (native Rune GPU shell) require no custom
   SELinux booleans.
 - `sonic-agentd` binds exclusively to loopback (`127.0.0.1:11436`) and stores
   SQLite state (`inbox.db`) and audit logs under `$XDG_DATA_HOME/sonic`
@@ -25,7 +25,7 @@ user session (`unconfined_t` on Fedora Workstation):
 If you copy or relocate Sonic binaries manually, restore default file labels:
 
 ```bash
-sudo restorecon -Rv /usr/bin/sonic /usr/bin/sonic-agentd /usr/bin/sonic-linux
+sudo restorecon -Rv /usr/bin/sonic /usr/bin/sonic-agentd /usr/bin/sonic-desktop
 ```
 
 Check for any SELinux denials during troubleshooting:

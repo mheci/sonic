@@ -11,7 +11,7 @@
     <a href="https://github.com/mheci/sonic/actions/workflows/ci.yml"><img src="https://github.com/mheci/sonic/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/mheci/sonic/releases"><img src="https://img.shields.io/github/v/release/mheci/sonic?include_prereleases&color=00D4FF&label=release" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0A1628.svg" alt="MIT License" /></a>
-    <img src="https://img.shields.io/badge/Windows%2011-WinUI%203-0078D4" alt="Windows 11 WinUI 3" />
+    <img src="https://img.shields.io/badge/Windows%2011-Rune%20GPU-0078D4" alt="Windows 11 Rune" />
     <img src="https://img.shields.io/badge/Debian-Stable%20.deb-A81D33" alt="Debian Stable" />
     <img src="https://img.shields.io/badge/Fedora-Stable%20.rpm-51A2DA" alt="Fedora Stable" />
     <img src="https://img.shields.io/badge/NixOS-Flake%20%2B%20Module-5277C3" alt="NixOS" />
@@ -20,26 +20,21 @@
 
 ---
 
-**Sonic** is a local-first, 120 FPS native desktop coding harness built for **speed**, **precision**, and **flow**. One shared Rust harness core powers a native **Windows 11 WinUI 3** desktop shell, a strictly **local-only Linux GPU shell** built on `anomalyco/rune`, a scriptable **`sonic` CLI**, and an optional zero-dependency **CUDA C++20/23 local LLM engine**.
+**Sonic** is a local-first, 120 FPS native desktop coding harness built for **speed**, **precision**, and **flow**. One shared Rust harness core powers a **unified native GPU desktop app** built on `anomalyco/rune` (Windows 11, Debian, Fedora, NixOS), a scriptable **`sonic` CLI**, and an optional zero-dependency **CUDA C++20/23 local LLM engine**.
 
 No Electron bloat. No forced cloud login. No unsolicited telemetry.
 
 ---
 
-## Four Architectural Pillars
+## Three Architectural Pillars
 
-### 1. Native Windows 11 Desktop Shell (`gui/SonicStudio.WinUI`)
-- **`.NET 10` + `Microsoft.WindowsAppSDK 1.8` WinUI 3** with authentic `MicaBackdrop`, 60 Hz `TokenStreamCoalescer`, DirectComposition sparklines, and `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`.
-- **Inbox Sidebar V2**: Flat active-first session triage (project chip, status/model/sandbox/PR badges, tabular token + USD cost meter, AI-suggested next action), reversible auto-settle (3 days inactivity or PR merge/close), snooze presets, `Ctrl+K` fuzzy command palette, and keyboard shortcuts (`j`/`k`, `/`, `N`, `S`, `U`).
-- **Rich Workbench**: Interleaved timeline & composer (`@` mentions, `/` commands, **"What can this session do?"** effective-capabilities popover, Sonic Speed Mode), virtualized split diff, embedded terminal (PowerShell 7 / cmd / Bash / WSL 2), 4-source local model hub, live A/B Benchmark Arena, and Malleable UI Studio.
-- **First-Class Accessibility & RTL**: Verified WCAG 2.1 AA/AAA Dark, Light, High-Contrast, and Colorblind-Safe palettes (`design/tokens.json`), plus complete **English (`en-US`)** and **Arabic RTL (`ar-SA`)** `.resw` localization with live `FlowDirection.RightToLeft` (keeping code, diffs, and terminals strictly LTR).
+### 1. Unified Native GPU Desktop App (`crates/sonic-desktop`)
+- Built in Rust on **`anomalyco/rune`** (DirectX 12 / Vulkan / Wayland / X11) for **Windows 11, Debian Stable, Fedora Stable, and NixOS** — zero Electron, zero WebView, zero `.NET` runtime.
+- **Exact `opencode-desktop` Aesthetic**: Calm layered obsidian workstation surfaces (`#0E0E10` / `#131316` / `#18181C` + `#26262C` 1px hairlines + restrained `#00D4FF` Sonic cyan), canvas-native assistant replies, understated `2px` guide-rail tool/reasoning rows, non-blocking inline Approval Dock, floating rounded composer with removable `@` context pills, effort/model/sub-agent/sandbox pickers, and a toggleable right context drawer.
+- **Exact T3 Code Inbox Sidebar V2**: Flat task-oriented inbox with Pinned / Active / Snoozed / Settled buckets, unread cyan badge, multi-select bulk triage, reversible auto-settle (3 days inactivity or PR merge/close), snooze presets (`1h`, `Tomorrow 09:00`, `Next Mon 09:00`), `Ctrl+K` fuzzy command palette, and keyboard navigation (`j`/`k`, `/`, `N`, `S`, `U`).
+- **Strictly Local-Only & Accessible**: Loopback-enforced `127.0.0.1` daemon bridge (`sonic-agentd :11436` + optional `sonic-server :11435`), WCAG AA/AAA Dark/Light/High-Contrast themes, EN/AR RTL layout mirroring, `--headless-check`, and `--screenshot <png>`.
 
-### 2. Native Local-Only Linux GPU Shell (`crates/sonic-linux`)
-- Built directly in Rust with **`anomalyco/rune`** (Vulkan / Wayland / X11), replicating **`opencode-desktop`'s** calm layered obsidian workstation aesthetic (`#0E0E10` / `#131316` / `#18181C` + `#00D4FF` Sonic accent) and 3-pane spatial flow.
-- **Strictly local-only**: Connects directly to loopback `sonic-agentd` (`127.0.0.1:11436`) and optional `sonic-server` (`127.0.0.1:11435`) with zero cloud auth, zero remote sync, and zero hosted dashboard.
-- Ships with `--headless-check` for automated container smoke verification on Debian Stable, Fedora Stable, and NixOS.
-
-### 3. Shared Rust Harness Core (`crates/`)
+### 2. Shared Rust Harness Core (`crates/`)
 - **`SKILL.md` & `skills.sh` Native Parity (`crates/sonic-agent`)**: Full `agentskills.io` parser/validator, canonical `.sonic/skills/` + `~/.sonic/skills/` plus interop across `.agents`, `.claude`, `.cursor`, `.github`, `.gemini`, `copilot`, and `opencode`, SHA-256 `skills-lock.json` (`--frozen-lockfile`), Pre-Install Trust Report, and native `npx skills` CLI parity.
 - **15 Built-in Named Sub-Agents & Swarm Engine (`crates/sonic-agent`)**: `Scout`, `Planner`, `Implementer`, `Refactorer`, `Debugger`, `Tester`, `Reviewer`, `SecurityAuditor`, `BuildFixer`, `DocsWriter`, `GitHand`, `Profiler`, `Upgrader`, `UiAgent`, and `Packager` with leader/worker & peer topologies, Debate Mode, Consensus voting, work-stealing queues, blackboard sync, and JSON checkpoints.
 - **Managed Built-in LSP Engine (`crates/sonic-lsp`)**: JSON-RPC 2.0 stdio transport & auto-restarting supervisor across **20 language servers** (`clangd`, `rust-analyzer`, `gopls`, `pyright`, `typescript-language-server`, `csharp-ls`/OmniSharp, `jdtls`, `nixd`, `terraform-ls`, etc.) plus a zero-dependency fallback outline extractor covering 80+ extensions.
@@ -47,7 +42,7 @@ No Electron bloat. No forced cloud login. No unsolicited telemetry.
 - **Per-Session Native Sandbox & Security (`crates/sonic-sandbox`)**: Four profiles (`Strict`, `Standard`, `Relaxed`, `Custom`), Win32 AppContainer + Job Objects + optional Windows Sandbox (`.wsb`)/Hyper-V + DPAPI vault on Windows 11, Linux `bwrap` namespaces + cgroups v2 + seccomp-bpf + Secret Service vault, WSL 2 path bridge, Copy-on-Write overlay workspace (`diff`/`discard`/`promote`), prompt-injection screening, secret redaction, and a **SHA-256 hash-chained audit log** (`verify_chain`).
 - **Multi-Provider Router & Extensibility (`crates/sonic-agent`, `crates/sonic-ext`, `crates/sonic-agentd`, `crates/sonic-cli`)**: 13+ providers (Sonic Local CUDA, Anthropic, OpenAI, Gemini, xAI Grok, Mistral, DeepSeek, OpenRouter, GitHub Models, Ollama, LM Studio, `llama.cpp`, vLLM, custom OpenAI-compatible) with USD pricing, automatic failover, SQLite WAL `inbox.db`, Hermes layered memory (`MEMORY.md`/`USER.md` + FTS5/vector), MCP (`stdio` + Streamable HTTP/SSE), isolated git worktrees, TOML themes, Rhai scripting, and capability-gated `wasmtime` WASM plugins.
 
-### 4. Built-in CUDA C++20/23 Local Inference Engine (`engine/`, Optional)
+### 3. Built-in CUDA C++20/23 Local Inference Engine (`engine/`, Optional)
 - Zero-dependency GGUF v2/v3 + Safetensors runtime targeting NVIDIA `sm_89` (CUDA 13.5+) with full **Gemma 4 E4B** support (`gemma4` PLE, 18 shared KV layers, proportional NeoX RoPE, `gemma4v` vision, `gemma4a` audio Conformer, `gemma4-assistant` 4-layer shared-KV MTP) alongside Llama, Qwen2/3, Mistral, and DeepSeek/MoE.
 - Load-time repacked `SuperTileQ4K`/`SuperTileQ6K`, `sm_89` FP8 Tensor Core prefill, `16k10` EAGLE-2 + Hybrid Suffix+Tree lossless speculation, continuous batched multi-agent decode (`B=1..16`), and unified 3-tier `GPU_ONLY`/`GPU_RAM`/`GPU_NVME`/`GPU_RAM_NVME` direct NVMe streaming.
 
@@ -69,32 +64,28 @@ No Electron bloat. No forced cloud login. No unsolicited telemetry.
 
 **Build from source (Windows 11)**:
 ```powershell
-# 1. Build & test shared Rust core, CLI, and local daemon
+# 1. Build & test Rust workspace including native Rune desktop app, CLI, and daemon
 cargo test --workspace
-cargo build --release -p sonic-cli -p sonic-agentd
+cargo build --release -p sonic-desktop -p sonic-cli -p sonic-agentd
 
-# 2. Build & test native Windows 11 WinUI 3 desktop harness (.NET 10)
-powershell -ExecutionPolicy Bypass -File scripts/build-gui.ps1 -Configuration Release
-dotnet test gui/SonicStudio.WinUI/SonicStudio.Tests/SonicStudio.Tests.csproj
-
-# 3. Optional: Build local CUDA C++20/23 inference engine (NVIDIA GPU hosts)
+# 2. Optional: Build local CUDA C++20/23 inference engine (NVIDIA GPU hosts)
 powershell -ExecutionPolicy Bypass -File scripts/build-engine.ps1
 .\build\sonic_tests.exe
 
-# 4. Launch Sonic (sonic-server + sonic-agentd + SonicStudio.WinUI)
+# 3. Launch Sonic (sonic-server + sonic-agentd + sonic-desktop)
 powershell -ExecutionPolicy Bypass -File scripts/launch-sonic.ps1
 ```
 
 ### Debian Stable (`.deb`)
 
 ```bash
-curl -LO https://github.com/mheci/sonic/releases/latest/download/sonic_0.1.0_amd64.deb
+curl -LO https://github.com/mheci/sonic/releases/latest/download/sonic_0.1.0-1_amd64.deb
 sudo apt-get update
-sudo apt-get install -y ./sonic_0.1.0_amd64.deb
+sudo apt-get install -y ./sonic_0.1.0-1_amd64.deb
 
 sonic --version
 sonic doctor --json
-sonic-linux --headless-check
+sonic-desktop --headless-check
 ```
 
 ### Fedora Stable (`.rpm`)
@@ -105,7 +96,7 @@ sudo dnf install -y ./sonic-0.1.0-1.x86_64.rpm
 
 sonic --version
 sonic doctor --json
-sonic-linux --headless-check
+sonic-desktop --headless-check
 ```
 
 ### NixOS & Nix Flakes

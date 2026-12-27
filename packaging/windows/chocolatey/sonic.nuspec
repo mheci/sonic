@@ -15,9 +15,9 @@
     <projectSourceUrl>https://github.com/mheci/sonic</projectSourceUrl>
     <docsUrl>https://github.com/mheci/sonic/tree/main/docs</docsUrl>
     <bugTrackerUrl>https://github.com/mheci/sonic/issues</bugTrackerUrl>
-    <tags>sonic ai agent coding-harness developer-tools lsp sandbox winui3 rust</tags>
+    <tags>sonic ai agent coding-harness developer-tools lsp sandbox rune rust</tags>
     <summary>Local-first native desktop agentic coding harness</summary>
-    <description>Sonic is a local-first native desktop agentic coding harness combining a Rust core (sonic CLI, sonic-agentd local daemon, built-in LSP engine, parallel checkers, and per-session OS sandbox) with a native Windows 11 WinUI 3 desktop experience.</description>
+    <description>Sonic is a local-first native desktop agentic coding harness combining a Rust core (sonic CLI, sonic-agentd local daemon, built-in LSP engine, parallel checkers, and per-session OS sandbox) with a unified native GPU-rendered Rune desktop experience.</description>
     <releaseNotes>https://github.com/mheci/sonic/releases/tag/v0.1.0</releaseNotes>
   </metadata>
   <files>
