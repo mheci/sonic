@@ -1,0 +1,394 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SONIC_VERSION: "0.1.0"
+  NFPM_VERSION: "2.41.2"
+
+jobs:
+  rust-check:
+    name: Rust Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPU/Wayland/X11 system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libasound2-dev \
+            libudev-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+  winui-build-test:
+    name: WinUI 3 Build & Test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('gui/SonicStudio.WinUI/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Build SonicStudio.WinUI solution (Release | x64)
+        run: dotnet build gui/SonicStudio.WinUI/SonicStudio.sln -c Release -p:Platform=x64 --nologo
+
+      - name: Run SonicStudio.Tests
+        run: >-
+          dotnet test gui/SonicStudio.WinUI/SonicStudio.Tests/SonicStudio.Tests.csproj
+          -c Release --no-build --nologo
+          --results-directory TestResults
+          --logger "trx;LogFileName=sonic-winui-tests.trx"
+
+      - name: Upload WinUI test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: winui-test-results
+          path: TestResults/
+          if-no-files-found: warn
+
+  benchmark-gate:
+    name: Performance Benchmark Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build sonic CLI (release)
+        run: cargo build --release -p sonic-cli --bin sonic
+
+      - name: Run Sonic benchmark budget check
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/sonic bench --json --check-budgets | tee benchmark-results.json
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-benchmark-results
+          path: benchmark-results.json
+          if-no-files-found: warn
+
+  security-scan:
+    name: Secrets Scan & CycloneDX SBOM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout full history for secret scanning
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secrets scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sonic-sbom.cdx.json
+          artifact-name: sonic-sbom-cdx
+          upload-artifact: true
+
+  package-windows:
+    name: Package Windows (MSIX + WiX v4 MSI)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('gui/SonicStudio.WinUI/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Install WiX Toolset v4 CLI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version "4.*"
+          "$HOME\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Rust Windows release binaries (sonic + sonic-agentd)
+        run: cargo build --release -p sonic-cli -p sonic-agentd
+
+      - name: Build SonicStudio.WinUI (Release | x64)
+        run: dotnet build gui/SonicStudio.WinUI/SonicStudio.sln -c Release -p:Platform=x64 --nologo
+
+      - name: Build Windows MSIX, WiX v4 MSI, and SHA-256 checksums
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: |
+          & packaging/windows/build-windows-packages.ps1 `
+            -Version $env:SONIC_VERSION `
+            -Configuration Release `
+            -OutDir dist/windows
+
+      - name: Verify Windows package outputs
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist/windows/Sonic-$($env:SONIC_VERSION)-x64.msix",
+            "dist/windows/Sonic-$($env:SONIC_VERSION)-x64.msi",
+            "dist/windows/SHA256SUMS-windows.txt"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -eq 0) {
+              throw "Missing or empty Windows packaging artifact: $f"
+            }
+          }
+          Get-Content dist/windows/SHA256SUMS-windows.txt
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-windows-packages
+          path: dist/windows/
+          if-no-files-found: error
+
+  package-debian:
+    name: Package Debian Stable (.deb) & Container Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libasound2-dev \
+            libudev-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-linux)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-linux
+
+      - name: Install nFPM
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            -o /tmp/nfpm.tar.gz
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build Debian Stable .deb package
+        run: |
+          mkdir -p dist/debian
+          nfpm package --config packaging/debian/nfpm-deb.yaml --packager deb --target dist/debian/
+          (cd dist/debian && sha256sum sonic_*.deb > SHA256SUMS-debian.txt)
+          cat dist/debian/SHA256SUMS-debian.txt
+
+      - name: Smoke-test .deb installation inside clean debian:stable container
+        run: |
+          docker run --rm -v "${PWD}/dist/debian:/pkg:ro" debian:stable bash -euo pipefail -c '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /pkg/sonic_*.deb
+            sonic --version
+            sonic doctor --json
+            sonic-agentd --version
+            sonic-linux --headless-check
+          '
+
+      - name: Upload Debian package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-debian-package
+          path: dist/debian/
+          if-no-files-found: error
+
+  package-fedora:
+    name: Package Fedora Stable (.rpm) & Container Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libasound2-dev \
+            libudev-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-linux)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-linux
+
+      - name: Install nFPM
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            -o /tmp/nfpm.tar.gz
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build Fedora Stable .rpm package
+        run: |
+          mkdir -p dist/fedora
+          nfpm package --config packaging/fedora/nfpm-rpm.yaml --packager rpm --target dist/fedora/
+          (cd dist/fedora && sha256sum sonic-*.rpm > SHA256SUMS-fedora.txt)
+          cat dist/fedora/SHA256SUMS-fedora.txt
+
+      - name: Smoke-test .rpm installation inside clean fedora:latest container
+        run: |
+          docker run --rm -v "${PWD}/dist/fedora:/pkg:ro" fedora:latest bash -euo pipefail -c '
+            dnf install -y /pkg/sonic-*.rpm
+            sonic --version
+            sonic doctor --json
+            sonic-agentd --version
+            sonic-linux --headless-check
+          '
+
+      - name: Upload Fedora package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-fedora-package
+          path: dist/fedora/
+          if-no-files-found: error
+
+  package-nix:
+    name: Package NixOS Flake (nix flake check + nix build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Validate Nix flake
+        run: nix flake check
+
+      - name: Build Sonic package via Nix
+        run: nix build .#sonic
+
+      - name: Smoke-test Nix-built binaries
+        run: |
+          ./result/bin/sonic --version
+          ./result/bin/sonic-agentd --version
