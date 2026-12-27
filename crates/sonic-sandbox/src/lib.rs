@@ -1,36 +1,85 @@
-//! First-party OS-agnostic (Windows 11 + Linux) sandbox, rule sets, file operations, and PTY runner.
+//! First-party OS-agnostic (Windows 11 + Linux + WSL 2) per-session sandbox,
+//! profiles, OS confinement, CoW overlay workspaces, secret vaults, security guardrails,
+//! and tamper-evident SHA-256 hash-chained audit logging.
 
+pub mod audit;
 pub mod command;
 pub mod error;
 pub mod fs_ops;
+pub mod guardrails;
 pub mod os_isolation;
+pub mod overlay;
 pub mod policy;
+pub mod profiles;
+pub mod vault;
+pub mod wsl;
 
 use std::path::{Path, PathBuf};
 
+pub use audit::{
+    AuditEntry, AuditLog, AuditOutcome, AuditRecord, AuditTamperError, AuditTamperKind,
+    AuditVerificationReport, GENESIS_HASH, verify_entries, verify_jsonl_file,
+};
 pub use command::{CommandOutput, CommandRequest, CommandSession, OutputChunk, StreamKind};
 pub use error::SandboxError;
 pub use fs_ops::{
     DirEntryInfo, EditFileResult, GrepMatch, ReadFileResult, WriteFileResult, compute_unified_diff,
 };
-pub use os_isolation::IsolationGuard;
+pub use guardrails::{
+    EscapeCheckReport, EscapeFinding, EscapeKind, InjectionCategory, InjectionIndicator,
+    InjectionScreenResult, PromptInjectionScreener, RedactedSecret, RedactionResult, RiskSeverity,
+    SandboxEscapeDetector, SanitizeResult, SecretKind, SecretRedactor, ToolOutputSanitizer,
+};
+pub use os_isolation::{
+    AppContainerCapability, AppContainerConfig, AppContainerSidReport, BubblewrapConfig,
+    CgroupV2Config, FirewallAction, FirewallDirection, HyperVLightweightVmConfig, IsolationGuard,
+    JobTelemetry, LinuxIsolationCapabilities, SeccompProfile, SeccompSyscallRule,
+    WindowsFirewallRuleSpec, WindowsSandboxConfig, WsbMappedFolder,
+};
+pub use overlay::{
+    OverlayChangeKind, OverlayDiffReport, OverlayFileChange, OverlayPromoteReport, OverlayWorkspace,
+};
 pub use policy::{
     ApprovalCallback, ApprovalDecision, ApprovalMode, ApprovalRequest, NetworkPolicy,
     PolicyDecision, ResourceLimits, RuleSet, SandboxPolicy,
 };
+pub use profiles::{
+    CapabilitiesReport, EnvPassthrough, FilesystemGrants, OsConfinementBackend, PolicyConfigFile,
+    ProfileSwitchReceipt, ProfileSwitchRecord, SandboxConfigFile, SandboxProfile,
+    SandboxProfileKind, SessionSandboxState, load_policy_toml, load_project_profile,
+    load_sandbox_toml, policy_toml_path, sandbox_toml_path, save_policy_toml, save_sandbox_toml,
+    write_project_templates,
+};
+#[cfg(windows)]
+pub use vault::WindowsDpapiVault;
+pub use vault::{
+    EncryptedFileVault, InMemoryVault, LinuxSecretServiceSpec, LinuxSecretServiceVault,
+    SecretVault, VaultSecret, default_os_vault,
+};
+pub use wsl::{
+    WslCommandBridge, WslDistroInfo, decode_wsl_output, detect_wsl_distros, parse_wsl_list_output,
+    windows_to_wsl_path, wsl_to_windows_path,
+};
 
-/// Unified first-party sandbox runtime enforcing policy, approvals, path-jail, and OS isolation.
+/// Unified first-party sandbox runtime enforcing profiles, approvals, path-jail,
+/// OS isolation, optional CoW overlay workspace, guardrails, and hash-chained audit logging.
 #[derive(Clone)]
 pub struct SandboxRuntime {
     policy: SandboxPolicy,
+    session_state: SessionSandboxState,
     approval_callback: Option<ApprovalCallback>,
+    audit_log: Option<AuditLog>,
+    overlay: Option<OverlayWorkspace>,
 }
 
 impl std::fmt::Debug for SandboxRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxRuntime")
             .field("policy", &self.policy)
+            .field("session_state", &self.session_state)
             .field("has_approval_callback", &self.approval_callback.is_some())
+            .field("has_audit_log", &self.audit_log.is_some())
+            .field("has_overlay", &self.overlay.is_some())
             .finish()
     }
 }
@@ -39,9 +88,24 @@ impl SandboxRuntime {
     /// Creates a sandbox runtime from a compiled `SandboxPolicy`.
     #[must_use]
     pub fn new(policy: SandboxPolicy) -> Self {
+        let mut profile = SandboxProfile::standard();
+        profile.approval_mode = policy.approval_mode();
+        profile.network = policy.rules().network.clone();
+        profile.limits = policy.limits().clone();
+        profile.rules = policy.rules().clone();
+
+        let session_state = SessionSandboxState::new(
+            uuid::Uuid::new_v4().to_string(),
+            policy.workspace_root().to_path_buf(),
+            profile,
+        );
+
         Self {
             policy,
+            session_state,
             approval_callback: None,
+            audit_log: None,
+            overlay: None,
         }
     }
 
@@ -54,10 +118,44 @@ impl SandboxRuntime {
         Ok(Self::new(policy))
     }
 
+    /// Creates a per-session sandbox runtime from an explicit `session_id` and `SandboxProfile`.
+    pub fn for_session(
+        session_id: impl Into<String>,
+        workspace_root: impl AsRef<Path>,
+        profile: SandboxProfile,
+    ) -> Result<Self, SandboxError> {
+        let policy = profile.compile_policy(workspace_root)?;
+        let session_state =
+            SessionSandboxState::new(session_id, policy.workspace_root().to_path_buf(), profile);
+        Ok(Self {
+            policy,
+            session_state,
+            approval_callback: None,
+            audit_log: None,
+            overlay: None,
+        })
+    }
+
     /// Attaches an async approval callback invoked whenever policy returns `RequireApproval`.
     #[must_use]
     pub fn with_approval_callback(mut self, callback: ApprovalCallback) -> Self {
         self.approval_callback = Some(callback);
+        self
+    }
+
+    /// Attaches an immutable SHA-256 hash-chained `AuditLog` to this runtime.
+    #[must_use]
+    pub fn with_audit_log(mut self, audit_log: AuditLog) -> Self {
+        self.audit_log = Some(audit_log);
+        self
+    }
+
+    /// Attaches a Copy-on-Write `OverlayWorkspace` isolating file mutations for this session.
+    #[must_use]
+    pub fn with_overlay(mut self, overlay: OverlayWorkspace) -> Self {
+        self.session_state
+            .set_overlay_root(Some(overlay.overlay_root().to_path_buf()));
+        self.overlay = Some(overlay);
         self
     }
 
@@ -70,6 +168,98 @@ impl SandboxRuntime {
         &mut self.policy
     }
 
+    #[must_use]
+    pub fn session_state(&self) -> &SessionSandboxState {
+        &self.session_state
+    }
+
+    #[must_use]
+    pub fn audit_log(&self) -> Option<&AuditLog> {
+        self.audit_log.as_ref()
+    }
+
+    #[must_use]
+    pub fn overlay(&self) -> Option<&OverlayWorkspace> {
+        self.overlay.as_ref()
+    }
+
+    pub fn overlay_mut(&mut self) -> Option<&mut OverlayWorkspace> {
+        self.overlay.as_mut()
+    }
+
+    /// Returns a structured `CapabilitiesReport` answering "What can this session do?".
+    #[must_use]
+    pub fn capabilities_report(&self) -> CapabilitiesReport {
+        self.session_state.capabilities_report()
+    }
+
+    /// Switches the session's sandbox profile mid-session, bumping the epoch and minting a new
+    /// recreation token, recompiling `SandboxPolicy`, and recording an audit entry if enabled.
+    pub fn switch_profile(
+        &mut self,
+        new_profile: SandboxProfile,
+        reason: impl Into<String>,
+    ) -> Result<ProfileSwitchReceipt, SandboxError> {
+        let reason_str = reason.into();
+        let receipt = self
+            .session_state
+            .switch_profile(new_profile, reason_str.clone())?;
+        self.policy = self
+            .session_state
+            .profile()
+            .compile_policy(self.policy.workspace_root())?;
+        self.record_audit(
+            "switch_profile",
+            AuditOutcome::Info,
+            format!(
+                "epoch {} -> {} ({:?} -> {:?}, token={}): {reason_str}",
+                receipt.previous_epoch,
+                receipt.new_epoch,
+                receipt.previous_profile,
+                receipt.new_profile,
+                receipt.recreation_token
+            ),
+        );
+        Ok(receipt)
+    }
+
+    /// Toggles local-only / air-gapped enforcement (zero outbound network), bumping the epoch.
+    pub fn set_air_gapped(&mut self, enabled: bool) -> Result<ProfileSwitchReceipt, SandboxError> {
+        let receipt = self.session_state.set_air_gapped(enabled);
+        self.policy = self
+            .session_state
+            .profile()
+            .compile_policy(self.policy.workspace_root())?;
+        self.record_audit(
+            "set_air_gapped",
+            AuditOutcome::Info,
+            format!(
+                "air_gapped={enabled} epoch={} token={}",
+                receipt.new_epoch, receipt.recreation_token
+            ),
+        );
+        Ok(receipt)
+    }
+
+    /// Validates an outbound network target against the active session profile and air-gapped mode.
+    #[must_use]
+    pub fn check_network_target(&self, target: &str) -> EscapeCheckReport {
+        let profile = self.session_state.profile();
+        let report = SandboxEscapeDetector::new().check_network_target(
+            target,
+            &profile.effective_network_policy(),
+            profile.air_gapped,
+        );
+        if report.escaped {
+            self.record_audit(
+                "network_check",
+                AuditOutcome::Blocked,
+                format!("blocked network target `{target}`"),
+            );
+        }
+        report
+    }
+
     /// Path-jailed read with optional 1-indexed inclusive line range.
     pub fn read_file(
         &self,
@@ -77,6 +267,9 @@ impl SandboxRuntime {
         start_line: Option<usize>,
         end_line: Option<usize>,
     ) -> Result<ReadFileResult, SandboxError> {
+        if let Some(ref overlay) = self.overlay {
+            return overlay.read_file(path, start_line, end_line);
+        }
         fs_ops::read_file(&self.policy, path, start_line, end_line)
     }
 
@@ -87,10 +280,28 @@ impl SandboxRuntime {
         content: &str,
         create_dirs: bool,
     ) -> Result<WriteFileResult, SandboxError> {
+        if !self.session_state.profile().write_enabled {
+            let err = SandboxError::PathDenied {
+                path: path.as_ref().to_path_buf(),
+                rule: "profile_write_disabled".to_owned(),
+            };
+            self.record_audit("write_file", AuditOutcome::Denied, err.to_string());
+            return Err(err);
+        }
         let resolved = self.policy.resolve_and_check_path(path.as_ref())?;
         self.enforce_file_write_approval(&resolved, "write_file")
             .await?;
-        fs_ops::write_file(&self.policy, &resolved, content, create_dirs)
+        let res = fs_ops::write_file(&self.policy, &resolved, content, create_dirs)?;
+        self.record_audit(
+            "write_file",
+            AuditOutcome::Allowed,
+            format!(
+                "wrote {} bytes to {}",
+                res.bytes_written,
+                res.path.display()
+            ),
+        );
+        Ok(res)
     }
 
     /// Path-jailed exact patch edit gated by approval policy, returning a unified diff.
@@ -101,18 +312,50 @@ impl SandboxRuntime {
         new_text: &str,
         replace_all: bool,
     ) -> Result<EditFileResult, SandboxError> {
+        if !self.session_state.profile().write_enabled {
+            let err = SandboxError::PathDenied {
+                path: path.as_ref().to_path_buf(),
+                rule: "profile_write_disabled".to_owned(),
+            };
+            self.record_audit("edit_file", AuditOutcome::Denied, err.to_string());
+            return Err(err);
+        }
         let resolved = self.policy.resolve_and_check_path(path.as_ref())?;
         self.enforce_file_write_approval(&resolved, "edit_file")
             .await?;
-        fs_ops::edit_file(&self.policy, &resolved, old_text, new_text, replace_all)
+        let res = fs_ops::edit_file(&self.policy, &resolved, old_text, new_text, replace_all)?;
+        self.record_audit(
+            "edit_file",
+            AuditOutcome::Allowed,
+            format!(
+                "edited {} ({} replacement(s))",
+                res.path.display(),
+                res.replacements
+            ),
+        );
+        Ok(res)
     }
 
     /// Path-jailed file deletion gated by approval policy.
     pub async fn delete_file(&self, path: impl AsRef<Path>) -> Result<PathBuf, SandboxError> {
+        if !self.session_state.profile().write_enabled {
+            let err = SandboxError::PathDenied {
+                path: path.as_ref().to_path_buf(),
+                rule: "profile_write_disabled".to_owned(),
+            };
+            self.record_audit("delete_file", AuditOutcome::Denied, err.to_string());
+            return Err(err);
+        }
         let resolved = self.policy.resolve_and_check_path(path.as_ref())?;
         self.enforce_file_write_approval(&resolved, "delete_file")
             .await?;
-        fs_ops::delete_file(&self.policy, &resolved)
+        let deleted = fs_ops::delete_file(&self.policy, &resolved)?;
+        self.record_audit(
+            "delete_file",
+            AuditOutcome::Allowed,
+            format!("deleted {}", deleted.display()),
+        );
+        Ok(deleted)
     }
 
     /// Path-jailed directory listing.
@@ -160,26 +403,60 @@ impl SandboxRuntime {
     ) -> Result<CommandSession, SandboxError> {
         let display = request.display_command();
         match self.policy.evaluate_command(&display) {
-            PolicyDecision::Allow => {}
+            PolicyDecision::Allow => {
+                self.record_audit(
+                    "run_command",
+                    AuditOutcome::Allowed,
+                    format!("cmd={display}"),
+                );
+            }
             PolicyDecision::Deny { reason } => {
+                self.record_audit(
+                    "run_command",
+                    AuditOutcome::Denied,
+                    format!("cmd={display} reason={reason}"),
+                );
                 return Err(SandboxError::CommandDenied { reason });
             }
             PolicyDecision::RequireApproval { reason } => {
                 let key = format!("cmd:{}", display.trim());
-                self.request_approval("run_command", &display, &reason, &key)
-                    .await?;
+                if let Err(err) = self
+                    .request_approval("run_command", &display, &reason, &key)
+                    .await
+                {
+                    self.record_audit(
+                        "run_command",
+                        AuditOutcome::Denied,
+                        format!("cmd={display} approval_rejected={err}"),
+                    );
+                    return Err(err);
+                }
+                self.record_audit(
+                    "run_command",
+                    AuditOutcome::Approved,
+                    format!("cmd={display}"),
+                );
             }
         }
         CommandSession::spawn(&self.policy, request)
     }
 
     /// Runs a command to completion inside the sandbox and returns captured output + exit code.
+    ///
+    /// When `secret_redaction` is active on the session profile, known secret tokens are scrubbed
+    /// from captured `stdout` and `stderr` before returning to callers or UI.
     pub async fn run_command(
         &self,
         request: &CommandRequest,
     ) -> Result<CommandOutput, SandboxError> {
         let session = self.spawn_command(request).await?;
-        session.wait().await
+        let mut output = session.wait().await?;
+        if self.session_state.profile().secret_redaction {
+            let redactor = SecretRedactor::new();
+            output.stdout = redactor.redact_str(&output.stdout);
+            output.stderr = redactor.redact_str(&output.stderr);
+        }
+        Ok(output)
     }
 
     async fn enforce_file_write_approval(
@@ -189,10 +466,17 @@ impl SandboxRuntime {
     ) -> Result<(), SandboxError> {
         match self.policy.evaluate_file_write(resolved) {
             PolicyDecision::Allow => Ok(()),
-            PolicyDecision::Deny { reason } => Err(SandboxError::PathDenied {
-                path: resolved.to_path_buf(),
-                rule: reason,
-            }),
+            PolicyDecision::Deny { reason } => {
+                self.record_audit(
+                    action,
+                    AuditOutcome::Denied,
+                    format!("path={} reason={reason}", resolved.display()),
+                );
+                Err(SandboxError::PathDenied {
+                    path: resolved.to_path_buf(),
+                    rule: reason,
+                })
+            }
             PolicyDecision::RequireApproval { reason } => {
                 let target = resolved.display().to_string();
                 let key = format!("write:{target}");
@@ -229,6 +513,21 @@ impl SandboxRuntime {
             ApprovalDecision::Deny(why) => Err(SandboxError::ApprovalDenied { reason: why }),
         }
     }
+
+    fn record_audit(&self, action: &str, outcome: AuditOutcome, detail: String) {
+        if !self.session_state.profile().audit_enabled {
+            return;
+        }
+        if let Some(ref log) = self.audit_log {
+            let _ = log.append(AuditRecord::new(
+                self.session_state.session_id(),
+                action,
+                self.session_state.profile().kind.as_str(),
+                outcome,
+                detail,
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,10 +539,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "sonic_sandbox_test_{}_{}",
             label,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
         dir
@@ -279,13 +575,9 @@ mod tests {
         let ws = make_temp_workspace("jail");
         let runtime = SandboxRuntime::for_workspace(&ws, ApprovalMode::AutoSafe).expect("runtime");
 
-        // Escape via parent traversal must fail
         assert!(runtime.read_file("../outside.txt", None, None).is_err());
-
-        // Denied `.env` must fail
         assert!(runtime.write_file(".env", "SECRET=1", false).await.is_err());
 
-        // Normal file read/write/edit/glob/grep/delete inside workspace works
         let write_res = runtime
             .write_file(
                 "src/demo.rs",
@@ -347,19 +639,16 @@ mod tests {
             .expect("runtime")
             .with_approval_callback(deny_cb);
 
-        // Denied by command_deny regardless of callback
         let denied = runtime
             .run_command(&CommandRequest::shell("git push origin main"))
             .await;
         assert!(matches!(denied, Err(SandboxError::CommandDenied { .. })));
 
-        // Denied by approval callback
         let rejected = runtime
             .run_command(&CommandRequest::shell("echo blocked_cmd"))
             .await;
         assert!(matches!(rejected, Err(SandboxError::ApprovalDenied { .. })));
 
-        // Approved command runs inside OS Job Object / isolation container and captures stdout
         let ok = runtime
             .run_command(&CommandRequest::shell("echo approved_echo"))
             .await
