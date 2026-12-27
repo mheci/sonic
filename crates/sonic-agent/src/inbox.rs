@@ -420,6 +420,10 @@ impl InboxStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;
+             PRAGMA wal_autocheckpoint = 4000;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
 
@@ -528,12 +532,14 @@ impl InboxStore {
                     input.suggested_action.as_str(),
                 ],
             )?;
+            let rowid = conn.last_insert_rowid();
             let tags_text = input.tags.join(" ");
             let folder_text = input.folder.as_deref().unwrap_or("");
             conn.execute(
-                "INSERT INTO inbox_threads_fts (thread_id, title, project, summary, tags, folder, messages_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
+                "INSERT INTO inbox_threads_fts (rowid, thread_id, title, project, summary, tags, folder, messages_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '')",
                 params![
+                    rowid,
                     id,
                     input.title,
                     input.project,
@@ -542,7 +548,32 @@ impl InboxStore {
                     folder_text,
                 ],
             )?;
-            load_thread_by_id(&conn, &id)?.ok_or_else(|| AgentError::InboxNotFound(id.clone()))
+            Ok(InboxThread {
+                id,
+                project: input.project,
+                title: input.title,
+                created_at: now,
+                updated_at: now,
+                last_activity_at: now,
+                status: input.status,
+                unread: true,
+                pinned: false,
+                starred: false,
+                archived: false,
+                snoozed_until: None,
+                model: input.model,
+                sandbox_profile: input.sandbox_profile,
+                tokens_used: 0,
+                estimated_cost_usd: 0.0,
+                budget_limit_usd: input.budget_limit_usd,
+                pr_number: None,
+                pr_state: None,
+                tags: input.tags,
+                folder: input.folder,
+                summary: input.summary,
+                suggested_action: input.suggested_action,
+                messages: Vec::new(),
+            })
         })();
         match tx_res {
             Ok(thread) => {
@@ -830,35 +861,21 @@ impl InboxStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<String>, AgentError> {
         let cutoff = now - Duration::days(inactive_days.max(0));
+        let cutoff_str = cutoff.to_rfc3339();
+        let now_str = now.to_rfc3339();
         let conn = self.lock_conn()?;
 
-        let mut stmt = conn.prepare(
-            "SELECT id, last_activity_at, pr_state
-             FROM inbox_threads
-             WHERE status != 'settled' AND archived = 0",
+        let mut stmt = conn.prepare_cached(
+            "UPDATE inbox_threads
+             SET status = 'settled', suggested_action = 'none', updated_at = ?1
+             WHERE status != 'settled'
+               AND archived = 0
+               AND (pr_state IN ('merged', 'closed') OR last_activity_at <= ?2)
+             RETURNING id",
         )?;
-        let candidates: Vec<(String, String, Option<String>)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        let settled_ids = stmt
+            .query_map(params![now_str, cutoff_str], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        let mut settled_ids = Vec::new();
-        for (id, last_act_str, pr_state_str) in candidates {
-            let pr_terminal = pr_state_str
-                .as_deref()
-                .and_then(PrState::from_db)
-                .is_some_and(PrState::is_terminal);
-            let inactive = parse_dt(&last_act_str) <= cutoff;
-            if pr_terminal || inactive {
-                conn.execute(
-                    "UPDATE inbox_threads
-                     SET status = 'settled', suggested_action = 'none', updated_at = ?1
-                     WHERE id = ?2",
-                    params![now.to_rfc3339(), id],
-                )?;
-                settled_ids.push(id);
-            }
-        }
         Ok(settled_ids)
     }
 
@@ -1019,7 +1036,7 @@ impl InboxStore {
                 }
                 BulkAction::Delete => {
                     conn.execute(
-                        "DELETE FROM inbox_threads_fts WHERE thread_id = ?1",
+                        "DELETE FROM inbox_threads_fts WHERE rowid = (SELECT rowid FROM inbox_threads WHERE id = ?1)",
                         params![id],
                     )?;
                     conn.execute("DELETE FROM inbox_threads WHERE id = ?1", params![id])?;
@@ -1385,29 +1402,49 @@ fn load_thread_by_id(conn: &Connection, id: &str) -> Result<Option<InboxThread>,
 }
 
 fn reindex_thread_fts(conn: &Connection, thread_id: &str) -> Result<(), AgentError> {
-    conn.execute(
-        "DELETE FROM inbox_threads_fts WHERE thread_id = ?1",
-        params![thread_id],
-    )?;
-    let Some(thread) = load_thread_by_id(conn, thread_id)? else {
+    let header: Option<(i64, String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT rowid, title, project, summary, tags_json, folder
+             FROM inbox_threads WHERE id = ?1",
+            params![thread_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((rowid, title, project, summary, tags_json, folder)) = header else {
         return Ok(());
     };
-    let tags_text = thread.tags.join(" ");
-    let folder_text = thread.folder.unwrap_or_default();
-    let messages_text = thread
-        .messages
-        .iter()
-        .map(|m| m.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let messages_text: String = conn.query_row(
+        "SELECT COALESCE(group_concat(content, char(10)), '')
+         FROM (SELECT content FROM inbox_messages WHERE thread_id = ?1 ORDER BY seq ASC)",
+        params![thread_id],
+        |r| r.get(0),
+    )?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let tags_text = tags.join(" ");
+    let folder_text = folder.unwrap_or_default();
+
     conn.execute(
-        "INSERT INTO inbox_threads_fts (thread_id, title, project, summary, tags, folder, messages_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "DELETE FROM inbox_threads_fts WHERE rowid = ?1",
+        params![rowid],
+    )?;
+    conn.execute(
+        "INSERT INTO inbox_threads_fts (rowid, thread_id, title, project, summary, tags, folder, messages_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            thread.id,
-            thread.title,
-            thread.project,
-            thread.summary,
+            rowid,
+            thread_id,
+            title,
+            project,
+            summary,
             tags_text,
             folder_text,
             messages_text,
