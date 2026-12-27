@@ -39,6 +39,9 @@ pub enum EngineCommand {
     KvSave(KvPersistRequest),
     KvLoad(KvPersistRequest),
     RunBenchmark(BenchRequest),
+    RunBenchmarkScript {
+        workspace_root: PathBuf,
+    },
     StreamChat {
         model: String,
         messages: Vec<ChatMessage>,
@@ -60,6 +63,7 @@ pub enum EngineEvent {
     ModelUnloaded(Result<(), String>),
     KvPersist(Result<KvPersistResponse, String>),
     BenchmarkDone(Result<BenchmarkResult, String>),
+    BenchmarkScriptDone(Result<String, String>),
     ChatToken {
         delta: String,
     },
@@ -347,6 +351,46 @@ async fn worker_loop(
                         emit(&tx_bg, &waker_bg, EngineEvent::BenchmarkDone(res));
                     });
                 }
+                EngineCommand::RunBenchmarkScript { workspace_root } => {
+                    let tx_bg = evt_tx.clone();
+                    let waker_bg = Arc::clone(&waker);
+                    tokio::spawn(async move {
+                        let script = workspace_root.join("scripts").join("run-benchmarks.ps1");
+                        let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+                        let out = tokio::process::Command::new(shell)
+                            .current_dir(&workspace_root)
+                            .args([
+                                "-NoProfile",
+                                "-ExecutionPolicy",
+                                "Bypass",
+                                "-File",
+                                &script.to_string_lossy(),
+                                "-Target",
+                                "sonic",
+                                "-ReuseLlamaBaseline",
+                            ])
+                            .output()
+                            .await;
+                        let result = match out {
+                            Ok(output) if output.status.success() => Ok(format!(
+                                "scripts/run-benchmarks.ps1 completed cleanly (exit 0, {} bytes output)",
+                                output.stdout.len()
+                            )),
+                            Ok(output) => {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                let tail = stderr.lines().last().unwrap_or("non-zero exit");
+                                Err(format!(
+                                    "scripts/run-benchmarks.ps1 exited with {:?}: {tail}",
+                                    output.status.code()
+                                ))
+                            }
+                            Err(err) => Err(format!(
+                                "failed to invoke scripts/run-benchmarks.ps1: {err}"
+                            )),
+                        };
+                        emit(&tx_bg, &waker_bg, EngineEvent::BenchmarkScriptDone(result));
+                    });
+                }
                 EngineCommand::StreamChat {
                     model,
                     messages,
@@ -496,7 +540,7 @@ pub fn to_ext_telemetry(
     }
 }
 
-/// Realistic RTX 4060 8 GB + Gemma 4 E4B Q4_K + MTP baseline snapshot used before a live server connects.
+/// Measured RTX 4060 8 GB + Gemma 4 E4B Q4_K + MTP snapshot from `docs/BENCHMARKS.md`.
 #[must_use]
 pub fn baseline_rtx4060_telemetry(
     tier_mode: MemoryTierMode,
@@ -508,27 +552,44 @@ pub fn baseline_rtx4060_telemetry(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0);
-    let (vram_mib, ram_mib, kv_vram, kv_ram, kv_nvme, nvme_gbps) = match tier_mode {
-        MemoryTierMode::GpuOnly => (5_420u64, 2_730u64, 192u32, 0u32, 0u32, 0.0),
-        MemoryTierMode::GpuRam => (4_680, 3_620, 144, 96, 0, 0.0),
-        MemoryTierMode::GpuNvme => (4_120, 2_730, 112, 0, 160, 4.18),
-        MemoryTierMode::Auto | MemoryTierMode::GpuRamNvme => (4_890, 3_410, 148, 84, 64, 3.85),
+    // Verified measured placement & speeds from docs/BENCHMARKS.md (Section 0 & 0.1)
+    let (weight_vram_mib, ram_mib, kv_vram, kv_ram, kv_nvme, nvme_gbps, base_decode) =
+        match tier_mode {
+            MemoryTierMode::GpuOnly => (5_042u64, 0u64, 192u32, 0u32, 0u32, 0.0, 53.35),
+            MemoryTierMode::Auto | MemoryTierMode::GpuRam => (2_837, 2_205, 160, 80, 0, 0.0, 58.62),
+            MemoryTierMode::GpuNvme => (2_837, 0, 128, 0, 160, 2.81, 53.51),
+            MemoryTierMode::GpuRamNvme => (2_837, 0, 148, 84, 64, 2.96, 56.08),
+        };
+    let kv_mib = match kv_dtype {
+        KVCacheDType::Fp8E4m3 => 70u64,
+        KVCacheDType::Q8_0 => 78,
+        KVCacheDType::F16 | KVCacheDType::Bf16 => 125,
     };
     let extra_mmproj = if mmproj_loaded { 946 } else { 0 };
     let extra_mtp = if mtp_loaded { 170 } else { 0 };
-    let decode = if mtp_loaded { 124.8 } else { 64.2 };
-    let mtp_speedup = if mtp_loaded { 2.09 } else { 1.0 };
-    let mtp_acc = if mtp_loaded { 0.714 } else { 0.0 };
+    let cuda_ctx_mib = 921u64; // CUDA runtime + cuBLAS + desktop baseline delta -> 4,944 MiB w/ MTP
+    let total_vram_mib = weight_vram_mib + kv_mib + extra_mmproj + extra_mtp + cuda_ctx_mib;
+
+    let non_mtp_decode = if kv_dtype == KVCacheDType::Fp8E4m3
+        && matches!(tier_mode, MemoryTierMode::Auto | MemoryTierMode::GpuRam)
+    {
+        59.46
+    } else {
+        base_decode
+    };
+    let decode = if mtp_loaded { 133.98 } else { non_mtp_decode };
+    let mtp_speedup = if mtp_loaded { 2.25 } else { 1.0 };
+    let mtp_acc = if mtp_loaded { 0.750 } else { 0.0 };
 
     TelemetrySnapshot {
         timestamp_us: ts,
-        vram_used_bytes: (vram_mib + extra_mmproj + extra_mtp) * 1024 * 1024,
+        vram_used_bytes: total_vram_mib * 1024 * 1024,
         vram_total_bytes: 8_188 * 1024 * 1024,
         ram_cache_bytes: ram_mib * 1024 * 1024,
         nvme_bytes_read: 64 * 4096 * 1024,
         nvme_read_ops: 1_240,
         nvme_bandwidth_gbps: nvme_gbps,
-        prefill_tok_per_sec: 5_940.0,
+        prefill_tok_per_sec: 5_848.3,
         decode_tok_per_sec: decode,
         mtp_acceptance_rate: mtp_acc,
         mtp_speedup,
@@ -539,7 +600,7 @@ pub fn baseline_rtx4060_telemetry(
         active_sequences: 2,
         cuda_graph_hits: 14_820,
         gpu_temp_c: 64,
-        gpu_util_pct: 91,
+        gpu_util_pct: 94,
         tier_mode,
         kv_dtype,
         model_loaded: true,
