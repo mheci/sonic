@@ -6,15 +6,19 @@
 //! - `sonic serve` runs the local-only background server (`127.0.0.1:11436`)
 //! - `sonic settings`, `sonic folders`, `sonic safety`, `sonic check`, `sonic doctor`, etc.
 
+pub mod acp;
 pub mod bench;
 pub mod commands;
 pub mod doctor;
+pub mod ops_commands;
+pub mod tui;
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use thiserror::Error;
 
+use crate::acp::{AcpConfig, run_acp_stdio};
 use crate::commands::{
     CheckOptions, ConfigCommand, LspCommand, ModelsCommand, ProjectsCommand, SandboxCommand,
     SandboxProfileArg, SessionsCommand, SkillsCommand, SwarmCommand, run_check_command,
@@ -22,6 +26,12 @@ use crate::commands::{
     run_models_command, run_projects_command, run_sandbox_command, run_sessions_command,
     run_skills_command, run_swarm_command,
 };
+use crate::ops_commands::{
+    AutotuneOptions, DebugCommand, McpCommand, MemoryCommand, ServiceCommand, SessionCommand,
+    run_autotune_command, run_debug_command, run_mcp_command, run_memory_command,
+    run_service_command, run_session_command, run_stats_command,
+};
+use crate::tui::{TuiOptions, run_tui};
 
 /// Unified error type returned by CLI subcommands.
 #[derive(Debug, Error)]
@@ -193,6 +203,82 @@ pub enum Command {
         #[command(subcommand)]
         command: SessionsCommand,
     },
+    /// Run the Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio.
+    Acp {
+        /// Default local model name used for new ACP sessions.
+        #[arg(long)]
+        model: Option<String>,
+        /// Loopback URL for local `sonic-server` (default: http://127.0.0.1:11435).
+        #[arg(long = "server-url")]
+        server_url: Option<String>,
+    },
+    /// Launch the interactive local Terminal UI / rich REPL with streaming tok/s & slash commands.
+    Tui {
+        /// Local model name to use in this TUI session.
+        #[arg(long)]
+        model: Option<String>,
+        /// Context window size in K tokens (e.g. 128) or total tokens (e.g. 131072).
+        #[arg(long)]
+        ctx: Option<u32>,
+        /// Enable model thinking / reasoning mode.
+        #[arg(long, conflicts_with = "no_thinking")]
+        thinking: bool,
+        /// Disable model thinking / reasoning mode (default).
+        #[arg(long = "no-thinking", conflicts_with = "thinking")]
+        no_thinking: bool,
+        /// Loopback URL for local `sonic-server` (default: http://127.0.0.1:11435).
+        #[arg(long = "server-url")]
+        server_url: Option<String>,
+    },
+    /// Probe, start, stop, or restart local loopback `sonic-server` and `sonic-agentd`.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// List, search, export, import, or delete local sessions in `~/.sonic/sessions.json`.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Manage local loopback HTTP and stdio MCP servers in `~/.sonic/config.toml`.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+    /// Inspect or edit guarded Hermes memory (`~/.sonic/MEMORY.md` and `~/.sonic/USER.md`).
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+    /// Show aggregate local usage, token counts, tool success rate, and tok/s statistics.
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect redacted config, canonical Sonic paths, built-in agents, or test secret redaction.
+    Debug {
+        #[command(subcommand)]
+        command: DebugCommand,
+    },
+    /// Inspect a local GGUF/Safetensors model + GPU and compute/apply optimal CUDA & sampling defaults.
+    Autotune {
+        /// Path to a local `.gguf` file or Safetensors model directory.
+        model_path: PathBuf,
+        /// Target context window in K tokens (e.g. 128) or total tokens (e.g. 131072).
+        #[arg(long)]
+        ctx: Option<u32>,
+        /// Include companion vision projector (`mmproj`) in VRAM budget.
+        #[arg(long)]
+        vision: bool,
+        /// Disable companion MTP-Tree speculative drafter even when present.
+        #[arg(long = "no-mtp")]
+        no_mtp: bool,
+        /// Write the recommended CUDA and sampling defaults into `~/.sonic/config.toml`.
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Executes `sonic desktop` synchronously on the main OS thread.
@@ -320,5 +406,64 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Command::Swarm { command } => run_swarm_command(command).await,
         Command::Lsp { command } => run_lsp_command(&workspace, command).await,
         Command::Sessions { command } => run_sessions_command(&workspace, cli.inbox_db, command),
+        Command::Acp { model, server_url } => {
+            let mut cfg = AcpConfig::new(workspace, cli.home);
+            if let Some(m) = model {
+                cfg.default_model = m;
+            }
+            if let Some(url) = server_url {
+                cfg.server_url = url;
+            }
+            run_acp_stdio(cfg).await
+        }
+        Command::Tui {
+            model,
+            ctx,
+            thinking,
+            no_thinking,
+            server_url,
+        } => {
+            let enable_thinking = if thinking {
+                Some(true)
+            } else if no_thinking {
+                Some(false)
+            } else {
+                None
+            };
+            run_tui(TuiOptions {
+                workspace,
+                home_dir: cli.home,
+                model,
+                ctx,
+                enable_thinking,
+                server_url,
+            })
+            .await
+        }
+        Command::Service { command } => run_service_command(&workspace, cli.home, command).await,
+        Command::Session { command } => run_session_command(&workspace, cli.home, command),
+        Command::Mcp { command } => run_mcp_command(&workspace, cli.home, command).await,
+        Command::Memory { command } => run_memory_command(cli.home, command),
+        Command::Stats { json } => run_stats_command(&workspace, cli.home, json),
+        Command::Debug { command } => run_debug_command(&workspace, cli.home, command),
+        Command::Autotune {
+            model_path,
+            ctx,
+            vision,
+            no_mtp,
+            apply,
+            json,
+        } => run_autotune_command(
+            &workspace,
+            cli.home,
+            AutotuneOptions {
+                model_path,
+                ctx,
+                vision,
+                no_mtp,
+                apply,
+                json_output: json,
+            },
+        ),
     }
 }

@@ -1310,6 +1310,8 @@ struct SharedEngineConfig {
     temperature: f32,
     #[serde(default)]
     enable_thinking: bool,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1356,6 +1358,8 @@ struct SharedSonicConfig {
     font_scale_pct: u16,
     #[serde(default = "default_installed_models")]
     installed_models: Vec<String>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, toml::Value>,
 }
 
 impl SharedSonicConfig {
@@ -1386,6 +1390,7 @@ impl SharedSonicConfig {
                 max_concurrent_streams: 4,
                 temperature: 0.0,
                 enable_thinking: false,
+                extra: std::collections::BTreeMap::new(),
             },
             sandbox: SharedSandboxPrefs {
                 default_profile: "Standard".to_owned(),
@@ -1421,6 +1426,7 @@ impl SharedSonicConfig {
             }],
             font_scale_pct: 100,
             installed_models: default_installed_models(),
+            extra: std::collections::BTreeMap::new(),
         }
     }
 }

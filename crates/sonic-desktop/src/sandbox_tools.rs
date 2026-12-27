@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 
 use crate::config::BlastRadiusConfig;
 use crate::harness::{ActivatedSkill, discover_real_skills};
+use crate::hermes_bridge::{HERMES_TOOL_CATALOG_PROMPT, HermesDesktopBridge, is_hermes_tool};
 use crate::inbox::{
     AttachmentKind, FilesystemAccessPreset, InboxState, InboxThread, ThreadNetworkPolicy,
     ThreadSandboxPolicy, TimelineEntry, TimelineEntryKind, TurnAttachment,
@@ -353,6 +354,7 @@ pub struct TurnPromptContext {
     pub discovered_instructions: Vec<(String, String)>,
     pub session_todos: Vec<TodoItem>,
     pub active_goal: Option<String>,
+    pub hermes_frozen_block: String,
 }
 
 /// Inspects a local file (image, video, audio, text/code, or binary) and prepares a
@@ -773,6 +775,10 @@ pub fn build_thread_chat_messages_with_context(
         sys.push_str(ctx.soul_prompt.trim());
         sys.push_str("\n\n---\n\n");
     }
+    if !ctx.hermes_frozen_block.trim().is_empty() {
+        sys.push_str(ctx.hermes_frozen_block.trim());
+        sys.push_str("\n\n---\n\n");
+    }
 
     let base_template = ctx
         .custom_system_prompt
@@ -822,7 +828,9 @@ pub fn build_thread_chat_messages_with_context(
         ctx.discovered_instructions.clone()
     };
     if !inst_list.is_empty() {
-        sys.push_str("\n\n# Discovered Repository & Directory Instructions (AGENTS.md / CLAUDE.md)\n");
+        sys.push_str(
+            "\n\n# Discovered Repository & Directory Instructions (AGENTS.md / CLAUDE.md)\n",
+        );
         for (path, body) in inst_list.iter().take(6) {
             sys.push_str(&format!("\n## {path}\n{body}\n"));
         }
@@ -1124,6 +1132,7 @@ pub fn build_system_prompt_with_template(
          24. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\
          25. browser_status: {{}} / browseros_run: {{\"code\": \"await page.goto('https://...'); return await page.ariaSnapshot()\"}} — inspects detected web browsers and runs Playwright scripts via BrowserOS MCP (browseros-neo).\n\
          26. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
+         {HERMES_TOOL_CATALOG_PROMPT}\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED or BLAST RADIUS BLOCKED, explain clearly which guardrail triggered so the user can review or adjust it in the header pill or Settings -> Safety & Limits.",
         if policy.block_secrets {
             "blocked"
@@ -1565,6 +1574,12 @@ pub async fn execute_sandboxed_tool_with_context(
     ctx: &ToolExecutionContext,
 ) -> ToolExecutionOutcome {
     let t0 = Instant::now();
+    if is_hermes_tool(&call.name) {
+        let mut bridge = HermesDesktopBridge::load_for_workspace(workspace_root, 128);
+        if let Some(outcome) = bridge.try_execute_tool(call) {
+            return outcome;
+        }
+    }
     match call.name.as_str() {
         "list_sessions" => return exec_list_sessions(call, workspace_root, ctx, t0),
         "read_session" => return exec_read_session(call, workspace_root, ctx, t0),

@@ -106,6 +106,10 @@ void run_matmul_smart(ManagedTensor* w,
                       cudaStream_t stream) {
     void* w_ptr = mem.get_gpu_ptr(w, stream);
     if (w->repacked && w->meta.dtype == DType::Q4_K) {
+        if (M == 1 && x_q8) {
+            kernels::matmul_repacked_q4_k_m1_v3(w_ptr, x_q8, y_f32, N, K, stream);
+            return;
+        }
         if (M <= 32 && x_q8) {
             kernels::matmul_repacked_q4_k_q8_1(w_ptr, x_q8, y_f32, false, M, N, K, stream);
             return;
@@ -117,7 +121,7 @@ void run_matmul_smart(ManagedTensor* w,
     }
     if (w->repacked && w->meta.dtype == DType::Q6_K) {
         if (M == 1 && x_q8) {
-            kernels::matmul_repacked_q6_k_q8_1_m1(w_ptr, x_q8, y_f32, N, K, 0.0f, stream);
+            kernels::matmul_repacked_q6_k_m1_v3(w_ptr, x_q8, y_f32, N, K, 0.0f, stream);
             return;
         }
         if (M > 1 && x_f16) {
@@ -464,7 +468,7 @@ Status GenericTransformerModel::forward(const ForwardRequest& req,
             if (embd_q8_ok && lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K &&
                 lw.wk->repacked && lw.wk->meta.dtype == DType::Q4_K &&
                 lw.wv->repacked && lw.wv->meta.dtype == DType::Q4_K) {
-                kernels::matmul_repacked_q4_k_qkv_m1(
+                kernels::matmul_repacked_q4_k_qkv_m1_v3(
                     lw.wq->gpu_ptr, q_dim, d_q_.as<float>(),
                     lw.wk->gpu_ptr, kv_dim, d_k_.as<float>(),
                     lw.wv->gpu_ptr, kv_dim, d_v_.as<float>(),
@@ -534,13 +538,23 @@ Status GenericTransformerModel::forward(const ForwardRequest& req,
                     d_norm_.as<float>(), 1, cfg_.n_embd, cfg_.rms_eps, 1.0f, stream);
             }
 
-            if (cfg_.use_geglu && embd_q8_ok && ff_q8_ok &&
+            if (embd_q8_ok && ff_q8_ok && cfg_.n_embd <= 32768 && (cfg_.n_ff % 32) == 0 &&
                 lw.ffn_gate->repacked && lw.ffn_gate->meta.dtype == DType::Q4_K &&
                 lw.ffn_up->repacked && lw.ffn_up->meta.dtype == DType::Q4_K) {
                 auto* q8_ffn_buf = fst.d_q8_ffn.as<kernels::BlockQ8_1>();
-                kernels::matmul_repacked_q4_k_gate_up_geglu_q8_1(
-                    lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr, q8_buf,
-                    d_ffn_gate_.as<float>(), q8_ffn_buf, 1, cfg_.n_ff, cfg_.n_embd, stream);
+                const bool down_uses_q8 = (lw.ffn_down->repacked ||
+                                           ((lw.ffn_down->meta.dtype == DType::Q4_K || lw.ffn_down->meta.dtype == DType::Q6_K) &&
+                                            (cfg_.n_ff % 256) == 0));
+                float* ffn_f32_out = down_uses_q8 ? nullptr : d_ffn_gate_.as<float>();
+                if (cfg_.use_geglu) {
+                    kernels::matmul_repacked_q4_k_gate_up_geglu_m1_v3(
+                        lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr, q8_buf,
+                        ffn_f32_out, q8_ffn_buf, cfg_.n_ff, cfg_.n_embd, stream);
+                } else {
+                    kernels::matmul_repacked_q4_k_gate_up_swiglu_m1_v3(
+                        lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr, q8_buf,
+                        ffn_f32_out, q8_ffn_buf, cfg_.n_ff, cfg_.n_embd, stream);
+                }
                 run_matmul_smart(lw.ffn_down, *mem_, d_ffn_gate_.as<float>(), q8_ffn_buf,
                                  nullptr, nullptr, d_proj_out_.as<float>(), 1, cfg_.n_embd, cfg_.n_ff, ws, stream);
             } else {
@@ -579,7 +593,7 @@ Status GenericTransformerModel::forward(const ForwardRequest& req,
         }
 
         if (use_fused_argmax && embd_q8_ok && w_output_->repacked && w_output_->meta.dtype == DType::Q6_K) {
-            kernels::matmul_repacked_q6_k_q8_1_m1_argmax(
+            kernels::matmul_repacked_q6_k_q8_1_m1_argmax_v3(
                 w_output_->gpu_ptr, q8_buf, fst.d_greedy_ids.as<int32_t>(),
                 fst.d_lm_argmax_scratch.data(), cfg_.n_vocab, cfg_.n_embd, stream);
         } else {

@@ -552,15 +552,8 @@ void flash_decoding_batched(const float* Q,         // [B, n_q_heads, head_dim]
                             float attn_scale,
                             cudaStream_t stream);
 
-// GPU Sampling (Greedy argmax or Temperature + Top-K + Top-P + Min-P)
-struct SampleParams {
-    float temperature = 0.0f;
-    int   top_k = 64;
-    float top_p = 0.95f;
-    float min_p = 0.05f;
-    float repeat_penalty = 1.0f;
-    uint64_t seed = 42;
-};
+// GPU Sampling (Greedy argmax or GPU-native Temperature + Top-K + Top-P + Min-P + Repeat/Presence/Frequency Penalties)
+using SampleParams = sonic::SamplingParams;
 
 int32_t sample_token_gpu(const float* d_logits,
                          int vocab_size,
@@ -788,6 +781,19 @@ bool flash_attention_verify_gqa(const float* Q,
                                 float* split_scratch = nullptr,
                                 int32_t* d_counters = nullptr);
 
+// Shared-KV Global FlashDecoding for MTP Drafter (B=1 zero-IDIV Marlin Q4_0 & B=2..8 Shared-KV Tensor Core!)
+// Reads 128K Global KV ONCE across all B branches (up to 8x less GDDR6 traffic on branch expansion!).
+bool flash_decoding_mtp_shared_kv_v3(const float* Q,
+                                     const PagedKVCache& kv,
+                                     int layer,
+                                     float* O,
+                                     float* split_scratch,
+                                     uint32_t* d_sem,
+                                     const int32_t* d_seq_len,
+                                     int B,
+                                     float attn_scale,
+                                     cudaStream_t stream);
+
 // Fused PLE proj RMSNorm + Add(ple_tok) + Transpose [M, L, d_ple] -> [L, M, d_ple]
 void ple_norm_combine_transpose(const float* ple_proj,
                                 const float* norm_w,
@@ -818,6 +824,14 @@ void matmul_repacked_q4_k_gate_up_geglu_m1_v3(const void* W_gate_repacked,
                                               BlockQ8_1* Y_q8,
                                               int N, int K,
                                               cudaStream_t stream);
+
+void matmul_repacked_q4_k_gate_up_swiglu_m1_v3(const void* W_gate_repacked,
+                                               const void* W_up_repacked,
+                                               const BlockQ8_1* X_q8,
+                                               float* Y_f32,
+                                               BlockQ8_1* Y_q8,
+                                               int N, int K,
+                                               cudaStream_t stream);
 
 void matmul_repacked_q4_k_qkv_m1_v3(const void* Wq_repacked, int Nq, float* Yq,
                                     const void* Wk_repacked, int Nk, float* Yk,

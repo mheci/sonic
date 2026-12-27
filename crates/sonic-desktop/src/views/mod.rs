@@ -8,6 +8,7 @@
 
 pub mod drawer;
 pub mod onboarding;
+pub mod opencode_views;
 pub mod panels;
 pub mod session;
 pub mod sidebar;
@@ -22,10 +23,10 @@ use rune::{
 use crate::config::SettingsSection;
 use crate::daemon_client::EngineLoadPhase;
 use crate::inbox::{FilesystemAccessPreset, ThreadNetworkPolicy};
-use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
+use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp, SplitPaneKind};
 use crate::theme::{
     SonicTokens, Tone, apply_floating_elevation, hairline_h, hairline_v, icon_btn, icons, keycap,
-    micro_badge, pill_button, project_badge, svg_icon,
+    micro_badge, pill_button, project_badge, status_dot, svg_icon,
 };
 
 /// Root Rune view rendering the pitch-obsidian edge-to-edge T3 Code workstation shell
@@ -108,11 +109,15 @@ pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
     if is_rtl {
         panes = panes.child(center_stage);
         if let Some(lr) = left_rail {
-            panes = panes.child(hairline_v(t)).child(lr);
+            panes = panes
+                .child(hairline_v(t).key("sonic-sidebar-divider"))
+                .child(lr);
         }
     } else {
         if let Some(lr) = left_rail {
-            panes = panes.child(lr).child(hairline_v(t));
+            panes = panes
+                .child(lr)
+                .child(hairline_v(t).key("sonic-sidebar-divider"));
         }
         panes = panes.child(center_stage);
     }
@@ -166,8 +171,24 @@ fn render_center_stage(
     let header = render_top_breadcrumb_header(s, t, leading_inset, trailing_inset);
 
     let main_body = match s.center_view {
-        CenterView::Session => session::render_session_view(s, t),
-        CenterView::Files => panels::render_worktrees_view(s, t),
+        CenterView::Session => {
+            let sess = session::render_session_view(s, t);
+            if let Some(split_kind) = s.split_pane {
+                row()
+                    .key("session-split-container")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .child(sess)
+                    .child(opencode_views::render_split_secondary_pane(
+                        s, t, split_kind,
+                    ))
+            } else {
+                sess
+            }
+        }
+        CenterView::Files => opencode_views::render_files_view(s, t),
         CenterView::History => panels::render_history_view(s, t),
         CenterView::Soul => panels::render_soul_view(s, t),
         CenterView::Skills => panels::render_skills_view(s, t),
@@ -176,13 +197,18 @@ fn render_center_stage(
         CenterView::Sandbox => panels::render_sandbox_view(s, t),
         CenterView::Terminal => panels::render_terminal_view(s, t),
         CenterView::Worktrees => panels::render_worktrees_view(s, t),
-        CenterView::Automations => panels::render_skills_view(s, t),
-        CenterView::Stats => panels::render_history_view(s, t),
+        CenterView::Automations => opencode_views::render_automations_view(s, t),
+        CenterView::Stats => opencode_views::render_stats_view(s, t),
         CenterView::Settings => panels::render_settings_view(s, t),
     };
 
     // Floating right inspector card sits cleanly alongside the session stage (matching reference)
     let stage_row = if s.drawer_open {
+        let diff_cmt_count = s
+            .inbox
+            .selected()
+            .map(|thr| thr.diff_comments.len())
+            .unwrap_or(0);
         let drawer_ver = (
             (
                 s.theme_mode,
@@ -205,12 +231,19 @@ fn render_center_stage(
                 s.config.engine.kv_quant,
                 s.harness.audit_log.entries().len(),
             ),
+            (
+                s.diff_comment_file.as_deref(),
+                s.diff_comment_line,
+                s.diff_comment_input.text.as_str(),
+                diff_cmt_count,
+            ),
         );
         let right_card = memo("sonic-right-drawer", drawer_ver, || {
             drawer::render_right_drawer(s, t)
         });
         if s.locale.is_rtl() {
             row()
+                .key("center-stage-row")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -218,6 +251,7 @@ fn render_center_stage(
                 .child(main_body)
         } else {
             row()
+                .key("center-stage-row")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -225,10 +259,15 @@ fn render_center_stage(
                 .child(right_card)
         }
     } else {
-        row().w_full().grow(1.0).min_h(0.0).child(main_body)
+        row()
+            .key("center-stage-row")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(main_body)
     };
 
-    col()
+    let mut center_col = col()
         .key("sonic-center-pane")
         .grow(1.0)
         .min_w(0.0)
@@ -236,8 +275,164 @@ fn render_center_stage(
         .min_h(0.0)
         .fill(t.panel)
         .child(header)
-        .child(hairline_h(t))
-        .child(stage_row)
+        .child(hairline_h(t).key("center-header-divider"));
+
+    if !s.open_tabs.is_empty() {
+        center_col = center_col
+            .child(render_open_session_tabs_bar(s, t))
+            .child(hairline_h(t).key("center-tabs-divider"));
+    }
+
+    center_col.child(stage_row)
+}
+
+/// Multi-tab open sessions bar + split-pane toggles at the top of the center stage.
+fn render_open_session_tabs_bar(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let mut tabs_row = row()
+        .key("center-tabs-list")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y();
+
+    for tid in &s.open_tabs {
+        let Some(thr) = s.inbox.threads.iter().find(|x| x.id == *tid) else {
+            continue;
+        };
+        let active =
+            s.center_view == CenterView::Session && !s.home_landing && s.inbox.selected_id == *tid;
+        let tid_sel = tid.clone();
+        let tid_close = tid.clone();
+        tabs_row = tabs_row.child(
+            row()
+                .key(format!("session-tab-{tid}"))
+                .max_w(210.0)
+                .pl(8.0)
+                .pr(4.0)
+                .py(4.0)
+                .gap(5.0)
+                .radius(7.0)
+                .continuous_corners()
+                .fill(if active {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    t.hairline_width,
+                    if active {
+                        t.accent.alpha(0.45)
+                    } else {
+                        t.border_subtle
+                    },
+                )
+                .hover(t.hover)
+                .center_y()
+                .child(
+                    row()
+                        .key(format!("session-tab-sel-{tid}"))
+                        .role("button")
+                        .label(format!("Switch to session {}", thr.title))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(5.0)
+                        .center_y()
+                        .on_press(move |app: &mut SonicLinuxApp| app.select_thread(&tid_sel))
+                        .child(status_dot(t, thr.status.tone(), 5.5))
+                        .child(
+                            text(thr.title.clone())
+                                .font(if active {
+                                    t.text_xs_bold()
+                                } else {
+                                    t.text_xs()
+                                })
+                                .color(if active { t.text } else { t.text_muted })
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("session-tab-close-{tid}"))
+                        .role("button")
+                        .label(format!("Close tab {}", thr.title))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .padding(2.0)
+                        .radius(4.0)
+                        .hover(t.hover)
+                        .on_press(move |app: &mut SonicLinuxApp| app.close_tab(&tid_close))
+                        .child(svg_icon(&icons::CLOSE, 10.5, t.text_faint)),
+                ),
+        );
+    }
+
+    tabs_row = tabs_row.child(icon_btn(
+        t,
+        "session-tab-new",
+        "Open new session tab",
+        &icons::PLUS,
+        false,
+        |app: &mut SonicLinuxApp| app.new_session(),
+    ));
+
+    let split_controls = row()
+        .key("center-tabs-split-controls")
+        .gap(4.0)
+        .shrink_by(0.0)
+        .center_y()
+        .child(
+            text("Split:")
+                .font(t.text_2xs())
+                .color(t.text_faint)
+                .nowrap(),
+        )
+        .child(pill_button(
+            t,
+            "tabs-split-files",
+            "Files",
+            s.split_pane == Some(SplitPaneKind::Files),
+            false,
+            |app: &mut SonicLinuxApp| {
+                app.set_center_view(CenterView::Session);
+                app.toggle_split_pane(SplitPaneKind::Files);
+            },
+        ))
+        .child(pill_button(
+            t,
+            "tabs-split-diff",
+            "Diff",
+            s.split_pane == Some(SplitPaneKind::Diff),
+            false,
+            |app: &mut SonicLinuxApp| {
+                app.set_center_view(CenterView::Session);
+                app.toggle_split_pane(SplitPaneKind::Diff);
+            },
+        ))
+        .child(pill_button(
+            t,
+            "tabs-split-terminal",
+            "PTY",
+            s.split_pane == Some(SplitPaneKind::Terminal),
+            false,
+            |app: &mut SonicLinuxApp| {
+                app.set_center_view(CenterView::Session);
+                app.toggle_split_pane(SplitPaneKind::Terminal);
+            },
+        ));
+
+    row()
+        .key("center-session-tabs")
+        .w_full()
+        .px(14.0)
+        .py(5.0)
+        .gap(10.0)
+        .fill(t.panel_subtle)
+        .justify_between()
+        .center_y()
+        .child(tabs_row)
+        .child(split_controls)
 }
 
 fn render_top_breadcrumb_header(
@@ -522,6 +717,21 @@ fn render_top_breadcrumb_header(
                     } else {
                         app.open_drawer_tab(DrawerTab::Diff);
                     }
+                },
+            )
+            .no_window_drag(),
+        )
+        .child(
+            icon_btn(
+                t,
+                "hdr-toggle-split",
+                "Toggle side-by-side split pane (Ctrl+Shift+S)",
+                &icons::UNIFIED,
+                s.split_pane.is_some(),
+                |app: &mut SonicLinuxApp| {
+                    let kind = app.split_pane.unwrap_or(SplitPaneKind::Files);
+                    app.set_center_view(CenterView::Session);
+                    app.toggle_split_pane(kind);
                 },
             )
             .no_window_drag(),

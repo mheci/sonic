@@ -31,8 +31,8 @@ use crate::opencode_parity::{
 };
 use crate::sandbox_tools::{
     ParsedToolCall, SessionSnapshot, ToolExecutionContext, ToolExecutionOutcome,
-    TurnBlastRadiusTracker, check_command_blast_radius, check_path_allowed,
-    execute_sandboxed_tool, execute_sandboxed_tool_with_context,
+    TurnBlastRadiusTracker, check_command_blast_radius, check_path_allowed, execute_sandboxed_tool,
+    execute_sandboxed_tool_with_context,
 };
 
 /// Default local `sonic-agentd` daemon endpoint.
@@ -1658,26 +1658,24 @@ async fn run_agentic_chat_turn(
     let session_todos = Arc::new(std::sync::Mutex::new(turn.initial_todos.clone()));
     let session_cwd = Arc::new(std::sync::Mutex::new(turn.workspace_root.clone()));
 
-    let emit_snapshot_if_modified = |collector: &TurnSnapshotCollector,
-                                     thread_id: &str,
-                                     timeline_len: usize,
-                                     label: &str| {
-        let entries: Vec<SnapshotFileEntry> = collector.into_entries();
-        if !entries.is_empty() {
-            let snap = TurnSnapshot {
-                id: format!("snap-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                thread_id: thread_id.to_owned(),
-                label: label.chars().take(64).collect(),
-                created_at: chrono::Utc::now(),
-                timeline_len,
-                files: entries,
-            };
-            let _ = evt_tx.send(DaemonEvent::TurnSnapshotCaptured {
-                snapshot: Box::new(snap),
-            });
-            waker();
-        }
-    };
+    let emit_snapshot_if_modified =
+        |collector: &TurnSnapshotCollector, thread_id: &str, timeline_len: usize, label: &str| {
+            let entries: Vec<SnapshotFileEntry> = collector.into_entries();
+            if !entries.is_empty() {
+                let snap = TurnSnapshot {
+                    id: format!("snap-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    thread_id: thread_id.to_owned(),
+                    label: label.chars().take(64).collect(),
+                    created_at: chrono::Utc::now(),
+                    timeline_len,
+                    files: entries,
+                };
+                let _ = evt_tx.send(DaemonEvent::TurnSnapshotCaptured {
+                    snapshot: Box::new(snap),
+                });
+                waker();
+            }
+        };
 
     for step in 0..=MAX_TOOL_STEPS {
         if turn.cancel.load(Ordering::SeqCst) {
@@ -1700,8 +1698,7 @@ async fn run_agentic_chat_turn(
         // Transient retry with exponential backoff (never retries Offline or Cancelled).
         let mut dispatch_result = Err(ChatDispatchError::Offline);
         for attempt in 0..=2u32 {
-            dispatch_result =
-                dispatch_streaming_chat_messages(client, &turn, evt_tx, waker).await;
+            dispatch_result = dispatch_streaming_chat_messages(client, &turn, evt_tx, waker).await;
             match &dispatch_result {
                 Ok(_) | Err(ChatDispatchError::Offline) => break,
                 Err(ChatDispatchError::Server(msg)) => {
@@ -1832,7 +1829,10 @@ async fn run_agentic_chat_turn(
                             thread_id: turn.thread_id.clone(),
                             phase: GenerationPhase::CallingTool,
                             partial_text: if calls.len() > 1 {
-                                format!("Running {} tools in parallel: {names_label}...", calls.len())
+                                format!(
+                                    "Running {} tools in parallel: {names_label}...",
+                                    calls.len()
+                                )
                             } else {
                                 format!("Running {names_label}...")
                             },
@@ -1882,13 +1882,7 @@ async fn run_agentic_chat_turn(
                         async move {
                             if call_c.name == "background_run" {
                                 return exec_background_run_tool(
-                                    &call_c,
-                                    &tid_c,
-                                    &policy_c,
-                                    &cwd_c,
-                                    &ctx_c,
-                                    tx_c,
-                                    wk_c,
+                                    &call_c, &tid_c, &policy_c, &cwd_c, &ctx_c, tx_c, wk_c,
                                 );
                             }
                             if call_c.name == "spawn_subagent" {
@@ -1968,9 +1962,7 @@ async fn run_agentic_chat_turn(
                         });
                     }
 
-                    if todos_changed
-                        && let Ok(g) = session_todos.lock()
-                    {
+                    if todos_changed && let Ok(g) = session_todos.lock() {
                         let _ = evt_tx.send(DaemonEvent::TodosUpdated {
                             thread_id: turn.thread_id.clone(),
                             todos: g.clone(),
@@ -2108,14 +2100,17 @@ fn exec_background_run_tool(
             };
         }
     };
-    let job = ctx
-        .background_jobs
-        .spawn_command(thread_id.to_owned(), command.clone(), cwd, move |done_job| {
+    let job = ctx.background_jobs.spawn_command(
+        thread_id.to_owned(),
+        command.clone(),
+        cwd,
+        move |done_job| {
             let _ = evt_tx.send(DaemonEvent::BackgroundJobFinished {
                 job: Box::new(done_job),
             });
             waker();
-        });
+        },
+    );
     ToolExecutionOutcome {
         tool_name: "background_run".to_owned(),
         target: job.id.clone(),
@@ -2424,10 +2419,7 @@ async fn probe_mcp_server(
         .send()
         .await
     {
-        Ok(resp) => (
-            true,
-            format!("Reachable (HTTP {})", resp.status().as_u16()),
-        ),
+        Ok(resp) => (true, format!("Reachable (HTTP {})", resp.status().as_u16())),
         Err(e) => (false, format!("Unreachable: {e}")),
     }
 }

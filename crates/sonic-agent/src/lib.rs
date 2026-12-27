@@ -4,6 +4,7 @@ pub mod agent;
 pub mod browser;
 pub mod context;
 pub mod error;
+pub mod hermes;
 pub mod inbox;
 pub mod mcp;
 pub mod memory;
@@ -31,6 +32,7 @@ pub use context::{
     ContextNode, TokenBudgetBreakdown, estimate_tokens,
 };
 pub use error::AgentError;
+pub use hermes::*;
 pub use inbox::{
     BulkAction, BulkActionReport, DEFAULT_AUTO_SETTLE_DAYS, InboxFilter, InboxQuery,
     InboxSearchHit, InboxSort, InboxStatus, InboxStore, InboxThread, NewInboxThread,

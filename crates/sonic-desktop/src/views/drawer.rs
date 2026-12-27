@@ -314,7 +314,7 @@ fn render_lineage_section(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .filter(|r| r.status == AgentRoleStatus::Running)
         .count();
 
-    let mut out = col().w_full().gap(4.0).child(
+    let mut out = col().key("drawer-body-lineage").w_full().gap(4.0).child(
         row()
             .w_full()
             .px(4.0)
@@ -433,7 +433,7 @@ fn render_drawer_sessions(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .filter(|thr| thr.id != current_id)
         .collect();
 
-    let mut out = col().w_full().gap(8.0).child(
+    let mut out = col().key("drawer-body-sessions").w_full().gap(8.0).child(
         row()
             .w_full()
             .justify_between()
@@ -619,8 +619,9 @@ fn render_drawer_sessions(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 }
 
 fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let mut out = col().w_full().gap(8.0).child(
+    let mut out = col().key("drawer-body-diff").w_full().gap(8.0).child(
         row()
+            .key("drawer-diff-commit-bar")
             .w_full()
             .gap(5.0)
             .center_y()
@@ -664,6 +665,13 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 |app: &mut SonicLinuxApp| app.refresh_git(),
             )),
     );
+    let queued_comments = s
+        .inbox
+        .selected()
+        .map(|thr| thr.diff_comments.clone())
+        .unwrap_or_default();
+
+    let mut active_diff_file = "crates/sonic-desktop/src/theme.rs".to_owned();
     if let Some(wt) = s.harness.worktrees.get(s.harness.selected_worktree_idx) {
         let split_rows = wt.split_rows_for(0);
         let file_path = wt
@@ -671,8 +679,10 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             .first()
             .map(|d| d.new_path.as_str())
             .unwrap_or("crates/sonic-desktop/src/theme.rs");
+        active_diff_file = file_path.to_owned();
 
         let mut diff_box = col()
+            .key("drawer-diff-box")
             .w_full()
             .radius(9.0)
             .continuous_corners()
@@ -684,33 +694,66 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     .px(10.0)
                     .py(6.0)
                     .gap(6.0)
+                    .justify_between()
                     .center_y()
                     .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_subtle)
-                    .child(svg_icon(&icons::CODE, 12.0, t.text_faint))
                     .child(
-                        text(file_path.to_owned())
-                            .font(t.mono_xs_bold())
-                            .color(t.text_muted)
-                            .truncate(),
+                        row()
+                            .gap(6.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .child(svg_icon(&icons::CODE, 12.0, t.text_faint))
+                            .child(
+                                text(file_path.to_owned())
+                                    .font(t.mono_xs_bold())
+                                    .color(t.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text("Click line to comment")
+                            .font(t.text_2xs())
+                            .color(t.text_faint)
+                            .nowrap(),
                     ),
             );
 
-        let mut lines_col = col().w_full().py(4.0);
-        for r in split_rows {
+        let mut lines_col = col().key("drawer-diff-lines").w_full().py(4.0);
+        for (row_idx, r) in split_rows.into_iter().enumerate() {
             if let Some(old_text) = &r.old_text
                 && r.kind == DiffLineKind::Removed
             {
+                let ln_num = r.old_line_no.unwrap_or(row_idx + 1);
                 let ln = r
                     .old_line_no
                     .map(|n| format!("{n:>3}"))
                     .unwrap_or_else(|| "   ".to_owned());
+                let fp_click = file_path.to_owned();
+                let is_target = s.diff_comment_file.as_deref() == Some(file_path)
+                    && s.diff_comment_line == ln_num;
                 lines_col = lines_col.child(
                     row()
+                        .key(format!("drawer-diff-del-{row_idx}"))
+                        .role("button")
+                        .label(format!("Comment on deleted line {ln_num}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
                         .w_full()
                         .px(8.0)
                         .py(2.0)
                         .gap(8.0)
-                        .fill(t.diff_del_bg)
+                        .fill(if is_target {
+                            t.accent_subtle
+                        } else {
+                            t.diff_del_bg
+                        })
+                        .hover(t.hover)
+                        .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                            app.diff_comment_file = Some(fp_click.clone());
+                            app.diff_comment_line = ln_num;
+                            tx.focus("drawer-diff-comment-input", false);
+                        })
                         .child(
                             text(ln)
                                 .font(t.mono_xs())
@@ -725,6 +768,7 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                 .font(t.mono_xs())
                                 .color(t.text)
                                 .grow(1.0)
+                                .selectable(true)
                                 .wrap(),
                         ),
                 );
@@ -735,21 +779,51 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     DiffLineKind::Context => (" ", Color::TRANSPARENT, t.text_faint, t.text_muted),
                     DiffLineKind::Removed => ("-", t.diff_del_bg, t.danger, t.text),
                 };
+                let ln_num = r.new_line_no.unwrap_or(row_idx + 1);
                 let ln = r
                     .new_line_no
                     .map(|n| format!("{n:>3}"))
                     .unwrap_or_else(|| "   ".to_owned());
+                let fp_click = file_path.to_owned();
+                let is_target = s.diff_comment_file.as_deref() == Some(file_path)
+                    && s.diff_comment_line == ln_num;
+                let has_cmt = queued_comments
+                    .iter()
+                    .any(|c| c.file == file_path && c.line == ln_num);
                 lines_col = lines_col.child(
                     row()
+                        .key(format!("drawer-diff-new-{row_idx}"))
+                        .role("button")
+                        .label(format!("Comment on line {ln_num}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
                         .w_full()
                         .px(8.0)
                         .py(2.0)
                         .gap(8.0)
-                        .fill(bg)
+                        .fill(if is_target {
+                            t.accent_subtle
+                        } else if has_cmt {
+                            t.warning_subtle
+                        } else {
+                            bg
+                        })
+                        .hover(t.hover)
+                        .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                            app.diff_comment_file = Some(fp_click.clone());
+                            app.diff_comment_line = ln_num;
+                            tx.focus("drawer-diff-comment-input", false);
+                        })
                         .child(
                             text(ln)
                                 .font(t.mono_xs())
-                                .color(t.text_faint)
+                                .color(if is_target {
+                                    t.accent
+                                } else if has_cmt {
+                                    t.warning
+                                } else {
+                                    t.text_faint
+                                })
                                 .w(22.0)
                                 .align(Align::End)
                                 .nowrap(),
@@ -765,6 +839,7 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                 .font(t.mono_xs())
                                 .color(text_fg)
                                 .grow(1.0)
+                                .selectable(true)
                                 .wrap(),
                         ),
                 );
@@ -773,7 +848,185 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         diff_box = diff_box.child(lines_col);
         out = out.child(diff_box);
     }
-    out
+
+    // GitHub-style inline diff line comment input + queued review comments composer handoff
+    let target_file = s.diff_comment_file.clone().unwrap_or(active_diff_file);
+    let target_line = s.diff_comment_line.max(1);
+    let tf_submit = target_file.clone();
+    let tf_btn = target_file.clone();
+
+    let mut review_card = col()
+        .key("drawer-diff-comment-box")
+        .w_full()
+        .padding(9.0)
+        .gap(7.0)
+        .radius(9.0)
+        .continuous_corners()
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_strong)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(5.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .child(svg_icon(&icons::EDIT, 12.0, t.accent))
+                        .child(
+                            text(format!("{target_file}:{target_line}"))
+                                .font(t.mono_xs_bold())
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(3.0)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            "drawer-diff-line-dec",
+                            "-",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.diff_comment_line =
+                                    app.diff_comment_line.saturating_sub(1).max(1);
+                            },
+                        ))
+                        .child(pill_button(
+                            t,
+                            "drawer-diff-line-inc",
+                            "+",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.diff_comment_line =
+                                    app.diff_comment_line.saturating_add(1).max(1);
+                            },
+                        )),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(t.composer_bg)
+                        .border(t.hairline_width, t.border_strong)
+                        .child(
+                            text_input(&s.diff_comment_input, t.text_xs())
+                                .key("drawer-diff-comment-input")
+                                .label("Inline diff review comment")
+                                .w_full()
+                                .fill(Color::TRANSPARENT)
+                                .color(t.text)
+                                .placeholder("Add inline review comment...", t.text_faint)
+                                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                    &mut app.diff_comment_input
+                                }))
+                                .on_submit(move |app: &mut SonicLinuxApp, _tx| {
+                                    let ln = app.diff_comment_line.max(1);
+                                    app.add_diff_line_comment(&tf_submit, ln);
+                                }),
+                        ),
+                )
+                .child(pill_button(
+                    t,
+                    "drawer-diff-add-cmt-btn",
+                    "Comment",
+                    false,
+                    false,
+                    move |app: &mut SonicLinuxApp| {
+                        let ln = app.diff_comment_line.max(1);
+                        app.add_diff_line_comment(&tf_btn, ln);
+                    },
+                )),
+        );
+
+    if !queued_comments.is_empty() {
+        let mut cmt_list = col().key("drawer-diff-cmt-list").w_full().gap(4.0);
+        for (cidx, c) in queued_comments.iter().enumerate() {
+            cmt_list = cmt_list.child(
+                row()
+                    .key(format!("drawer-diff-cmt-{}", c.id))
+                    .w_full()
+                    .px(7.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .fill(t.code_bg)
+                    .border(t.hairline_width, t.warning.alpha(0.35))
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(format!("{}:{}", c.file, c.line))
+                                    .font(t.mono_xs_bold())
+                                    .color(t.warning)
+                                    .truncate(),
+                            )
+                            .child(text(c.body.clone()).font(t.text_xs()).color(t.text).wrap()),
+                    )
+                    .child(
+                        row()
+                            .key(format!("drawer-diff-cmt-rm-{cidx}"))
+                            .role("button")
+                            .label("Remove review comment")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .padding(3.0)
+                            .radius(4.0)
+                            .hover(t.hover)
+                            .on_press(move |app: &mut SonicLinuxApp| {
+                                if let Some(thr) = app.inbox.selected_mut()
+                                    && cidx < thr.diff_comments.len()
+                                {
+                                    thr.diff_comments.remove(cidx);
+                                }
+                                app.persist_sessions();
+                            })
+                            .child(svg_icon(&icons::CLOSE, 11.0, t.text_faint)),
+                    ),
+            );
+        }
+        review_card = review_card.child(cmt_list).child(
+            row()
+                .key("drawer-diff-send-cmts-row")
+                .w_full()
+                .justify_end()
+                .child(pill_button(
+                    t,
+                    "drawer-diff-send-cmts-btn",
+                    format!(
+                        "Send Review Comments to Composer ({})",
+                        queued_comments.len()
+                    ),
+                    false,
+                    true,
+                    |app: &mut SonicLinuxApp| app.send_diff_comments_to_composer(),
+                )),
+        );
+    }
+
+    out.child(review_card)
 }
 
 fn render_drawer_terminal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
@@ -798,6 +1051,7 @@ fn render_drawer_terminal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     }
 
     col()
+        .key("drawer-body-terminal")
         .w_full()
         .gap(8.0)
         .child(
@@ -866,49 +1120,53 @@ fn render_drawer_terminal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
 fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let open = s.harness.open_diagnostic_count();
-    let mut out = col().w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .justify_between()
-            .center_y()
-            .child(
-                text(format!(
-                    "{} LSPs · {} Checkers",
-                    s.harness.lsp_servers.len(),
-                    s.harness.checkers.len()
-                ))
-                .font(t.text_xs_bold())
-                .color(t.text),
-            )
-            .child(
-                row()
-                    .gap(4.0)
-                    .center_y()
-                    .child(pill_button(
-                        t,
-                        "drawer-run-checks",
-                        if s.checks_running {
-                            "Running..."
-                        } else {
-                            "Run checks"
-                        },
-                        false,
-                        false,
-                        |app: &mut SonicLinuxApp| app.run_workspace_checks(),
+    let mut out = col()
+        .key("drawer-body-diagnostics")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} LSPs · {} Checkers",
+                        s.harness.lsp_servers.len(),
+                        s.harness.checkers.len()
                     ))
-                    .child(pill_button(
-                        t,
-                        "drawer-fix-all",
-                        format!("Fix ({open})"),
-                        false,
-                        open > 0,
-                        |app: &mut SonicLinuxApp| {
-                            let n = app.harness.fix_all_diagnostics();
-                            app.last_notice = Some(format!("Fixed {n} diagnostics"));
-                        },
-                    )),
-            ),
-    );
+                    .font(t.text_xs_bold())
+                    .color(t.text),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            "drawer-run-checks",
+                            if s.checks_running {
+                                "Running..."
+                            } else {
+                                "Run checks"
+                            },
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| app.run_workspace_checks(),
+                        ))
+                        .child(pill_button(
+                            t,
+                            "drawer-fix-all",
+                            format!("Fix ({open})"),
+                            false,
+                            open > 0,
+                            |app: &mut SonicLinuxApp| {
+                                let n = app.harness.fix_all_diagnostics();
+                                app.last_notice = Some(format!("Fixed {n} diagnostics"));
+                            },
+                        )),
+                ),
+        );
 
     for d in &s.harness.diagnostics {
         let tone = if d.fixed {
@@ -953,7 +1211,7 @@ fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 }
 
 fn render_drawer_skills(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let mut out = col().w_full().gap(6.0).child(
+    let mut out = col().key("drawer-body-skills").w_full().gap(6.0).child(
         row()
             .w_full()
             .justify_between()
@@ -1057,7 +1315,7 @@ fn render_drawer_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let caps = s.active_capabilities();
     let chain_ok = s.harness.audit_log.verify_chain();
 
-    let mut out = col().w_full().gap(8.0).child(
+    let mut out = col().key("drawer-body-sandbox").w_full().gap(8.0).child(
         col()
             .w_full()
             .padding(9.0)

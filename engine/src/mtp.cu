@@ -940,11 +940,16 @@ void Gemma4MtpDrafter::run_draft_steps_body(const ManagedTensor* target_tok_embd
                     1, n_heads_, hd, hd, eps_, fbase, stream);
             }
 
-            // Single-launch GQA-2 shared assistant attention
-            kernels::mtp_flash_decoding_l2(d_q_.as<float>(), target_kv, kv_layer,
-                                           d_attn_out_.as<float>(), d_split_kv_.as<float>(),
-                                           d_gqa_sem,
-                                           target_kv.d_seq_len(), 1, 1.0f, stream);
+            // Single-launch GQA-2 shared assistant attention (zero-IDIV Marlin Q4_0 on Global 128K!)
+            if (!kernels::flash_decoding_mtp_shared_kv_v3(
+                    d_q_.as<float>(), target_kv, kv_layer,
+                    d_attn_out_.as<float>(), d_split_kv_.as<float>(),
+                    d_gqa_sem, target_kv.d_seq_len(), 1, 1.0f, stream)) {
+                kernels::mtp_flash_decoding_l2(d_q_.as<float>(), target_kv, kv_layer,
+                                               d_attn_out_.as<float>(), d_split_kv_.as<float>(),
+                                               d_gqa_sem,
+                                               target_kv.d_seq_len(), 1, 1.0f, stream);
+            }
 
             if (use_q8_layers_ && d_assist_ == 256) {
                 kernels::matmul_q8_g32_postnorm_res_add256_m1(
@@ -1180,12 +1185,17 @@ void Gemma4MtpDrafter::run_branch_steps_body(const ManagedTensor* target_tok_emb
                 is_swa ? nullptr : w_rope_freqs_.as<float>(),
                 B, n_heads_, hd, hd, eps_, fbase, stream);
 
-            // Single-launch batched GQA-2 attention across ALL B branches (replaces 2*B launches!)
-            kernels::mtp_flash_decoding_l2(
-                d_br_q_.as<float>(), target_kv, kv_layer,
-                d_br_attn_out_.as<float>(), d_split_kv_.as<float>(),
-                d_attn_sem_.as<uint32_t>(),
-                target_kv.d_seq_len(), B, 1.0f, stream);
+            // Single-launch Shared-KV Multi-Branch Tensor Core attention on Global 128K (reads KV ONCE for ALL B branches!)
+            if (!kernels::flash_decoding_mtp_shared_kv_v3(
+                    d_br_q_.as<float>(), target_kv, kv_layer,
+                    d_br_attn_out_.as<float>(), d_split_kv_.as<float>(),
+                    d_attn_sem_.as<uint32_t>(), target_kv.d_seq_len(), B, 1.0f, stream)) {
+                kernels::mtp_flash_decoding_l2(
+                    d_br_q_.as<float>(), target_kv, kv_layer,
+                    d_br_attn_out_.as<float>(), d_split_kv_.as<float>(),
+                    d_attn_sem_.as<uint32_t>(),
+                    target_kv.d_seq_len(), B, 1.0f, stream);
+            }
 
             if (use_q8_layers_) {
                 kernels::matmul_q8_g32_batched_anyk(

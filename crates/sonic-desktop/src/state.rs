@@ -24,6 +24,7 @@ use crate::daemon_client::{
     LocalRuntimeStatus, PendingChatTurn, SendChatCommand,
 };
 use crate::harness::{EffectiveCapabilities, HarnessState};
+use crate::hermes_bridge::HermesDesktopBridge;
 use crate::inbox::{
     FilesystemAccessPreset, InboxFilter, InboxSort, InboxState, SandboxProfile, SnoozePreset,
     ThreadDirectoryRule, ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry,
@@ -436,6 +437,7 @@ pub struct SonicLinuxApp {
     pub subagents_expanded: bool,
     pub config: SonicConfig,
     pub soul: SoulDocument,
+    pub hermes: HermesDesktopBridge,
     pub soul_scope: SoulScope,
     pub soul_editor: TextEdit,
     pub system_prompt_editor: TextEdit,
@@ -488,6 +490,8 @@ impl SonicLinuxApp {
         let harness = HarnessState::initialize(&workspace_root);
         let config = SonicConfig::seeded(&workspace_root);
         let soul = SoulDocument::in_memory(&workspace_root);
+        let hermes =
+            HermesDesktopBridge::in_memory(&workspace_root, config.engine.context_window_k);
         let soul_editor = TextEdit::new(&soul.global_content);
         let system_prompt_editor = TextEdit::new(config.effective_system_prompt());
         let default_thread_policy = ThreadSandboxPolicy::default();
@@ -556,6 +560,7 @@ impl SonicLinuxApp {
             subagents_expanded: true,
             config,
             soul,
+            hermes,
             soul_scope: SoulScope::Global,
             soul_editor,
             system_prompt_editor,
@@ -633,6 +638,8 @@ impl SonicLinuxApp {
         app.fts_index = SessionFtsIndex::open(&fts_path).ok();
         app.sync_fts_index();
         app.soul = SoulDocument::load_for_workspace(&ws);
+        app.hermes =
+            HermesDesktopBridge::load_for_workspace(&ws, app.config.engine.context_window_k);
         app.soul_editor = TextEdit::new(&app.soul.global_content);
         app.system_prompt_editor = TextEdit::new(app.config.effective_system_prompt());
         app.harness = HarnessState::initialize_live(&ws);
@@ -1087,7 +1094,8 @@ impl SonicLinuxApp {
                     question, answer, ..
                 } => {
                     self.btw_banner = Some((question, answer));
-                    self.last_notice = Some("Side question (/btw) answered without mutating session.".to_owned());
+                    self.last_notice =
+                        Some("Side question (/btw) answered without mutating session.".to_owned());
                 }
                 DaemonEvent::ThreadCompacted { thread_id, summary } => {
                     if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -1110,15 +1118,11 @@ impl SonicLinuxApp {
                         thr.updated_at = Utc::now();
                     }
                     self.persist_sessions();
-                    self.last_notice = Some("Background LLM context compaction completed.".to_owned());
+                    self.last_notice =
+                        Some("Background LLM context compaction completed.".to_owned());
                 }
                 DaemonEvent::McpServerTested { name, ok, detail } => {
-                    if let Some(srv) = self
-                        .config
-                        .mcp_servers
-                        .iter_mut()
-                        .find(|m| m.name == name)
-                    {
+                    if let Some(srv) = self.config.mcp_servers.iter_mut().find(|m| m.name == name) {
                         srv.last_status = if ok {
                             format!("OK · {detail}")
                         } else {
@@ -3187,7 +3191,8 @@ impl SonicLinuxApp {
             "/btw" => {
                 let q = prompt.strip_prefix("/btw").unwrap_or("").trim().to_owned();
                 if q.is_empty() {
-                    self.last_notice = Some("Usage: /btw <side question about this session>".to_owned());
+                    self.last_notice =
+                        Some("Usage: /btw <side question about this session>".to_owned());
                 } else {
                     self.send_btw_question(q);
                 }
@@ -3496,6 +3501,8 @@ impl SonicLinuxApp {
                 )
             })
             .unwrap_or_else(|| (String::new(), Vec::new(), None, tool_root.clone()));
+        self.hermes.observe_user_prompt(&prompt);
+        let hermes_frozen_block = self.hermes.frozen_system_prompt_block();
         let discovered_instructions = discover_directory_instructions(&tool_root, &active_cwd);
         let turn_ctx = TurnPromptContext {
             soul_prompt,
@@ -3518,6 +3525,7 @@ impl SonicLinuxApp {
             discovered_instructions,
             session_todos: active_todos.clone(),
             active_goal,
+            hermes_frozen_block,
         };
 
         let (thread_id, messages, policy, generate_title, needs_mmproj, snapshot_timeline_len) = {
@@ -4351,19 +4359,21 @@ impl SonicLinuxApp {
             return;
         };
         let Some(snap) = thr.snapshots.pop() else {
-            self.last_notice = Some("No workspace snapshots captured in this session yet.".to_owned());
+            self.last_notice =
+                Some("No workspace snapshots captured in this session yet.".to_owned());
             return;
         };
         match apply_snapshot_revert(&snap) {
             Ok((post_files, report)) => {
                 let cutoff = snap.timeline_len.min(thr.timeline.len());
                 let removed: Vec<TimelineEntry> = thr.timeline.drain(cutoff..).collect();
-                thr.unrevert_stack.push(crate::opencode_parity::UnrevertBundle {
-                    snapshot_id: snap.id.clone(),
-                    label: snap.label.clone(),
-                    post_files,
-                    removed_entries: removed,
-                });
+                thr.unrevert_stack
+                    .push(crate::opencode_parity::UnrevertBundle {
+                        snapshot_id: snap.id.clone(),
+                        label: snap.label.clone(),
+                        post_files,
+                        removed_entries: removed,
+                    });
                 thr.updated_at = Utc::now();
                 self.last_notice = Some(report.summary);
                 self.persist_sessions();
@@ -4493,8 +4503,10 @@ impl SonicLinuxApp {
                 let out = dir.join(format!("{}.sonic.json", thr.id));
                 match std::fs::write(&out, json) {
                     Ok(()) => {
-                        self.last_notice =
-                            Some(format!("Exported lossless JSON session to {}", out.display()));
+                        self.last_notice = Some(format!(
+                            "Exported lossless JSON session to {}",
+                            out.display()
+                        ));
                     }
                     Err(err) => {
                         self.last_notice = Some(format!("Export write failed: {err}"));
@@ -4534,10 +4546,7 @@ impl SonicLinuxApp {
             .join("tmp")
             .join("clipboard");
         let _ = std::fs::create_dir_all(&out_dir);
-        let dst = out_dir.join(format!(
-            "clip-{}.png",
-            Utc::now().format("%Y%m%d-%H%M%S")
-        ));
+        let dst = out_dir.join(format!("clip-{}.png", Utc::now().format("%Y%m%d-%H%M%S")));
         #[cfg(windows)]
         let ok = {
             use std::os::windows::process::CommandExt;
@@ -4546,7 +4555,13 @@ impl SonicLinuxApp {
                 dst.display().to_string().replace('\'', "''")
             );
             std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &ps_script])
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    &ps_script,
+                ])
                 .creation_flags(0x0800_0000)
                 .status()
                 .map(|s| s.success())
@@ -4636,8 +4651,9 @@ impl SonicLinuxApp {
             if self.composer.text.trim().is_empty() {
                 self.composer = TextEdit::new("Transcribe and follow the voice note attached.");
             }
-            self.last_notice =
-                Some("Captured local voice WAV and attached to composer for Gemma 4 Audio.".to_owned());
+            self.last_notice = Some(
+                "Captured local voice WAV and attached to composer for Gemma 4 Audio.".to_owned(),
+            );
         } else {
             let _ = std::fs::remove_file(&dst);
             self.last_notice = Some(
@@ -4678,7 +4694,8 @@ impl SonicLinuxApp {
         let name = self.mcp_name_input.text.trim().to_owned();
         let endpoint = self.mcp_endpoint_input.text.trim().to_owned();
         if name.is_empty() || endpoint.is_empty() {
-            self.last_notice = Some("Provide both an MCP server name and endpoint/command.".to_owned());
+            self.last_notice =
+                Some("Provide both an MCP server name and endpoint/command.".to_owned());
             return;
         }
         let transport = if self.mcp_transport_stdio {
@@ -4709,7 +4726,13 @@ impl SonicLinuxApp {
     }
 
     pub fn test_mcp_server(&mut self, name: &str) {
-        let Some(srv) = self.config.mcp_servers.iter().find(|m| m.name == name).cloned() else {
+        let Some(srv) = self
+            .config
+            .mcp_servers
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+        else {
             return;
         };
         if let Some(ref bridge) = self.bridge {

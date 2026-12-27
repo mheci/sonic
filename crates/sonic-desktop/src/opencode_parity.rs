@@ -236,8 +236,7 @@ fn parse_repaired_tool_payload(inner: &str, raw: &str) -> Option<ParsedToolCall>
     {
         Some(Value::String(encoded)) => {
             let fixed = repair_json_str(encoded);
-            serde_json::from_str::<Value>(&fixed)
-                .unwrap_or_else(|_| Value::String(encoded.clone()))
+            serde_json::from_str::<Value>(&fixed).unwrap_or_else(|_| Value::String(encoded.clone()))
         }
         Some(v) => v.clone(),
         None => Value::Object(serde_json::Map::new()),
@@ -265,9 +264,10 @@ pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
             None => (after.len(), "<tool_call>".len() + after.len()),
         };
         let inner = after[..end_rel].trim();
-        if let Some(parsed) =
-            parse_repaired_tool_payload(inner, &response[start..start + "<tool_call>".len() + end_rel])
-        {
+        if let Some(parsed) = parse_repaired_tool_payload(
+            inner,
+            &response[start..start + "<tool_call>".len() + end_rel],
+        ) {
             found.push((start, parsed));
         }
         cursor = start + advance.max(1);
@@ -530,12 +530,11 @@ struct PatchHunk {
 /// Parses OpenCode/Codex `*** Begin Patch` patches or standard unified diffs (`--- a/` / `+++ b/`).
 fn parse_patch_ops(patch_text: &str) -> Result<Vec<PatchOp>, String> {
     let lines: Vec<&str> = patch_text.lines().collect();
-    if lines
-        .iter()
-        .any(|l| l.trim_start().starts_with("*** Update File:")
+    if lines.iter().any(|l| {
+        l.trim_start().starts_with("*** Update File:")
             || l.trim_start().starts_with("*** Add File:")
-            || l.trim_start().starts_with("*** Delete File:"))
-    {
+            || l.trim_start().starts_with("*** Delete File:")
+    }) {
         return parse_opencode_patch(&lines);
     }
     if lines.iter().any(|l| l.starts_with("--- ")) && lines.iter().any(|l| l.starts_with("+++ ")) {
@@ -924,8 +923,8 @@ pub fn discover_directory_instructions(
         dirs_to_check.push(home.join(".claude"));
     }
 
-    let root_canon = std::fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root_canon =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let active_canon =
         std::fs::canonicalize(active_dir).unwrap_or_else(|_| active_dir.to_path_buf());
 
@@ -1571,9 +1570,9 @@ pub fn run_codemode_script(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed to invoke `bun` (use runtime=\"rhai\" for built-in execution): {e}"))?;
+        let out = cmd.output().map_err(|e| {
+            format!("Failed to invoke `bun` (use runtime=\"rhai\" for built-in execution): {e}")
+        })?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
@@ -1675,17 +1674,21 @@ pub async fn run_sandboxed_web_search(
     }
     let mut out = format!("Web search results for `{q}`:\n");
     for (idx, (title, href, snippet)) in results.into_iter().enumerate() {
-        out.push_str(&format!("{}. {} — {}\n   {}\n", idx + 1, title, href, snippet));
+        out.push_str(&format!(
+            "{}. {} — {}\n   {}\n",
+            idx + 1,
+            title,
+            href,
+            snippet
+        ));
     }
     Ok(out)
 }
 
 fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, String)> {
     let mut results = Vec::new();
-    let title_re = regex::Regex::new(
-        r#"(?s)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#,
-    )
-    .ok();
+    let title_re =
+        regex::Regex::new(r#"(?s)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).ok();
     let snippet_re = regex::Regex::new(
         r#"(?s)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>|<div[^>]*class="result__snippet"[^>]*>(.*?)</div>"#,
     )
@@ -1976,16 +1979,18 @@ pub fn compute_sonic_stats(threads: &[InboxThread]) -> SonicStatsReport {
 
     let mut models: Vec<ModelStatsRow> = by_model
         .into_iter()
-        .map(|(model, (sessions, tokens, sp_sum, sp_cnt))| ModelStatsRow {
-            model,
-            sessions,
-            total_tokens: tokens,
-            avg_tok_per_sec: if sp_cnt > 0 {
-                sp_sum / sp_cnt as f64
-            } else {
-                0.0
+        .map(
+            |(model, (sessions, tokens, sp_sum, sp_cnt))| ModelStatsRow {
+                model,
+                sessions,
+                total_tokens: tokens,
+                avg_tok_per_sec: if sp_cnt > 0 {
+                    sp_sum / sp_cnt as f64
+                } else {
+                    0.0
+                },
             },
-        })
+        )
         .collect();
     models.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
 
@@ -2208,8 +2213,12 @@ mod tests {
 
     #[test]
     fn codemode_rhai_executes_safely_and_captures_output() {
-        let out = run_codemode_script("rhai", "let s = 0; for i in 1..=10 { s += i; } print(s); s * 2", Path::new("."))
-            .expect("rhai ok");
+        let out = run_codemode_script(
+            "rhai",
+            "let s = 0; for i in 1..=10 { s += i; } print(s); s * 2",
+            Path::new("."),
+        )
+        .expect("rhai ok");
         assert!(out.contains("55"));
         assert!(out.contains("=> 110"));
     }

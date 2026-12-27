@@ -2232,6 +2232,461 @@ int main() try {
         }
     }
 
+    // Test GPU-native Sampling (greedy, repeat/presence/frequency penalties, top_k/min_p/top_p, overflow fallback, speed)
+    {
+        std::printf("[TEST] GPU-native Sampling (greedy, penalties, top_k/min_p/top_p, overflow, 262K latency)...\n");
+        constexpr int V = 262144;
+        std::vector<float> h_logits(V, -20.0f);
+        h_logits[100] = 10.0f;  // top-1 raw
+        h_logits[200] = 9.0f;   // top-2 raw
+        h_logits[300] = 8.5f;   // top-3 raw
+        h_logits[400] = 6.0f;   // below min_p=0.1 at T=1.0 (exp(-4)=0.018 < 0.1)
+        h_logits[500] = 5.0f;
+        sonic::CudaBuffer d_logits(static_cast<size_t>(V) * sizeof(float));
+        sonic::CudaBuffer d_sc(8192);
+        SONIC_CUDA_CHECK(cudaMemcpy(d_logits.data(), h_logits.data(), d_logits.size(), cudaMemcpyHostToDevice));
+
+        // 1. Pure greedy argmax
+        sonic::SamplingParams sp_greedy{};
+        sp_greedy.temperature = 0.0f;
+        EXPECT_TRUE(sp_greedy.is_pure_greedy(), "SamplingParams::is_pure_greedy()");
+        EXPECT_TRUE(sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_greedy, {},
+                                                     d_sc.data(), d_sc.size(), nullptr) == 100,
+                    "GPU pure greedy selects 100");
+
+        // 2. Repeat penalty on token 100 -> 10.0 / 1.5 = 6.67 < 9.0 -> selects 200!
+        sonic::SamplingParams sp_rp{};
+        sp_rp.temperature = 0.0f;
+        sp_rp.repeat_penalty = 1.5f;
+        EXPECT_TRUE(sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_rp, {100, 100},
+                                                     d_sc.data(), d_sc.size(), nullptr) == 200,
+                    "GPU repeat_penalty shifts greedy from 100 to 200");
+
+        // 3. Presence penalty on {100, 200} (-2.0 each -> 100=8.0, 200=7.0, 300=8.5) -> selects 300!
+        sonic::SamplingParams sp_pp{};
+        sp_pp.temperature = 0.0f;
+        sp_pp.presence_penalty = 2.0f;
+        EXPECT_TRUE(sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_pp, {100, 200},
+                                                     d_sc.data(), d_sc.size(), nullptr) == 300,
+                    "GPU presence_penalty shifts greedy to 300");
+
+        // 4. Frequency penalty: {100, 100, 100, 200} with fp=0.6 -> 100: 10-1.8=8.2, 200: 9-0.6=8.4, 300: 8.5 -> 300!
+        sonic::SamplingParams sp_fp{};
+        sp_fp.temperature = 0.0f;
+        sp_fp.frequency_penalty = 0.6f;
+        EXPECT_TRUE(sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_fp, {100, 100, 100, 200},
+                                                     d_sc.data(), d_sc.size(), nullptr) == 300,
+                    "GPU frequency_penalty scales linearly with count");
+
+        // 5. Negative presence_penalty boosts seen token 500 (5.0 - (-6.0) = 11.0 > 10.0)!
+        sonic::SamplingParams sp_neg{};
+        sp_neg.temperature = 0.0f;
+        sp_neg.presence_penalty = -6.0f;
+        EXPECT_TRUE(sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_neg, {500},
+                                                     d_sc.data(), d_sc.size(), nullptr) == 500,
+                    "GPU negative presence_penalty boosts seen token");
+
+        // 6. Stochastic top_k + min_p + top_p support check & seed determinism
+        sonic::SamplingParams sp_stoch{};
+        sp_stoch.temperature = 1.0f;
+        sp_stoch.top_k = 64;
+        sp_stoch.min_p = 0.1f; // Only {100 (1.0), 200 (0.368), 300 (0.223)} pass; 400 (0.018) excluded!
+        sp_stoch.top_p = 0.99f;
+        sp_stoch.seed = 123456;
+        bool saw_100 = false, saw_200 = false, saw_300 = false, saw_invalid = false;
+        std::vector<int32_t> seq_a;
+        for (int i = 0; i < 60; ++i) {
+            int32_t t = sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_stoch, {},
+                                                         d_sc.data(), d_sc.size(), nullptr);
+            seq_a.push_back(t);
+            if (t == 100) saw_100 = true;
+            else if (t == 200) saw_200 = true;
+            else if (t == 300) saw_300 = true;
+            else saw_invalid = true;
+        }
+        EXPECT_TRUE(!saw_invalid && saw_100 && (saw_200 || saw_300),
+                    "GPU stochastic min_p/top_k/top_p samples strictly within valid support");
+
+        // Deterministic replay when re-seeding with a different then identical seed
+        sp_stoch.seed = 999999;
+        (void)sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_stoch, {},
+                                               d_sc.data(), d_sc.size(), nullptr);
+        sp_stoch.seed = 123456;
+        int det_matches = 0;
+        for (int i = 0; i < 60; ++i) {
+            int32_t t = sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_stoch, {},
+                                                         d_sc.data(), d_sc.size(), nullptr);
+            if (t == seq_a[static_cast<size_t>(i)]) ++det_matches;
+        }
+        EXPECT_TRUE(det_matches == 60, "GPU stochastic sampling deterministic replay on re-seed");
+
+        // 7. Overflow CPU fallback check (uniform logits across 8192 vocab > kMaxGpuCands=4096)
+        constexpr int V_UNI = 8192;
+        std::vector<float> h_uni(V_UNI, 0.0f);
+        sonic::CudaBuffer d_uni(V_UNI * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_uni.data(), h_uni.data(), d_uni.size(), cudaMemcpyHostToDevice));
+        sonic::SamplingParams sp_uni{};
+        sp_uni.temperature = 1.0f;
+        sp_uni.top_k = 0;
+        sp_uni.min_p = 0.0f;
+        sp_uni.top_p = 1.0f;
+        sp_uni.seed = 77;
+        int32_t uni_tok = sonic::kernels::sample_token_gpu(d_uni.as<float>(), V_UNI, sp_uni, {},
+                                                           d_sc.data(), d_sc.size(), nullptr);
+        EXPECT_TRUE(uni_tok >= 0 && uni_tok < V_UNI, "Uniform logits overflow CPU fallback returns valid token");
+
+        // 8. Latency check on 262,144 vocab (GPU sampling should be < 0.25 ms/token!)
+        sp_stoch.repeat_penalty = 1.1f;
+        sp_stoch.presence_penalty = 0.2f;
+        sp_stoch.frequency_penalty = 0.1f;
+        std::vector<int32_t> rec = {10, 20, 30, 40, 50, 100, 200, 100};
+        for (int w = 0; w < 5; ++w) {
+            (void)sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_stoch, rec,
+                                                   d_sc.data(), d_sc.size(), nullptr);
+        }
+        const auto st0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 50; ++it) {
+            (void)sonic::kernels::sample_token_gpu(d_logits.as<float>(), V, sp_stoch, rec,
+                                                   d_sc.data(), d_sc.size(), nullptr);
+        }
+        const double samp_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - st0).count() / 50.0;
+        std::printf("  GPU Sampling (V=262144, temp+top_k+min_p+top_p+all 3 penalties): %.3f ms/tok\n", samp_ms);
+        EXPECT_TRUE(samp_ms < 0.5, "GPU sampling latency < 0.5 ms/tok on V=262144");
+    }
+
+    // Test Fused SwiGLU RepackedQ4K M=1 v3 kernel (for Qwen3 / Llama3 / Mistral / DeepSeek!)
+    {
+        std::printf("[TEST] Fused matmul_repacked_q4_k_gate_up_swiglu_m1_v3 accuracy...\n");
+        constexpr int N = 128, K = 512;
+        std::mt19937 rng_sw(314159);
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+        std::vector<float> h_x(K);
+        for (float& v : h_x) v = xd(rng_sw);
+        const int bpr = K / 256;
+        std::vector<uint8_t> h_wg(N * bpr * 144), h_wu(N * bpr * 144);
+        std::vector<float> ref_g(N * K), ref_u(N * K);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < bpr; ++b) {
+                uint8_t* bg = h_wg.data() + (r * bpr + b) * 144;
+                uint8_t* bu = h_wu.data() + (r * bpr + b) * 144;
+                __half d = __float2half(0.04f), dm = __float2half(0.015f);
+                std::memcpy(bg, &d, 2); std::memcpy(bg + 2, &dm, 2);
+                std::memcpy(bu, &d, 2); std::memcpy(bu + 2, &dm, 2);
+                for (int i = 4; i < 144; ++i) {
+                    bg[i] = static_cast<uint8_t>(bd(rng_sw));
+                    bu[i] = static_cast<uint8_t>(bd(rng_sw));
+                }
+                cpu_dequant_q4_k_block(bg, ref_g.data() + r * K + b * 256);
+                cpu_dequant_q4_k_block(bu, ref_u.data() + r * K + b * 256);
+            }
+        }
+        sonic::CudaBuffer dx(K * sizeof(float)), dq8((K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer dwg(h_wg.size()), dwu(h_wu.size());
+        sonic::CudaBuffer drg(sonic::kernels::repacked_q4_k_bytes(N, K));
+        sonic::CudaBuffer dru(sonic::kernels::repacked_q4_k_bytes(N, K));
+        sonic::CudaBuffer dy(N * sizeof(float)), dyq8((N / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        SONIC_CUDA_CHECK(cudaMemcpy(dx.data(), h_x.data(), dx.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(dwg.data(), h_wg.data(), dwg.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(dwu.data(), h_wu.data(), dwu.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::quantize_f32_to_q8_1(dx.as<float>(), dq8.as<sonic::kernels::BlockQ8_1>(), 1, K, nullptr);
+        sonic::kernels::repack_q4_k(dwg.data(), drg.data(), N, K, nullptr);
+        sonic::kernels::repack_q4_k(dwu.data(), dru.data(), N, K, nullptr);
+        sonic::kernels::matmul_repacked_q4_k_gate_up_swiglu_m1_v3(
+            drg.data(), dru.data(), dq8.as<sonic::kernels::BlockQ8_1>(),
+            dy.as<float>(), dyq8.as<sonic::kernels::BlockQ8_1>(), N, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_y(N);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), dy.data(), dy.size(), cudaMemcpyDeviceToHost));
+        double max_mag = 1.0, max_err = 0.0;
+        for (int r = 0; r < N; ++r) {
+            double dg = 0.0, du = 0.0;
+            for (int k = 0; k < K; ++k) {
+                dg += static_cast<double>(ref_g[r * K + k]) * h_x[k];
+                du += static_cast<double>(ref_u[r * K + k]) * h_x[k];
+            }
+            const double ref = (dg / (1.0 + std::exp(-dg))) * du;
+            max_mag = std::max(max_mag, std::fabs(ref));
+            max_err = std::max(max_err, std::fabs(h_y[r] - ref));
+        }
+        EXPECT_NEAR(max_err / max_mag, 0.0, 0.015, "matmul_repacked_q4_k_gate_up_swiglu_m1_v3 relative error");
+    }
+
+    // Test Long-Context V-Skip Accuracy (T_KV = 1024 with strong sink token so V-skip triggers!)
+    {
+        std::printf("[TEST] Long-Context V-Skip Accuracy (T_KV=1024, Q4_0 & FP8): M=1, Verify M=16, & FA2 Prefill...\n");
+        constexpr int T_KV = 1024;
+        constexpr int HQ = 8, HKV = 2, HD = 512;
+        std::mt19937 rng_vs(991122);
+        std::uniform_real_distribution<float> dist_vs(-0.15f, 0.15f);
+        std::vector<float> h_q(T_KV * HQ * HD), h_k(T_KV * HKV * HD), h_v(T_KV * HKV * HD);
+        for (float& x : h_q) x = dist_vs(rng_vs);
+        for (float& x : h_k) x = dist_vs(rng_vs);
+        for (float& x : h_v) x = dist_vs(rng_vs);
+        // Make sink token 0 strongly aligned with Q (dot ~ +30) so dead tokens trigger -20/-24 V-skip!
+        for (int kvh = 0; kvh < HKV; ++kvh) {
+            for (int d = 0; d < HD; ++d) {
+                h_k[(0 * HKV + kvh) * HD + d] = 1.0f;
+            }
+        }
+        for (int t = 0; t < T_KV; ++t) {
+            for (int qh = 0; qh < HQ; ++qh) {
+                for (int d = 0; d < HD; ++d) {
+                    h_q[(t * HQ + qh) * HD + d] = 0.06f + 0.02f * dist_vs(rng_vs);
+                }
+            }
+        }
+        // Make token 777 also moderately aligned (active needle!) so V-skip must NOT skip it!
+        for (int kvh = 0; kvh < HKV; ++kvh) {
+            for (int d = 0; d < HD; ++d) {
+                h_k[(777 * HKV + kvh) * HD + d] = 0.95f;
+                h_v[(777 * HKV + kvh) * HD + d] = 0.75f * std::sin(static_cast<float>(d) * 0.1f);
+            }
+        }
+
+        std::vector<float> ref_last(HQ * HD, 0.0f);
+        for (int qh = 0; qh < HQ; ++qh) {
+            const int kvh = qh / (HQ / HKV);
+            std::vector<double> sc(T_KV);
+            double m = -1e30;
+            for (int k = 0; k < T_KV; ++k) {
+                double dot = 0.0;
+                for (int d = 0; d < HD; ++d) dot += static_cast<double>(h_q[((T_KV - 1) * HQ + qh) * HD + d]) * h_k[(k * HKV + kvh) * HD + d];
+                sc[k] = dot;
+                m = std::max(m, dot);
+            }
+            double l = 0.0;
+            for (double& v : sc) { v = std::exp(v - m); l += v; }
+            for (int d = 0; d < HD; ++d) {
+                double acc = 0.0;
+                for (int k = 0; k < T_KV; ++k) acc += (sc[k] / l) * h_v[(k * HKV + kvh) * HD + d];
+                ref_last[qh * HD + d] = static_cast<float>(acc);
+            }
+        }
+
+        sonic::CudaBuffer d_q(h_q.size() * sizeof(float));
+        sonic::CudaBuffer d_k(h_k.size() * sizeof(float));
+        sonic::CudaBuffer d_v(h_v.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_q.data(), h_q.data(), d_q.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_k.data(), h_k.data(), d_k.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_v.data(), h_v.data(), d_v.size(), cudaMemcpyHostToDevice));
+
+        for (auto dt : {sonic::KVCacheDType::FP8_E4M3, sonic::KVCacheDType::Q4_0}) {
+            const float tol = (dt == sonic::KVCacheDType::FP8_E4M3) ? 0.02f : 0.05f;
+            sonic::KVCacheConfig kc;
+            kc.n_layers = 1; kc.n_kv_heads = HKV; kc.head_dim_global = HD; kc.head_dim_swa = 256;
+            kc.swa_window = 0; kc.max_context = 2048; kc.page_tokens = 16; kc.dtype = dt;
+            kc.is_swa = {false}; kc.kv_source = {0};
+            sonic::PagedKVCache kv_vs;
+            EXPECT_TRUE(kv_vs.init(kc).ok, "V-Skip KV init");
+            kv_vs.append_kv(0, d_k.as<float>(), d_v.as<float>(), 0, T_KV, nullptr);
+            kv_vs.set_seq_len(T_KV);
+
+            // M=1 Decode with V-skip
+            sonic::CudaBuffer d_o_m1(HQ * HD * sizeof(float));
+            sonic::CudaBuffer d_sp(HQ * 32 * (HD + 2) * sizeof(float));
+            sonic::CudaBuffer d_cnt(16 * sizeof(int32_t));
+            d_cnt.zero();
+            EXPECT_TRUE(sonic::kernels::flash_decoding_gqa_m1(
+                            d_q.as<float>() + static_cast<size_t>(T_KV - 1) * HQ * HD,
+                            kv_vs, 0, d_o_m1.as<float>(), nullptr, d_sp.as<float>(),
+                            d_cnt.as<int32_t>(), kv_vs.d_seq_len(), HQ, 1.0f, nullptr),
+                        "V-Skip M=1 dispatched");
+            // FA2 Prefill (M=64) with D-split Q@K^T + V-skip
+            sonic::CudaBuffer d_o_pf(64 * HQ * HD * sizeof(float));
+            sonic::kernels::flash_attention_prefill(
+                d_q.as<float>() + static_cast<size_t>(T_KV - 64) * HQ * HD,
+                kv_vs, 0, d_o_pf.as<float>(), T_KV - 64, 64, HQ, 1.0f, nullptr, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> got_m1(HQ * HD), got_pf(HQ * HD);
+            SONIC_CUDA_CHECK(cudaMemcpy(got_m1.data(), d_o_m1.data(), got_m1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(got_pf.data(), d_o_pf.as<float>() + static_cast<size_t>(63) * HQ * HD,
+                                        got_pf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float err_m1 = 0.0f, err_pf = 0.0f;
+            for (int i = 0; i < HQ * HD; ++i) {
+                err_m1 = std::max(err_m1, std::fabs(got_m1[i] - ref_last[i]));
+                err_pf = std::max(err_pf, std::fabs(got_pf[i] - ref_last[i]));
+            }
+            EXPECT_NEAR(err_m1, 0.0f, tol, "V-Skip M=1 active-needle accuracy");
+            EXPECT_NEAR(err_pf, 0.0f, tol, "V-Skip FA2 Prefill active-needle accuracy");
+        }
+    }
+
+    // Strict Non-Uniform Parity Check: M=1 GQA, Verify M=16 TC, FA2 Prefill vs Exact Q4_0 flash_decoding_step
+    // + Large-Vocab (N=32768, K=2560) matmul_repacked_q6_k_m1_v3 vs matmul_repacked_q6_k_q8_1_m1!
+    {
+        std::printf("[TEST] Strict Non-Uniform Q4_0 Parity (M=1, Verify M=16, FA2 Prefill) + Large-N Q6_K Logits...\n");
+        constexpr int T_KV = 1024;
+        constexpr int HQ = 8, HKV = 2, HD = 512;
+        std::mt19937 rng_p(54321);
+        std::uniform_real_distribution<float> dp(-0.8f, 0.8f);
+        std::vector<float> h_q(64 * HQ * HD), h_k(T_KV * HKV * HD), h_v(T_KV * HKV * HD);
+        for (float& x : h_q) x = dp(rng_p);
+        for (float& x : h_k) x = dp(rng_p);
+        for (float& x : h_v) x = dp(rng_p);
+        // Make sink token 0 strongly aligned with varied signs, and needle at 777 strongly aligned with varied signs!
+        for (int d = 0; d < HD; ++d) {
+            const float sgn = ((d * 17 + 3) % 5 < 2) ? 1.0f : -1.0f;
+            for (int kvh = 0; kvh < HKV; ++kvh) {
+                h_k[(0 * HKV + kvh) * HD + d] = sgn * (0.5f + 0.002f * (d % 64));
+                h_k[(777 * HKV + kvh) * HD + d] = sgn * (0.48f + 0.002f * ((d + 13) % 64));
+                h_v[(777 * HKV + kvh) * HD + d] = std::cos(static_cast<float>(d) * 0.23f);
+            }
+            for (int t = 0; t < 64; ++t) {
+                for (int qh = 0; qh < HQ; ++qh) {
+                    h_q[(t * HQ + qh) * HD + d] = sgn * (0.12f + 0.03f * dp(rng_p));
+                }
+            }
+        }
+        sonic::CudaBuffer d_q(h_q.size() * sizeof(float));
+        sonic::CudaBuffer d_k(h_k.size() * sizeof(float));
+        sonic::CudaBuffer d_v(h_v.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_q.data(), h_q.data(), d_q.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_k.data(), h_k.data(), d_k.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_v.data(), h_v.data(), d_v.size(), cudaMemcpyHostToDevice));
+
+        sonic::KVCacheConfig kc;
+        kc.n_layers = 1; kc.n_kv_heads = HKV; kc.head_dim_global = HD; kc.head_dim_swa = 256;
+        kc.swa_window = 0; kc.max_context = 2048; kc.page_tokens = 16; kc.dtype = sonic::KVCacheDType::Q4_0;
+        kc.is_swa = {false}; kc.kv_source = {0};
+        sonic::PagedKVCache kv_p;
+        EXPECT_TRUE(kv_p.init(kc).ok, "Parity KV init");
+        kv_p.append_kv(0, d_k.as<float>(), d_v.as<float>(), 0, T_KV, nullptr);
+        kv_p.set_seq_len(T_KV);
+
+        sonic::CudaBuffer d_o_ref(HQ * HD * sizeof(float));
+        sonic::CudaBuffer d_o_m1(HQ * HD * sizeof(float));
+        sonic::CudaBuffer d_o_ver(16 * HQ * HD * sizeof(float));
+        sonic::CudaBuffer d_o_pf(64 * HQ * HD * sizeof(float));
+        sonic::CudaBuffer d_sp(16 * HQ * 32 * (HD + 2) * sizeof(float));
+        sonic::CudaBuffer d_cnt(32 * sizeof(int32_t));
+        sonic::CudaBuffer d_bp(sizeof(int32_t));
+        int32_t base_p = T_KV - 16;
+        SONIC_CUDA_CHECK(cudaMemcpy(d_bp.data(), &base_p, sizeof(int32_t), cudaMemcpyHostToDevice));
+        d_cnt.zero();
+
+        // Exact Q4_0 reference on last token (pos = T_KV - 1)
+        const float* d_q_last = d_q.as<float>() + static_cast<size_t>(63) * HQ * HD;
+        sonic::kernels::flash_decoding_step(d_q_last, kv_p, 0, d_o_ref.as<float>(),
+                                            d_sp.as<float>(), kv_p.d_seq_len(), HQ, 1.0f, nullptr);
+        // M=1 GQA
+        sonic::kernels::flash_decoding_gqa_m1(d_q_last, kv_p, 0, d_o_m1.as<float>(), nullptr,
+                                              d_sp.as<float>(), d_cnt.as<int32_t>(), kv_p.d_seq_len(),
+                                              HQ, 1.0f, nullptr);
+        // Verify M=16 (tokens T_KV-16 .. T_KV-1, last token is idx 15)
+        sonic::kernels::flash_attention_verify_gqa(d_q.as<float>() + static_cast<size_t>(48) * HQ * HD,
+                                                   kv_p, 0, d_o_ver.as<float>(), nullptr, nullptr,
+                                                   d_bp.as<int32_t>(), nullptr, 16, HQ, 1.0f, nullptr,
+                                                   d_sp.as<float>(), d_cnt.as<int32_t>());
+        // FA2 Prefill M=64 (tokens T_KV-64 .. T_KV-1, last token is idx 63)
+        sonic::kernels::flash_attention_prefill(d_q.as<float>(), kv_p, 0, d_o_pf.as<float>(),
+                                                T_KV - 64, 64, HQ, 1.0f, nullptr, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> h_ref(HQ * HD), h_m1(HQ * HD), h_ver(HQ * HD), h_pf(HQ * HD);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_o_ref.data(), h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_m1.data(), d_o_m1.data(), h_m1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_ver.data(), d_o_ver.as<float>() + static_cast<size_t>(15) * HQ * HD,
+                                    h_ver.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_pf.data(), d_o_pf.as<float>() + static_cast<size_t>(63) * HQ * HD,
+                                    h_pf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float e_m1 = 0.0f, e_ver = 0.0f, e_pf = 0.0f;
+        for (int i = 0; i < HQ * HD; ++i) {
+            e_m1  = std::max(e_m1,  std::fabs(h_m1[i]  - h_ref[i]));
+            e_ver = std::max(e_ver, std::fabs(h_ver[i] - h_ref[i]));
+            e_pf  = std::max(e_pf,  std::fabs(h_pf[i]  - h_ref[i]));
+        }
+        std::printf("  Strict Q4_0 Parity vs flash_decoding_step: M1=%.6f | Verify16=%.6f | FA2_Prefill=%.6f\n",
+                    e_m1, e_ver, e_pf);
+        EXPECT_NEAR(e_m1,  0.0f, 1e-4, "Strict Q4_0 M=1 GQA vs flash_decoding_step");
+        EXPECT_NEAR(e_ver, 0.0f, 3e-3, "Strict Q4_0 Verify M=16 vs flash_decoding_step");
+        EXPECT_NEAR(e_pf,  0.0f, 5e-3, "Strict Q4_0 FA2 Prefill vs flash_decoding_step");
+
+        // Large-N (N=32768, K=2560) RepackedQ6K logits v3 parity vs reference m1
+        constexpr int NQ = 32768, KQ = 2560;
+        const size_t raw_bytes = static_cast<size_t>(NQ) * (KQ / 256) * 210;
+        std::vector<uint8_t> h_raw(raw_bytes);
+        std::mt19937 rng_q6(112233);
+        for (size_t i = 0; i < raw_bytes; i += 4) {
+            uint32_t v = rng_q6();
+            std::memcpy(h_raw.data() + i, &v, std::min<size_t>(4, raw_bytes - i));
+        }
+        // Set valid non-NaN FP16 scales in each 210B Q6_K block (offset 208)
+        const __half h_sc_ok = __float2half(0.01f);
+        for (size_t b = 0; b < static_cast<size_t>(NQ) * (KQ / 256); ++b) {
+            std::memcpy(h_raw.data() + b * 210 + 208, &h_sc_ok, 2);
+        }
+        std::vector<float> h_xq6(KQ);
+        for (float& x : h_xq6) x = dp(rng_q6);
+        sonic::CudaBuffer d_raw_q6(raw_bytes), d_rep_q6(sonic::kernels::repacked_q6_k_bytes(NQ, KQ));
+        sonic::CudaBuffer d_xf(KQ * sizeof(float)), d_xq8((KQ / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_y_ref(NQ * sizeof(float)), d_y_v3(NQ * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_raw_q6.data(), h_raw.data(), raw_bytes, cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_xf.data(), h_xq6.data(), d_xf.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::repack_q6_k(d_raw_q6.data(), d_rep_q6.data(), NQ, KQ, nullptr);
+        sonic::kernels::quantize_f32_to_q8_1(d_xf.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), 1, KQ, nullptr);
+        sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                                                     d_y_ref.as<float>(), NQ, KQ, 30.0f, nullptr);
+        sonic::kernels::matmul_repacked_q6_k_m1_v3(d_rep_q6.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                                                   d_y_v3.as<float>(), NQ, KQ, 30.0f, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> hy_ref(NQ), hy_v3(NQ);
+        SONIC_CUDA_CHECK(cudaMemcpy(hy_ref.data(), d_y_ref.data(), hy_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(hy_v3.data(), d_y_v3.data(), hy_v3.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_q6_err = 0.0f;
+        for (int i = 0; i < NQ; ++i) max_q6_err = std::max(max_q6_err, std::fabs(hy_ref[i] - hy_v3[i]));
+        std::printf("  Large-N Q6_K Logits Parity (N=32768, K=2560, softcap=30): max_err=%.6f\n", max_q6_err);
+        EXPECT_NEAR(max_q6_err, 0.0f, 1e-4, "Large-N matmul_repacked_q6_k_m1_v3 exact parity");
+
+        // Shared-KV MTP Global FlashDecoding Parity (B=1 zero-IDIV & B=4 Shared-KV TC vs flash_decoding_step)
+        {
+            constexpr int BMTP = 4, HQ_MTP = 4;
+            std::vector<float> h_qm(BMTP * HQ_MTP * HD);
+            for (int b = 0; b < BMTP; ++b) {
+                for (int qh = 0; qh < HQ_MTP; ++qh) {
+                    for (int d = 0; d < HD; ++d) {
+                        h_qm[(b * HQ_MTP + qh) * HD + d] = h_q[((b * 10 + 5) * HQ + qh) * HD + d];
+                    }
+                }
+            }
+            sonic::CudaBuffer d_qm(h_qm.size() * sizeof(float));
+            sonic::CudaBuffer d_om1(HQ_MTP * HD * sizeof(float));
+            sonic::CudaBuffer d_omb(BMTP * HQ_MTP * HD * sizeof(float));
+            sonic::CudaBuffer d_oref_b(BMTP * HQ_MTP * HD * sizeof(float));
+            sonic::CudaBuffer d_sem(8 * sizeof(uint32_t));
+            d_sem.zero();
+            SONIC_CUDA_CHECK(cudaMemcpy(d_qm.data(), h_qm.data(), d_qm.size(), cudaMemcpyHostToDevice));
+            for (int b = 0; b < BMTP; ++b) {
+                sonic::kernels::flash_decoding_step(
+                    d_qm.as<float>() + static_cast<size_t>(b) * HQ_MTP * HD,
+                    kv_p, 0,
+                    d_oref_b.as<float>() + static_cast<size_t>(b) * HQ_MTP * HD,
+                    d_sp.as<float>(), kv_p.d_seq_len(), HQ_MTP, 1.0f, nullptr);
+            }
+            EXPECT_TRUE(sonic::kernels::flash_decoding_mtp_shared_kv_v3(
+                            d_qm.as<float>(), kv_p, 0, d_om1.as<float>(),
+                            d_sp.as<float>(), d_sem.as<uint32_t>(), kv_p.d_seq_len(), 1, 1.0f, nullptr),
+                        "MTP Shared-KV B=1 dispatched");
+            EXPECT_TRUE(sonic::kernels::flash_decoding_mtp_shared_kv_v3(
+                            d_qm.as<float>(), kv_p, 0, d_omb.as<float>(),
+                            d_sp.as<float>(), d_sem.as<uint32_t>(), kv_p.d_seq_len(), BMTP, 1.0f, nullptr),
+                        "MTP Shared-KV B=4 TC dispatched");
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> hm1(HQ_MTP * HD), hmb(BMTP * HQ_MTP * HD), hrefb(BMTP * HQ_MTP * HD);
+            SONIC_CUDA_CHECK(cudaMemcpy(hm1.data(), d_om1.data(), hm1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(hmb.data(), d_omb.data(), hmb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(hrefb.data(), d_oref_b.data(), hrefb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float e_mtp1 = 0.0f, e_mtpb = 0.0f;
+            for (int i = 0; i < HQ_MTP * HD; ++i) e_mtp1 = std::max(e_mtp1, std::fabs(hm1[i] - hrefb[i]));
+            for (int i = 0; i < BMTP * HQ_MTP * HD; ++i) e_mtpb = std::max(e_mtpb, std::fabs(hmb[i] - hrefb[i]));
+            std::printf("  MTP Shared-KV Global Q4_0 Parity: B1=%.6f | B4_TC=%.6f\n", e_mtp1, e_mtpb);
+            EXPECT_NEAR(e_mtp1, 0.0f, 1e-4, "MTP Shared-KV B=1 exact Q4_0 parity");
+            EXPECT_NEAR(e_mtpb, 0.0f, 3e-3, "MTP Shared-KV B=4 TC Q4_0 parity");
+        }
+    }
+
     if (g_failures == 0) {
         std::printf("\nALL TESTS PASSED (0 failures)!\n");
         return 0;

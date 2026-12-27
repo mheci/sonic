@@ -9,6 +9,7 @@
 pub mod config;
 pub mod daemon_client;
 pub mod harness;
+pub mod hermes_bridge;
 pub mod inbox;
 pub mod opencode_parity;
 pub mod sandbox_tools;
@@ -22,7 +23,7 @@ use rune::{AppSpec, Env, Key, KeyEvent, Runtime, Tx};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon_client::{DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, is_loopback_url};
-use crate::state::{CenterView, DrawerTab, SonicLinuxApp, detect_workspace_root};
+use crate::state::{CenterView, DrawerTab, SonicLinuxApp, SplitPaneKind, detect_workspace_root};
 use crate::theme::{
     Locale, OPENCODE_CANVAS, OPENCODE_CARD, OPENCODE_HAIRLINE, OPENCODE_SIDEBAR,
     SONIC_BRAND_CHARCOAL, SONIC_BRAND_DEEP_BLUE, SONIC_BRAND_ELECTRIC_CYAN, SonicTokens, ThemeMode,
@@ -51,6 +52,8 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 || s.thread_menu_id.is_some()
                 || s.renaming_thread_id.is_some()
                 || s.search_bar_open
+                || s.session_find_open
+                || s.btw_banner.is_some()
                 || s.onboarding.open
                 || s.active_composer_completions().is_some()
             {
@@ -62,6 +65,8 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.thread_menu_id = None;
                 s.renaming_thread_id = None;
                 s.search_bar_open = false;
+                s.session_find_open = false;
+                s.btw_banner = None;
                 s.completion_dismissed = true;
                 if s.onboarding.open {
                     s.skip_onboarding();
@@ -72,14 +77,49 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Up if s.active_composer_completions().is_some() => s.step_composer_completion(-1),
         Key::Down if s.active_composer_completions().is_some() => s.step_composer_completion(1),
+        Key::Up
+            if s.center_view == CenterView::Session
+                && !s.palette_open
+                && !s.onboarding.open
+                && !s.session_find_open
+                && !s.search_bar_open =>
+        {
+            s.recall_prompt_history(-1)
+        }
+        Key::Down
+            if s.center_view == CenterView::Session
+                && !s.palette_open
+                && !s.onboarding.open
+                && !s.session_find_open
+                && !s.search_bar_open =>
+        {
+            s.recall_prompt_history(1)
+        }
         Key::Tab if s.active_composer_completions().is_some() => {
             let idx = s.completion_selected_idx;
             s.accept_composer_completion(idx)
         }
         Key::Text(ch) => {
-            if ev.mods.ctrl && ch.eq_ignore_ascii_case("f") {
-                s.search_bar_open = true;
-                tx.focus_when_shown("sidebar-inline-search", false);
+            if ev.mods.ctrl && ev.mods.shift && ch.eq_ignore_ascii_case("v") {
+                s.paste_clipboard_image();
+                return true;
+            }
+            if ev.mods.ctrl && ev.mods.shift && ch.eq_ignore_ascii_case("s") {
+                let kind = s.split_pane.unwrap_or(SplitPaneKind::Files);
+                if s.center_view != CenterView::Session {
+                    s.set_center_view(CenterView::Session);
+                }
+                s.toggle_split_pane(kind);
+                return true;
+            }
+            if ev.mods.ctrl && !ev.mods.shift && ch.eq_ignore_ascii_case("f") {
+                if s.center_view == CenterView::Session && !s.home_landing {
+                    s.session_find_open = true;
+                    tx.focus_when_shown("session-find-input", false);
+                } else {
+                    s.search_bar_open = true;
+                    tx.focus_when_shown("sidebar-inline-search", false);
+                }
                 return true;
             }
             let handled = s.handle_key_shortcut(ch, ev.mods.ctrl, ev.mods.shift);
@@ -362,6 +402,26 @@ fn scene_slash_autocomplete(app: &mut SonicLinuxApp) {
     app.thread_menu_id = Some("thr-desktop-shell".to_owned());
 }
 
+fn scene_files(app: &mut SonicLinuxApp) {
+    if let Some(first) = app.workspace_files.first().cloned() {
+        app.open_workspace_file(&first);
+    }
+    app.set_center_view(CenterView::Files);
+}
+
+fn scene_automations(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Automations);
+}
+
+fn scene_stats(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Stats);
+}
+
+fn scene_settings_mcp(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Settings);
+    app.settings_section = crate::config::SettingsSection::Mcp;
+}
+
 type SceneInit = fn(&mut SonicLinuxApp);
 
 const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
@@ -369,6 +429,7 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("settings", scene_settings),
     ("settings-sandbox", scene_settings_sandbox),
     ("settings-projects", scene_settings_projects),
+    ("settings-mcp", scene_settings_mcp),
     ("session", scene_session),
     ("approval", scene_approval),
     ("drawer", scene_drawer),
@@ -376,6 +437,9 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("swarm", scene_swarm),
     ("diagnostics", scene_diagnostics),
     ("worktrees", scene_worktrees),
+    ("files", scene_files),
+    ("automations", scene_automations),
+    ("stats", scene_stats),
     ("light", scene_light),
     ("onboarding-local", scene_onboarding_local),
     ("onboarding-download", scene_onboarding_download),
@@ -2041,5 +2105,163 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opencode_views_split_pane_session_widgets_and_shortcuts_render_cleanly() {
+        let mut state = SonicLinuxApp::new_headless(detect_workspace_root());
+        state.select_thread("thr-desktop-shell");
+        state.ensure_tab_open("thr-desktop-shell");
+        state.ensure_tab_open("thr-seccomp-audit");
+        state.session_find_open = true;
+        state.session_find_input = rune::TextEdit::new("sonic");
+        state.btw_banner = Some((
+            "What port does sonic-server use?".to_owned(),
+            "Local loopback `127.0.0.1:11435`.".to_owned(),
+        ));
+        if let Some(thr) = state.inbox.selected_mut() {
+            thr.todos.push(crate::opencode_parity::TodoItem {
+                id: "todo-1".to_owned(),
+                content: "Verify split pane and MCP settings".to_owned(),
+                status: crate::opencode_parity::TodoStatus::InProgress,
+                priority: crate::opencode_parity::TodoPriority::High,
+            });
+            thr.pending_question = Some(crate::opencode_parity::PendingQuestion {
+                id: "q-1".to_owned(),
+                header: "Target format".to_owned(),
+                question: "Which export format should we emit?".to_owned(),
+                options: vec![
+                    crate::opencode_parity::QuestionOption {
+                        label: "JSON".to_owned(),
+                        description: "Lossless session archive".to_owned(),
+                    },
+                    crate::opencode_parity::QuestionOption {
+                        label: "Markdown".to_owned(),
+                        description: "Readable transcript".to_owned(),
+                    },
+                ],
+                allow_freeform: true,
+            });
+            thr.snapshots.push(crate::opencode_parity::TurnSnapshot {
+                id: "snap-test".to_owned(),
+                thread_id: thr.id.clone(),
+                label: "Edit theme.rs".to_owned(),
+                created_at: Utc::now(),
+                timeline_len: 1,
+                files: Vec::new(),
+            });
+        }
+        state.toggle_split_pane(SplitPaneKind::Files);
+
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(state, workbench_view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        for required in [
+            "center-session-tabs",
+            "session-find-bar",
+            "session-btw-card",
+            "session-question-card",
+            "session-todo-widget",
+            "session-snapshot-bar",
+            "composer-paste-img-btn",
+            "composer-voice-btn",
+            "sonic-split-secondary-pane",
+        ] {
+            assert!(
+                rt.presented(required).is_some(),
+                "expected presented region `{required}`"
+            );
+        }
+
+        // Exercise Files, Automations, Stats, Soul (Hermes + Auto-Tune), and Settings -> MCP / Appearance via live nav clicks
+        let click = |rt: &mut Runtime<SonicLinuxApp>, key: &str, t: f64| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("expected clickable control `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(t);
+        };
+
+        for (step, (nav_key, expected_key)) in [
+            ("nav-files", "view-files"),
+            ("nav-automations", "view-automations"),
+            ("nav-stats", "view-stats"),
+            ("nav-soul", "soul-hermes-memory-card"),
+            ("nav-settings", "settings-llm-autotune-card"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            click(&mut rt, nav_key, (step + 1) as f64 / 60.0);
+            assert!(
+                rt.presented(expected_key).is_some(),
+                "expected `{expected_key}` after clicking `{nav_key}`"
+            );
+        }
+
+        click(&mut rt, "settings-tab-mcp", 0.20);
+        assert!(rt.presented("settings-mcp-panel").is_some());
+
+        click(&mut rt, "settings-tab-appearance", 0.25);
+        assert!(rt.presented("settings-theme-grid").is_some());
+        assert!(rt.presented("settings-keymap-list").is_some());
+
+        // Exercise inline diff comments in right drawer
+        let mut diff_state = SonicLinuxApp::new_headless(detect_workspace_root());
+        diff_state.select_thread("thr-desktop-shell");
+        diff_state.open_drawer_tab(DrawerTab::Diff);
+        diff_state.diff_comment_input = rune::TextEdit::new("Check error propagation here");
+        diff_state.add_diff_line_comment("crates/sonic-desktop/src/theme.rs", 12);
+        let mut diff_rt = Runtime::new(
+            diff_state,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        diff_rt.frame(0.0);
+        assert!(diff_rt.presented("drawer-diff-comment-box").is_some());
+        assert!(diff_rt.presented("drawer-diff-send-cmts-btn").is_some());
+
+        // Exercise onboarding tab switching to confirm zero unkeyed sibling shifts
+        let mut ob_state = SonicLinuxApp::new_headless(detect_workspace_root());
+        ob_state.open_onboarding(crate::state::OnboardingTab::Download);
+        ob_state.onboarding.search_error = Some("Transient test error".to_owned());
+        let mut ob_rt = Runtime::new(
+            ob_state,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        ob_rt.frame(0.0);
+        assert!(ob_rt.presented("ob-download-tab-body").is_some());
+        click(&mut ob_rt, "onboarding-tab-local", 1.0 / 60.0);
+        assert!(ob_rt.presented("ob-local-tab-body").is_some());
+
+        // Render `reference` and `settings` scenes via rune-headless to verify visual output & zero warnings
+        let out_dir = std::env::var("SONIC_CAPTURE_SCREENSHOT_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let (target_dir, cleanup) = match out_dir {
+            Some(dir) => (dir, false),
+            None => (
+                std::env::temp_dir()
+                    .join(format!("sonic-ui-snaps-{}", uuid::Uuid::new_v4().simple())),
+                true,
+            ),
+        };
+        let ref_png = target_dir.join("reference.png");
+        let cfg_png = target_dir.join("settings.png");
+        render_headless_screenshot_scene(&ref_png, Some("reference"))
+            .expect("render reference headless screenshot");
+        render_headless_screenshot_scene(&cfg_png, Some("settings"))
+            .expect("render settings headless screenshot");
+        assert!(std::fs::metadata(&ref_png).map(|m| m.len()).unwrap_or(0) > 10_000);
+        assert!(std::fs::metadata(&cfg_png).map(|m| m.len()).unwrap_or(0) > 10_000);
+        if cleanup {
+            let _ = std::fs::remove_dir_all(&target_dir);
+        }
     }
 }

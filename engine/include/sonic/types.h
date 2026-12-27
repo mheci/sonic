@@ -145,6 +145,24 @@ struct Status {
     explicit operator bool() const { return ok; }
 };
 
+struct SamplingParams {
+    float    temperature = 0.0f;
+    int      top_k = 64;
+    float    top_p = 0.95f;
+    float    min_p = 0.05f;
+    float    repeat_penalty = 1.0f;
+    float    presence_penalty = 0.0f;
+    float    frequency_penalty = 0.0f;
+    uint64_t seed = 42;
+
+    bool has_penalties() const {
+        return repeat_penalty > 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
+    bool is_pure_greedy() const {
+        return temperature <= 1e-5f && !has_penalties();
+    }
+};
+
 struct TelemetrySnapshot {
     uint64_t timestamp_us = 0;
     uint64_t vram_used_bytes = 0;

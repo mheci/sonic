@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -1156,6 +1157,396 @@ void concat_last_dim(const float* a, int d1, const float* b, int d2,
     kernel_concat_last_dim<<<n_rows, 256, 0, stream>>>(a, d1, b, d2, dst, n_rows);
 }
 
+constexpr int kSampleBlocks  = 128;
+constexpr int kMaxPenUnique  = 512;
+constexpr int kMaxGpuCands   = 4096;
+
+struct GpuSamplerState {
+    std::mutex mu;
+    uint32_t* d_pen_bits   = nullptr;
+    size_t    pen_words    = 0;
+    int32_t*  d_pen_ids    = nullptr;
+    int32_t*  d_pen_counts = nullptr;
+    float*    d_blk_vals   = nullptr;
+    int32_t*  d_blk_idxs   = nullptr;
+    float*    d_max_val    = nullptr;
+    int32_t*  d_max_idx    = nullptr;
+    int32_t*  d_cand_count = nullptr;
+    int32_t*  d_out_id     = nullptr;
+    float*    d_cand_vals  = nullptr;
+    int32_t*  d_cand_idxs  = nullptr;
+    int32_t*  h_pinned_out = nullptr;
+    int32_t*  h_pinned_pen = nullptr; // [2 * kMaxPenUnique]: ids then counts
+    bool      initialized  = false;
+
+    void ensure(int vocab_size) {
+        if (!initialized) {
+            SONIC_CUDA_CHECK(cudaMalloc(&d_pen_ids, kMaxPenUnique * sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_pen_counts, kMaxPenUnique * sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_blk_vals, kSampleBlocks * sizeof(float)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_blk_idxs, kSampleBlocks * sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_max_val, sizeof(float)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_max_idx, sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_cand_count, sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_out_id, sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_cand_vals, kMaxGpuCands * sizeof(float)));
+            SONIC_CUDA_CHECK(cudaMalloc(&d_cand_idxs, kMaxGpuCands * sizeof(int32_t)));
+            SONIC_CUDA_CHECK(cudaHostAlloc(&h_pinned_out, sizeof(int32_t), cudaHostAllocDefault));
+            SONIC_CUDA_CHECK(cudaHostAlloc(&h_pinned_pen, 2 * kMaxPenUnique * sizeof(int32_t), cudaHostAllocDefault));
+            initialized = true;
+        }
+        const size_t need_words = static_cast<size_t>((vocab_size + 31) / 32);
+        if (need_words > pen_words) {
+            if (d_pen_bits) {
+                cudaFree(d_pen_bits);
+                d_pen_bits = nullptr;
+            }
+            SONIC_CUDA_CHECK(cudaMalloc(&d_pen_bits, need_words * sizeof(uint32_t)));
+            pen_words = need_words;
+        }
+    }
+};
+
+GpuSamplerState& gpu_sampler_state() {
+    static GpuSamplerState* s = new GpuSamplerState();
+    return *s;
+}
+
+__global__ void kernel_set_pen_bits(
+    uint32_t* __restrict__ pen_bits,
+    const int32_t* __restrict__ pen_ids,
+    int n_pen,
+    int vocab_size) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_pen) {
+        const int32_t tok = pen_ids[i];
+        if (tok >= 0 && tok < vocab_size) {
+            atomicOr(pen_bits + (tok >> 5), 1u << (tok & 31));
+        }
+    }
+}
+
+__device__ __forceinline__ float apply_penalties_dev(
+    float v,
+    int32_t idx,
+    const uint32_t* __restrict__ pen_bits,
+    const int32_t* __restrict__ s_pen_ids,
+    const int32_t* __restrict__ s_pen_counts,
+    int n_pen,
+    float repeat_penalty,
+    float presence_penalty,
+    float frequency_penalty) {
+    if (!isfinite(v)) return -1e38f;
+    const uint32_t word = __ldg(pen_bits + (idx >> 5));
+    if ((word >> (idx & 31)) & 1u) {
+        for (int p = 0; p < n_pen; ++p) {
+            if (s_pen_ids[p] == idx) {
+                const int cnt = s_pen_counts[p];
+                if (repeat_penalty > 1.0f) {
+                    v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
+                }
+                if (frequency_penalty != 0.0f) {
+                    v -= frequency_penalty * static_cast<float>(cnt);
+                }
+                if (presence_penalty != 0.0f) {
+                    v -= presence_penalty;
+                }
+                break;
+            }
+        }
+    }
+    return v;
+}
+
+template <bool HAS_PEN>
+__global__ void kernel_sample_max_stage1(
+    const float* __restrict__ logits,
+    float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs,
+    const uint32_t* __restrict__ pen_bits,
+    const int32_t* __restrict__ pen_ids,
+    const int32_t* __restrict__ pen_counts,
+    int n_pen,
+    float repeat_penalty,
+    float presence_penalty,
+    float frequency_penalty,
+    int n) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    __shared__ int32_t s_pen_ids[HAS_PEN ? kMaxPenUnique : 1];
+    __shared__ int32_t s_pen_counts[HAS_PEN ? kMaxPenUnique : 1];
+
+    const int tid = threadIdx.x;
+    if constexpr (HAS_PEN) {
+        for (int p = tid; p < n_pen; p += blockDim.x) {
+            s_pen_ids[p] = __ldg(pen_ids + p);
+            s_pen_counts[p] = __ldg(pen_counts + p);
+        }
+        __syncthreads();
+    }
+
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        float v = __ldg(logits + i);
+        if constexpr (HAS_PEN) {
+            v = apply_penalties_dev(v, i, pen_bits, s_pen_ids, s_pen_counts,
+                                    n_pen, repeat_penalty, presence_penalty, frequency_penalty);
+        } else if (!isfinite(v)) {
+            v = -1e38f;
+        }
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    warp_argmax(best_v, best_i);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const int n_warps = blockDim.x >> 5;
+        float wv = (lane < n_warps) ? s_val[lane] : -1e38f;
+        int32_t wi = (lane < n_warps) ? s_idx[lane] : 0;
+        warp_argmax(wv, wi);
+        if (lane == 0) {
+            block_vals[blockIdx.x] = wv;
+            block_idxs[blockIdx.x] = wi;
+        }
+    }
+}
+
+__global__ void kernel_sample_max_stage2(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idxs,
+    float* __restrict__ out_max_val,
+    int32_t* __restrict__ out_max_idx,
+    int32_t* __restrict__ cand_count,
+    int n_blocks) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+
+    const int tid = threadIdx.x;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < n_blocks; i += blockDim.x) {
+        const float v = block_vals[i];
+        const int32_t idx = block_idxs[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    warp_argmax(best_v, best_i);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        const int n_warps = blockDim.x >> 5;
+        float wv = (lane < n_warps) ? s_val[lane] : -1e38f;
+        int32_t wi = (lane < n_warps) ? s_idx[lane] : 0;
+        warp_argmax(wv, wi);
+        if (lane == 0) {
+            *out_max_val = wv;
+            *out_max_idx = wi;
+            if (cand_count) *cand_count = 0;
+        }
+    }
+}
+
+template <bool HAS_PEN>
+__global__ void kernel_sample_gather_cands(
+    const float* __restrict__ logits,
+    const float* __restrict__ d_max_val,
+    float* __restrict__ cand_vals,
+    int32_t* __restrict__ cand_idxs,
+    int32_t* __restrict__ cand_count,
+    const uint32_t* __restrict__ pen_bits,
+    const int32_t* __restrict__ pen_ids,
+    const int32_t* __restrict__ pen_counts,
+    int n_pen,
+    float repeat_penalty,
+    float presence_penalty,
+    float frequency_penalty,
+    float temperature,
+    float min_p,
+    int vocab_size) {
+    __shared__ int32_t s_pen_ids[HAS_PEN ? kMaxPenUnique : 1];
+    __shared__ int32_t s_pen_counts[HAS_PEN ? kMaxPenUnique : 1];
+
+    const int tid = threadIdx.x;
+    if constexpr (HAS_PEN) {
+        for (int p = tid; p < n_pen; p += blockDim.x) {
+            s_pen_ids[p] = __ldg(pen_ids + p);
+            s_pen_counts[p] = __ldg(pen_counts + p);
+        }
+        __syncthreads();
+    }
+
+    const float max_v = __ldg(d_max_val);
+    const float clamped_min_p = fminf(min_p, 1.0f);
+    const float cutoff = (clamped_min_p > 0.0f)
+                             ? (max_v + temperature * logf(clamped_min_p) - 1e-4f)
+                             : (max_v - 20.0f * temperature);
+
+    const int lane = tid & 31;
+    const int stride = blockDim.x * gridDim.x;
+    for (int base_i = blockIdx.x * blockDim.x; base_i < vocab_size; base_i += stride) {
+        const int i = base_i + tid;
+        float v = -1e38f;
+        bool pass = false;
+        if (i < vocab_size) {
+            v = __ldg(logits + i);
+            if constexpr (HAS_PEN) {
+                v = apply_penalties_dev(v, i, pen_bits, s_pen_ids, s_pen_counts,
+                                        n_pen, repeat_penalty, presence_penalty, frequency_penalty);
+            } else if (!isfinite(v)) {
+                v = -1e38f;
+            }
+            pass = (v >= cutoff);
+        }
+
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
+        if (mask != 0u) {
+            int dst_base = 0;
+            if (lane == 0) {
+                dst_base = atomicAdd(cand_count, __popc(mask));
+            }
+            dst_base = __shfl_sync(0xFFFFFFFFu, dst_base, 0);
+            if (pass) {
+                const int slot = dst_base + __popc(mask & ((1u << lane) - 1u));
+                if (slot < kMaxGpuCands) {
+                    cand_vals[slot] = v;
+                    cand_idxs[slot] = i;
+                }
+            }
+        }
+    }
+}
+
+__global__ void kernel_sample_finalize(
+    const float* __restrict__ cand_vals,
+    const int32_t* __restrict__ cand_idxs,
+    const int32_t* __restrict__ cand_count,
+    const int32_t* __restrict__ d_max_idx,
+    int32_t* __restrict__ out_id,
+    int top_k,
+    float top_p,
+    float min_p,
+    float temperature,
+    double u01) {
+    __shared__ float s_vals[kMaxGpuCands];
+    __shared__ int32_t s_idxs[kMaxGpuCands];
+
+    const int tid = threadIdx.x;
+    const int count = *cand_count;
+    if (count <= 0) {
+        if (tid == 0) *out_id = *d_max_idx;
+        return;
+    }
+    if (count > kMaxGpuCands) {
+        if (tid == 0) *out_id = -1; // Signal exact CPU fallback
+        return;
+    }
+
+    int pow2_n = 1;
+    while (pow2_n < count) pow2_n <<= 1;
+
+    for (int i = tid; i < pow2_n; i += blockDim.x) {
+        if (i < count) {
+            s_vals[i] = cand_vals[i];
+            s_idxs[i] = cand_idxs[i];
+        } else {
+            s_vals[i] = -1e38f;
+            s_idxs[i] = 0x7FFFFFFF;
+        }
+    }
+    __syncthreads();
+
+    // Parallel Bitonic Sort in shared memory (descending val, tie-break smaller idx first)
+    for (int k = 2; k <= pow2_n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < pow2_n; i += blockDim.x) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool desc_dir = ((i & k) == 0);
+                    const float vi = s_vals[i];
+                    const float vj = s_vals[ixj];
+                    const int32_t ii = s_idxs[i];
+                    const int32_t ij = s_idxs[ixj];
+                    const bool i_before_j = (vi > vj) || (vi == vj && ii < ij);
+                    const bool do_swap = desc_dir ? (!i_before_j) : i_before_j;
+                    if (do_swap) {
+                        s_vals[i] = vj;
+                        s_idxs[i] = ij;
+                        s_vals[ixj] = vi;
+                        s_idxs[ixj] = ii;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        const int n = (top_k > 0 && top_k < count) ? top_k : count;
+        const float max_l = s_vals[0];
+        const float inv_t = 1.0f / temperature;
+        for (int i = 0; i < n; ++i) {
+            s_vals[i] = expf((s_vals[i] - max_l) * inv_t);
+        }
+
+        int keep = n;
+        if (min_p > 0.0f) {
+            const float thresh = s_vals[0] * fminf(min_p, 1.0f);
+            keep = 1;
+            while (keep < n && s_vals[keep] >= thresh) ++keep;
+        }
+
+        double sum_minp = 0.0;
+        for (int i = 0; i < keep; ++i) sum_minp += static_cast<double>(s_vals[i]);
+
+        if (top_p > 0.0f && top_p < 1.0f && sum_minp > 0.0) {
+            const double target = static_cast<double>(top_p) * sum_minp;
+            double cum = 0.0;
+            int keep_p = 0;
+            while (keep_p < keep) {
+                cum += static_cast<double>(s_vals[keep_p]);
+                ++keep_p;
+                if (cum >= target) break;
+            }
+            keep = (keep_p > 0) ? keep_p : 1;
+        }
+
+        double renorm = 0.0;
+        for (int i = 0; i < keep; ++i) renorm += static_cast<double>(s_vals[i]);
+
+        const double r = u01 * renorm;
+        double acc = 0.0;
+        int32_t winner = s_idxs[keep - 1];
+        for (int i = 0; i < keep; ++i) {
+            acc += static_cast<double>(s_vals[i]);
+            if (acc >= r) {
+                winner = s_idxs[i];
+                break;
+            }
+        }
+        *out_id = winner;
+    }
+}
+
 int32_t sample_token_gpu(const float* d_logits,
                          int vocab_size,
                          const SampleParams& params,
@@ -1163,8 +1554,10 @@ int32_t sample_token_gpu(const float* d_logits,
                          void* d_scratch,
                          size_t scratch_bytes,
                          cudaStream_t stream) {
-    // Fast GPU argmax when greedy (temperature <= 0 and no repeat penalty)
-    if (params.temperature <= 1e-5f && params.repeat_penalty <= 1.0f &&
+    if (vocab_size <= 0) return 0;
+
+    // 1. Zero-overhead GPU greedy argmax fast path (no penalties, temperature <= 1e-5)
+    if (params.is_pure_greedy() &&
         d_scratch && scratch_bytes >= 256 * (sizeof(float) + sizeof(int32_t)) + sizeof(int32_t)) {
         constexpr int NBLK = 128;
         float* b_vals = static_cast<float*>(d_scratch);
@@ -1179,7 +1572,113 @@ int32_t sample_token_gpu(const float* d_logits,
         return result;
     }
 
-    // Top-K / Top-P / Min-P / Repeat-penalty sampling
+    // Build deduplicated (token_id, count) penalty table when penalties are enabled
+    const bool has_pen_cfg = params.has_penalties() && !recent_tokens.empty();
+    std::vector<std::pair<int32_t, int32_t>> pen_entries;
+    if (has_pen_cfg) {
+        pen_entries.reserve(std::min<size_t>(recent_tokens.size(), 128));
+        for (int32_t tok : recent_tokens) {
+            if (tok < 0 || tok >= vocab_size) continue;
+            bool found = false;
+            for (auto& kv : pen_entries) {
+                if (kv.first == tok) {
+                    ++kv.second;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) pen_entries.emplace_back(tok, 1);
+        }
+    }
+    const int n_pen = static_cast<int>(pen_entries.size());
+
+    // Advance deterministic host PRNG once per stochastic call (shared across GPU & fallback)
+    double u01 = 0.0;
+    if (params.temperature > 1e-5f) {
+        static thread_local std::mt19937_64 rng(42);
+        static thread_local uint64_t last_seed = 42;
+        if (params.seed != last_seed) {
+            rng.seed(params.seed);
+            last_seed = params.seed;
+        }
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        u01 = dist(rng);
+    }
+
+    // 2. 100% GPU-Native Zero-Stall Path (4-byte D2H return, zero 1 MB logit copy!)
+    if (n_pen <= kMaxPenUnique) {
+        auto& st = gpu_sampler_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.ensure(vocab_size);
+
+        if (n_pen > 0) {
+            for (int i = 0; i < n_pen; ++i) {
+                st.h_pinned_pen[i] = pen_entries[static_cast<size_t>(i)].first;
+                st.h_pinned_pen[kMaxPenUnique + i] = pen_entries[static_cast<size_t>(i)].second;
+            }
+            SONIC_CUDA_CHECK(cudaMemsetAsync(st.d_pen_bits, 0,
+                                             static_cast<size_t>((vocab_size + 31) / 32) * sizeof(uint32_t),
+                                             stream));
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(st.d_pen_ids, st.h_pinned_pen,
+                                             static_cast<size_t>(n_pen) * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice, stream));
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(st.d_pen_counts, st.h_pinned_pen + kMaxPenUnique,
+                                             static_cast<size_t>(n_pen) * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice, stream));
+            const int pen_blocks = (n_pen + 127) / 128;
+            kernel_set_pen_bits<<<pen_blocks, 128, 0, stream>>>(st.d_pen_bits, st.d_pen_ids, n_pen, vocab_size);
+        }
+
+        if (n_pen > 0) {
+            kernel_sample_max_stage1<true><<<kSampleBlocks, 256, 0, stream>>>(
+                d_logits, st.d_blk_vals, st.d_blk_idxs,
+                st.d_pen_bits, st.d_pen_ids, st.d_pen_counts, n_pen,
+                params.repeat_penalty, params.presence_penalty, params.frequency_penalty, vocab_size);
+        } else {
+            kernel_sample_max_stage1<false><<<kSampleBlocks, 256, 0, stream>>>(
+                d_logits, st.d_blk_vals, st.d_blk_idxs,
+                nullptr, nullptr, nullptr, 0, 1.0f, 0.0f, 0.0f, vocab_size);
+        }
+
+        // Penalized greedy fast path (temperature <= 1e-5 with penalties active)
+        if (params.temperature <= 1e-5f) {
+            kernel_sample_max_stage2<<<1, 256, 0, stream>>>(
+                st.d_blk_vals, st.d_blk_idxs, st.d_max_val, st.d_out_id, nullptr, kSampleBlocks);
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(st.h_pinned_out, st.d_out_id, sizeof(int32_t),
+                                             cudaMemcpyDeviceToHost, stream));
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            return *st.h_pinned_out;
+        }
+
+        // Stochastic GPU Top-K + Min-P + Top-P + Multinomial path
+        kernel_sample_max_stage2<<<1, 256, 0, stream>>>(
+            st.d_blk_vals, st.d_blk_idxs, st.d_max_val, st.d_max_idx, st.d_cand_count, kSampleBlocks);
+        if (n_pen > 0) {
+            kernel_sample_gather_cands<true><<<kSampleBlocks, 256, 0, stream>>>(
+                d_logits, st.d_max_val, st.d_cand_vals, st.d_cand_idxs, st.d_cand_count,
+                st.d_pen_bits, st.d_pen_ids, st.d_pen_counts, n_pen,
+                params.repeat_penalty, params.presence_penalty, params.frequency_penalty,
+                params.temperature, params.min_p, vocab_size);
+        } else {
+            kernel_sample_gather_cands<false><<<kSampleBlocks, 256, 0, stream>>>(
+                d_logits, st.d_max_val, st.d_cand_vals, st.d_cand_idxs, st.d_cand_count,
+                nullptr, nullptr, nullptr, 0, 1.0f, 0.0f, 0.0f,
+                params.temperature, params.min_p, vocab_size);
+        }
+        kernel_sample_finalize<<<1, 256, 0, stream>>>(
+            st.d_cand_vals, st.d_cand_idxs, st.d_cand_count, st.d_max_idx, st.d_out_id,
+            params.top_k, params.top_p, params.min_p, params.temperature, u01);
+
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(st.h_pinned_out, st.d_out_id, sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int32_t gpu_tok = *st.h_pinned_out;
+        if (gpu_tok >= 0) {
+            return gpu_tok;
+        }
+    }
+
+    // 3. Exact CPU fallback (only when > 4096 candidates survive cutoff, e.g. uniform logits, or > 512 unique penalties)
     static thread_local std::vector<float> h_logits;
     h_logits.resize(static_cast<size_t>(vocab_size));
     SONIC_CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), d_logits,
@@ -1187,12 +1686,16 @@ int32_t sample_token_gpu(const float* d_logits,
                                      cudaMemcpyDeviceToHost, stream));
     SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    if (params.repeat_penalty > 1.0f && !recent_tokens.empty()) {
-        for (int32_t tok : recent_tokens) {
-            if (tok >= 0 && tok < vocab_size) {
-                float& v = h_logits[static_cast<size_t>(tok)];
-                v = (v > 0.0f) ? (v / params.repeat_penalty) : (v * params.repeat_penalty);
-            }
+    for (const auto& kv : pen_entries) {
+        float& v = h_logits[static_cast<size_t>(kv.first)];
+        if (params.repeat_penalty > 1.0f) {
+            v = (v > 0.0f) ? (v / params.repeat_penalty) : (v * params.repeat_penalty);
+        }
+        if (params.frequency_penalty != 0.0f) {
+            v -= params.frequency_penalty * static_cast<float>(kv.second);
+        }
+        if (params.presence_penalty != 0.0f) {
+            v -= params.presence_penalty;
         }
     }
 
@@ -1205,60 +1708,55 @@ int32_t sample_token_gpu(const float* d_logits,
     static thread_local std::vector<std::pair<float, int32_t>> cands;
     cands.resize(static_cast<size_t>(vocab_size));
     for (int i = 0; i < vocab_size; ++i) {
-        cands[static_cast<size_t>(i)] = {h_logits[static_cast<size_t>(i)], i};
+        const float v = std::isfinite(h_logits[static_cast<size_t>(i)]) ? h_logits[static_cast<size_t>(i)] : -1e38f;
+        cands[static_cast<size_t>(i)] = {v, i};
     }
 
+    auto cand_cmp = [](const auto& a, const auto& b) {
+        return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+    };
     if (k < vocab_size) {
-        std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::nth_element(cands.begin(), cands.begin() + k, cands.end(), cand_cmp);
         cands.resize(static_cast<size_t>(k));
     }
-    std::sort(cands.begin(), cands.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(cands.begin(), cands.end(), cand_cmp);
 
     const float max_l = cands[0].first;
     const float inv_t = 1.0f / params.temperature;
-    double sum = 0.0;
     for (auto& c : cands) {
         c.first = std::exp((c.first - max_l) * inv_t);
-        sum += c.first;
     }
-    for (auto& c : cands) c.first = static_cast<float>(c.first / sum);
 
     // Min-P filter
     if (params.min_p > 0.0f) {
-        const float thresh = cands[0].first * params.min_p;
+        const float thresh = cands[0].first * std::min(params.min_p, 1.0f);
         size_t keep = 1;
         while (keep < cands.size() && cands[keep].first >= thresh) ++keep;
         cands.resize(keep);
     }
 
-    // Top-P nucleus filter
-    if (params.top_p > 0.0f && params.top_p < 1.0f) {
-        float cum = 0.0f;
+    // Top-P nucleus filter (renormalized over surviving min_p candidates)
+    double sum_minp = 0.0;
+    for (const auto& c : cands) sum_minp += static_cast<double>(c.first);
+    if (params.top_p > 0.0f && params.top_p < 1.0f && sum_minp > 0.0) {
+        const double target = static_cast<double>(params.top_p) * sum_minp;
+        double cum = 0.0;
         size_t keep = 0;
         while (keep < cands.size()) {
-            cum += cands[keep].first;
+            cum += static_cast<double>(cands[keep].first);
             ++keep;
-            if (cum >= params.top_p) break;
+            if (cum >= target) break;
         }
         cands.resize(std::max<size_t>(1, keep));
     }
 
     double renorm = 0.0;
-    for (const auto& c : cands) renorm += c.first;
+    for (const auto& c : cands) renorm += static_cast<double>(c.first);
 
-    static thread_local std::mt19937_64 rng(42);
-    static thread_local uint64_t last_seed = 42;
-    if (params.seed != last_seed) {
-        rng.seed(params.seed);
-        last_seed = params.seed;
-    }
-    std::uniform_real_distribution<double> dist(0.0, renorm);
-    double r = dist(rng);
+    const double r = u01 * renorm;
     double acc = 0.0;
     for (const auto& c : cands) {
-        acc += c.first;
+        acc += static_cast<double>(c.first);
         if (acc >= r) return c.second;
     }
     return cands.back().second;

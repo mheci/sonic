@@ -1491,7 +1491,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         SettingsSection::SystemPrompt => render_settings_system_prompt(s, t),
         SettingsSection::Sandbox => render_settings_sandbox(s, t),
         SettingsSection::Projects => render_settings_projects(s, t),
-        SettingsSection::Mcp => render_settings_projects(s, t),
+        SettingsSection::Mcp => super::opencode_views::render_settings_mcp(s, t),
         SettingsSection::Appearance => render_settings_appearance(s, t),
     };
 
@@ -1713,6 +1713,8 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .gap(12.0)
                 .child(
                     col()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(3.0)
                         .child(
                             text("No local models configured yet")
@@ -1726,14 +1728,17 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                 .wrap(),
                         ),
                 )
-                .child(pill_button(
-                    t,
-                    "settings-open-onboarding",
-                    "Set up model",
-                    false,
-                    true,
-                    |app: &mut SonicLinuxApp| app.open_onboarding(OnboardingTab::Download),
-                )),
+                .child(
+                    pill_button(
+                        t,
+                        "settings-open-onboarding",
+                        "Set up model",
+                        false,
+                        true,
+                        |app: &mut SonicLinuxApp| app.open_onboarding(OnboardingTab::Download),
+                    )
+                    .shrink_by(0.0),
+                ),
         );
     } else {
         for (idx, m) in s.config.local_models.iter().enumerate() {
@@ -2082,6 +2087,34 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 false,
                 |app: &mut SonicLinuxApp| app.cycle_temperature(),
             ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Auto-format on edit",
+            "Automatically run rustfmt, biome/prettier, ruff, gofmt, or clang-format after agent file edits",
+            toggle_pill(
+                t,
+                "cfg-llm-auto-format",
+                s.config.auto_format_on_edit,
+                |app: &mut SonicLinuxApp| {
+                    app.config.auto_format_on_edit = !app.config.auto_format_on_edit;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Completion sound chime",
+            "Play a subtle local chime when a long turn finishes or asks a question",
+            toggle_pill(
+                t,
+                "cfg-llm-completion-sound",
+                s.config.completion_sound,
+                |app: &mut SonicLinuxApp| {
+                    app.config.completion_sound = !app.config.completion_sound;
+                },
+            ),
             true,
         ));
 
@@ -2140,10 +2173,14 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(progress_meter(t, vram_ratio, Tone::Accent)),
         );
 
+    let auto_tune_card = render_auto_tune_card(s, t, "settings-llm-autotune");
+
     col()
+        .key("settings-panel-local-llm")
         .w_full()
         .gap(16.0)
         .child(telemetry_strip)
+        .child(auto_tune_card)
         .child(
             col()
                 .w_full()
@@ -2317,6 +2354,7 @@ fn render_settings_system_prompt(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ));
 
     col()
+        .key("settings-panel-system-prompt")
         .w_full()
         .gap(16.0)
         .child(system_prompt_card)
@@ -3375,6 +3413,7 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(blast_card);
 
     col()
+        .key("settings-panel-sandbox")
         .w_full()
         .gap(18.0)
         .child(thread_scope_section)
@@ -3599,6 +3638,7 @@ fn render_settings_projects(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     }
 
     col()
+        .key("settings-panel-projects")
         .w_full()
         .gap(16.0)
         .child(
@@ -3629,75 +3669,88 @@ fn render_settings_projects(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 }
 
 fn render_settings_appearance(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let mut theme_cards = row().w_full().gap(10.0);
-    for mode in ThemeMode::ALL {
-        let preview = SonicTokens::for_mode(mode);
-        let active = s.theme_mode == mode;
-        theme_cards = theme_cards.child(
-            col()
-                .key(format!("settings-theme-{}", mode.id()))
-                .role("button")
-                .label(mode.label())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .grow(1.0)
-                .min_w(0.0)
-                .padding(12.0)
-                .gap(8.0)
-                .radius(10.0)
-                .continuous_corners()
-                .fill(if active {
-                    t.surface_active
-                } else {
-                    t.panel_subtle
-                })
-                .border(
-                    if active { 1.5 } else { t.hairline_width },
-                    if active { t.accent } else { t.border_subtle },
-                )
-                .hover(t.hover)
-                .on_press(move |app: &mut SonicLinuxApp| app.set_theme(mode))
-                .child(
-                    row()
-                        .w_full()
-                        .h(38.0)
-                        .padding(5.0)
-                        .gap(5.0)
-                        .radius(7.0)
-                        .fill(preview.frame)
-                        .border(1.0, preview.border_subtle)
-                        .child(el().w(24.0).h_full().radius(4.0).fill(preview.sidebar))
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .h_full()
-                                .padding(5.0)
-                                .gap(4.0)
-                                .radius(4.0)
-                                .fill(preview.panel)
-                                .child(el().w(44.0).h(5.0).radius(2.0).fill(preview.text))
-                                .child(el().w(28.0).h(4.0).radius(2.0).fill(preview.accent)),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(text(mode.label()).font(t.text_sm_bold()).color(t.text))
-                        .child(if active {
-                            svg_icon(&icons::CIRCLE_CHECK, 14.0, t.accent)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(
-                    text(mode.description())
-                        .font(t.text_xs())
-                        .color(t.text_muted)
-                        .wrap(),
-                ),
-        );
+    let mut theme_grid = col().key("settings-theme-grid").w_full().gap(10.0);
+    for (row_idx, chunk) in ThemeMode::ALL.chunks(4).enumerate() {
+        let mut theme_row = row()
+            .key(format!("settings-theme-row-{row_idx}"))
+            .w_full()
+            .gap(10.0);
+        for &mode in chunk {
+            let preview = SonicTokens::for_mode(mode);
+            let active = s.theme_mode == mode;
+            theme_row = theme_row.child(
+                col()
+                    .key(format!("settings-theme-{}", mode.id()))
+                    .role("button")
+                    .label(mode.label())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(11.0)
+                    .gap(7.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(if active {
+                        t.surface_active
+                    } else {
+                        t.panel_subtle
+                    })
+                    .border(
+                        if active { 1.5 } else { t.hairline_width },
+                        if active { t.accent } else { t.border_subtle },
+                    )
+                    .hover(t.hover)
+                    .on_press(move |app: &mut SonicLinuxApp| app.set_theme(mode))
+                    .child(
+                        row()
+                            .w_full()
+                            .h(34.0)
+                            .padding(4.5)
+                            .gap(4.5)
+                            .radius(7.0)
+                            .fill(preview.frame)
+                            .border(1.0, preview.border_subtle)
+                            .child(el().w(20.0).h_full().radius(4.0).fill(preview.sidebar))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .h_full()
+                                    .padding(4.5)
+                                    .gap(3.5)
+                                    .radius(4.0)
+                                    .fill(preview.panel)
+                                    .child(el().w(38.0).h(4.5).radius(2.0).fill(preview.text))
+                                    .child(el().w(24.0).h(3.5).radius(2.0).fill(preview.accent)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .gap(4.0)
+                            .child(
+                                text(mode.label())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(if active {
+                                svg_icon(&icons::CIRCLE_CHECK, 13.0, t.accent)
+                            } else {
+                                el().key(format!("theme-check-empty-{}", mode.id()))
+                            }),
+                    )
+                    .child(
+                        text(mode.description())
+                            .font(t.text_2xs())
+                            .color(t.text_muted)
+                            .wrap(),
+                    ),
+            );
+        }
+        theme_grid = theme_grid.child(theme_row);
     }
 
     let mut scale_row = row().gap(5.0).center_y();
@@ -3739,52 +3792,122 @@ fn render_settings_appearance(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             |app: &mut SonicLinuxApp| app.locale = Locale::Ar,
         ));
 
-    let shortcuts = [
-        ("Ctrl+K", "Open floating command palette"),
-        ("Ctrl+I", "Toggle floating right inspector card"),
-        ("N", "Start new local thread"),
-        ("j / k", "Move inbox selection down / up"),
-        ("/", "Focus inbox search filter"),
-        ("S / U", "Settle / restore selected thread"),
-        ("Ctrl+Shift+T", "Cycle Obsidian / Light / High-Contrast"),
-    ];
+    let workflow_card = col()
+        .key("settings-appearance-workflow")
+        .w_full()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .child(setting_row(
+            t,
+            "Auto-format on edit",
+            "Format modified files automatically with rustfmt, biome/prettier, ruff, gofmt, or clang-format",
+            toggle_pill(
+                t,
+                "cfg-app-auto-format",
+                s.config.auto_format_on_edit,
+                |app: &mut SonicLinuxApp| {
+                    app.config.auto_format_on_edit = !app.config.auto_format_on_edit;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Completion sound chime",
+            "Play a subtle local audio chime when a long turn completes or requests user input",
+            toggle_pill(
+                t,
+                "cfg-app-completion-sound",
+                s.config.completion_sound,
+                |app: &mut SonicLinuxApp| {
+                    app.config.completion_sound = !app.config.completion_sound;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Desktop attention alerts",
+            "Surface local attention indicators when an approval or question is waiting",
+            toggle_pill(
+                t,
+                "cfg-app-desktop-notifs",
+                s.config.desktop_notifications,
+                |app: &mut SonicLinuxApp| {
+                    app.config.desktop_notifications = !app.config.desktop_notifications;
+                },
+            ),
+            true,
+        ));
+
     let mut shortcut_list = col()
+        .key("settings-keymap-list")
         .w_full()
         .radius(10.0)
         .continuous_corners()
         .fill(t.panel_subtle)
         .border(t.hairline_width, t.border_subtle);
-    for (idx, (keys, desc)) in shortcuts.iter().enumerate() {
-        let is_last = idx + 1 == shortcuts.len();
+    for (idx, entry) in s.config.keymap.iter().enumerate() {
+        let is_last = idx + 1 == s.config.keymap.len();
         shortcut_list = shortcut_list.child(
             row()
+                .key(format!("keymap-row-{}", entry.action))
                 .w_full()
                 .px(14.0)
-                .py(8.0)
+                .py(8.5)
                 .justify_between()
                 .center_y()
+                .gap(10.0)
                 .border_sides(
                     [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
                     t.border_subtle,
                 )
                 .child(
-                    text((*desc).to_owned())
-                        .font(t.text_xs())
-                        .color(t.text_muted),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(entry.label.clone())
+                                .font(t.text_xs_bold())
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(entry.action.clone())
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .nowrap(),
+                        ),
                 )
-                .child(keycap(t, keys)),
+                .child(keycap(t, &entry.binding)),
         );
     }
 
     col()
+        .key("settings-panel-appearance")
         .w_full()
         .gap(16.0)
         .child(
             col()
                 .w_full()
                 .gap(8.0)
-                .child(text("Theme").font(t.text_sm_bold()).color(t.text))
-                .child(theme_cards),
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text("Theme (8 curated palettes)")
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        )
+                        .child(micro_badge(t, s.theme_mode.label(), Tone::Accent)),
+                )
+                .child(theme_grid),
         )
         .child(
             col()
@@ -3813,9 +3936,39 @@ fn render_settings_appearance(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(
-                    text("Keyboard shortcuts")
+                    text("Workflow & feedback")
                         .font(t.text_sm_bold())
                         .color(t.text),
+                )
+                .child(workflow_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text(format!("Keymap ({} shortcuts)", s.config.keymap.len()))
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        )
+                        .child(pill_button(
+                            t,
+                            "cfg-keymap-reset",
+                            "Reset defaults",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.config.keymap =
+                                    crate::opencode_parity::default_keymap_entries();
+                                app.last_notice =
+                                    Some("Restored default desktop keymap.".to_owned());
+                            },
+                        )),
                 )
                 .child(shortcut_list),
         )
@@ -4014,12 +4167,17 @@ pub fn render_soul_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         );
 
     let sidebar_info = col()
-        .w(290.0)
+        .key("soul-sidebar-info")
+        .w(320.0)
         .h_full()
         .min_h(0.0)
         .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(render_auto_tune_card(s, t, "soul-autotune"))
+        .child(render_hermes_memory_quick_inspect_card(t))
         .child(
             surface_card(t)
+                .key("soul-how-it-works")
                 .child(
                     text("How SOUL.md works")
                         .font(t.text_sm_bold())
@@ -4060,6 +4218,7 @@ pub fn render_soul_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         )
         .child(
             surface_card(t)
+                .key("soul-model-tools")
                 .child(
                     text("Model-accessible tools")
                         .font(t.text_sm_bold())
@@ -4493,5 +4652,424 @@ pub fn render_history_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .child(list_col),
                 )
                 .child(detail_pane),
+        )
+}
+
+/// Computes hardware-aware recommended local CUDA engine defaults using `sonic_agentd::autotune`
+/// when an active local model exists on disk, with a clean VRAM fallback when unconfigured.
+struct AutoTuneRecommendation {
+    tier: GpuOffloadTier,
+    kv_quant: KvQuantMode,
+    context_window_k: u32,
+    speculative_mtp: bool,
+    cuda_graphs: bool,
+    flash_attention: bool,
+    lm_head_q4: bool,
+    max_output_tokens: u32,
+    temperature: f32,
+    rationale: String,
+}
+
+fn compute_recommended_defaults(s: &SonicLinuxApp) -> AutoTuneRecommendation {
+    if let Some(entry) = s.active_model_entry()
+        && entry.exists_on_disk()
+    {
+        let mut req = sonic_agentd::AutoTuneRequest::new(&entry.path, s.hardware.clone());
+        req.load_vision = s.config.engine.load_vision_projector;
+        if let Ok(plan) = sonic_agentd::auto_tune_local_model(&req) {
+            let tier = match plan.tier.as_str() {
+                "gpu_only" => GpuOffloadTier::CudaOnly,
+                "gpu_nvme" => GpuOffloadTier::GpuNvme,
+                "gpu_ram_nvme" => GpuOffloadTier::GpuRamNvme,
+                _ => GpuOffloadTier::RamGpu,
+            };
+            let kv_quant = match plan.kv_dtype.as_str() {
+                "f16" => KvQuantMode::Fp16,
+                "fp8" => KvQuantMode::Fp8E4m3,
+                "q8" => KvQuantMode::Q8_0,
+                _ => KvQuantMode::Q4_0,
+            };
+            let ctx_k = (plan.ctx_tokens / 1024).clamp(4, 256);
+            let rationale = format!(
+                "{} ({}) · est {:.0} MiB VRAM · {} ({})",
+                plan.inspection.name,
+                plan.inspection.file_type_name,
+                plan.estimated_vram_mib,
+                plan.sampling.family,
+                plan.reasons
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(plan.sampling.notes.as_str())
+            );
+            return AutoTuneRecommendation {
+                tier,
+                kv_quant,
+                context_window_k: ctx_k,
+                speculative_mtp: plan.use_mtp_tree,
+                cuda_graphs: plan.use_cuda_graphs,
+                flash_attention: plan.use_flash_attention,
+                lm_head_q4: plan.lm_head_q4,
+                max_output_tokens: plan.sampling.recommended_max_output_tokens,
+                temperature: plan.sampling.temperature,
+                rationale,
+            };
+        }
+    }
+
+    let vram_gib = (s.hardware.vram_bytes as f64 / 1_073_741_824.0).max(s.runtime.vram_total_gib);
+    let model_gib = s
+        .active_model_entry()
+        .map(|m| m.size_bytes as f64 / 1_073_741_824.0)
+        .unwrap_or(5.0);
+    let has_mtp = s
+        .active_model_entry()
+        .and_then(|m| m.mtp_path.as_ref())
+        .is_some();
+
+    let (tier, kv_quant, ctx_k, rationale) = if vram_gib >= 20.0 && model_gib + 4.0 <= vram_gib {
+        (
+            GpuOffloadTier::CudaOnly,
+            KvQuantMode::Fp8E4m3,
+            128,
+            format!(
+                "{vram_gib:.0} GiB VRAM fits weights + FP8 KV fully on GPU for peak throughput."
+            ),
+        )
+    } else if vram_gib >= 7.5 && model_gib + 1.5 <= vram_gib {
+        (
+            GpuOffloadTier::CudaOnly,
+            KvQuantMode::Q4_0,
+            128,
+            format!(
+                "{vram_gib:.0} GiB VRAM fits weights on GPU with Q4_0 KV cache at 128K context."
+            ),
+        )
+    } else if vram_gib >= 6.0 {
+        (
+            GpuOffloadTier::RamGpu,
+            KvQuantMode::Q4_0,
+            64,
+            format!("{vram_gib:.0} GiB VRAM paired with RAM+GPU streaming and Q4_0 KV cache."),
+        )
+    } else {
+        (
+            GpuOffloadTier::GpuRamNvme,
+            KvQuantMode::Q4_0,
+            32,
+            "3-tier GPU+RAM+NVMe streaming keeps memory footprint safe on constrained hardware."
+                .to_owned(),
+        )
+    };
+
+    AutoTuneRecommendation {
+        tier,
+        kv_quant,
+        context_window_k: ctx_k,
+        speculative_mtp: has_mtp || vram_gib >= 7.5,
+        cuda_graphs: true,
+        flash_attention: true,
+        lm_head_q4: false,
+        max_output_tokens: 8192,
+        temperature: 0.0,
+        rationale,
+    }
+}
+
+/// One-click Auto-Tune Recommended Defaults card surfaced in Settings -> Models & Speed and SOUL.md.
+fn render_auto_tune_card(s: &SonicLinuxApp, t: &SonicTokens, key_prefix: &'static str) -> El {
+    let rec = compute_recommended_defaults(s);
+    let tier = rec.tier;
+    let kv = rec.kv_quant;
+    let ctx_k = rec.context_window_k;
+    let mtp = rec.speculative_mtp;
+    let cuda_graphs = rec.cuda_graphs;
+    let flash_attn = rec.flash_attention;
+    let lm_head_q4 = rec.lm_head_q4;
+    let max_out = rec.max_output_tokens;
+    let temp = rec.temperature;
+
+    col()
+        .key(format!("{key_prefix}-card"))
+        .w_full()
+        .padding(14.0)
+        .gap(9.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.card)
+        .border(t.hairline_width, t.accent.alpha(0.4))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(7.0)
+                        .center_y()
+                        .child(svg_icon(&icons::SLIDERS, 14.0, t.accent))
+                        .child(
+                            text("Auto-Tune Recommended Defaults")
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        ),
+                )
+                .child(pill_button(
+                    t,
+                    format!("{key_prefix}-apply-btn"),
+                    "Auto-Tune Now",
+                    false,
+                    true,
+                    move |app: &mut SonicLinuxApp| {
+                        app.config.engine.gpu_offload = tier;
+                        app.config.engine.kv_quant = kv;
+                        app.config.engine.context_window_k = ctx_k;
+                        app.config.engine.speculative_mtp_tree = mtp;
+                        app.config.engine.cuda_graphs = cuda_graphs;
+                        app.config.engine.flash_attention = flash_attn;
+                        app.config.engine.lm_head_q4 = lm_head_q4;
+                        app.config.engine.max_output_tokens = max_out;
+                        app.config.engine.temperature = temp;
+                        app.speed_mode = mtp;
+                        app.save_config_to_disk();
+                        app.last_notice = Some(format!(
+                            "Auto-tuned local engine: {} · KV {} · {}k ctx · Fast Mode {}.",
+                            tier.label(),
+                            kv.label(),
+                            ctx_k,
+                            if mtp { "ON" } else { "OFF" }
+                        ));
+                    },
+                )),
+        )
+        .child(
+            text(rec.rationale)
+                .font(t.text_xs())
+                .color(t.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .flex_wrap()
+                .center_y()
+                .child(micro_badge(t, tier.label(), Tone::Accent))
+                .child(micro_badge(t, format!("KV {}", kv.label()), Tone::Info))
+                .child(micro_badge(t, format!("{ctx_k}k ctx"), Tone::Neutral))
+                .child(micro_badge(
+                    t,
+                    if mtp { "MTP Fast ON" } else { "Standard" },
+                    if mtp { Tone::Success } else { Tone::Neutral },
+                )),
+        )
+}
+
+/// Hermes Layered Memory (`MEMORY.md` & `USER.md`) quick-inspect card in `render_soul_view`.
+fn render_hermes_memory_quick_inspect_card(t: &SonicTokens) -> El {
+    let sonic_dir = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".sonic");
+    let mem_path = sonic_dir.join("MEMORY.md");
+    let user_path = sonic_dir.join("USER.md");
+
+    let mem_raw = std::fs::read_to_string(&mem_path).ok();
+    let user_raw = std::fs::read_to_string(&user_path).ok();
+
+    let mem_summary = match &mem_raw {
+        Some(c) if !c.trim().is_empty() => {
+            let preview: String = c.trim().chars().take(180).collect();
+            (format!("{} chars", c.len()), preview, Tone::Success)
+        }
+        Some(_) => (
+            "Empty".to_owned(),
+            "MEMORY.md exists and is ready for pinned engineering facts.".to_owned(),
+            Tone::Neutral,
+        ),
+        None => (
+            "Not initialized".to_owned(),
+            "Stores durable project & workflow memories across sessions.".to_owned(),
+            Tone::Neutral,
+        ),
+    };
+
+    let user_summary = match &user_raw {
+        Some(c) if !c.trim().is_empty() => {
+            let preview: String = c.trim().chars().take(180).collect();
+            (format!("{} chars", c.len()), preview, Tone::Accent)
+        }
+        Some(_) => (
+            "Empty".to_owned(),
+            "USER.md exists and is ready for user profile preferences.".to_owned(),
+            Tone::Neutral,
+        ),
+        None => (
+            "Not initialized".to_owned(),
+            "Stores persistent user profile, stack, and communication habits.".to_owned(),
+            Tone::Neutral,
+        ),
+    };
+
+    let mem_open = mem_path.clone();
+    let user_open = user_path.clone();
+    let mem_init = mem_path.clone();
+    let user_init = user_path.clone();
+
+    col()
+        .key("soul-hermes-memory-card")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(svg_icon(&icons::BRAIN, 13.5, t.accent))
+                        .child(
+                            text("Hermes Layered Memory")
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        ),
+                )
+                .child(if mem_raw.is_none() || user_raw.is_none() {
+                    pill_button(
+                        t,
+                        "hermes-init-memory-btn",
+                        "Init",
+                        false,
+                        false,
+                        move |app: &mut SonicLinuxApp| {
+                            if let Some(parent) = mem_init.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if !mem_init.exists() {
+                                let _ = std::fs::write(
+                                    &mem_init,
+                                    "# MEMORY.md — Durable Engineering Memory\n\n- Record verified repo invariants and recurring fixes here.\n",
+                                );
+                            }
+                            if !user_init.exists() {
+                                let _ = std::fs::write(
+                                    &user_init,
+                                    "# USER.md — Developer Profile\n\n- Preferred toolchains, coding style, and OS environment notes.\n",
+                                );
+                            }
+                            app.last_notice = Some(
+                                "Initialized ~/.sonic/MEMORY.md and ~/.sonic/USER.md.".to_owned(),
+                            );
+                        },
+                    )
+                } else {
+                    micro_badge(t, "Active", Tone::Success)
+                }),
+        )
+        .child(
+            col()
+                .key("hermes-mem-preview")
+                .w_full()
+                .padding(9.0)
+                .gap(5.0)
+                .radius(8.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, t.border_subtle)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text("MEMORY.md")
+                                        .font(t.mono_xs_bold())
+                                        .color(t.text),
+                                )
+                                .child(micro_badge(t, mem_summary.0, mem_summary.2)),
+                        )
+                        .child(
+                            row()
+                                .key("hermes-open-memory-md")
+                                .role("button")
+                                .label("Open MEMORY.md")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .hover(t.hover)
+                                .on_press(move |_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                                    let _ = tx.open_path(&mem_open);
+                                })
+                                .child(text("Open").font(t.mono_xs()).color(t.accent)),
+                        ),
+                )
+                .child(
+                    text(mem_summary.1)
+                        .font(t.mono_xs())
+                        .color(t.text_muted)
+                        .selectable(true)
+                        .wrap(),
+                ),
+        )
+        .child(
+            col()
+                .key("hermes-user-preview")
+                .w_full()
+                .padding(9.0)
+                .gap(5.0)
+                .radius(8.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, t.border_subtle)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text("USER.md")
+                                        .font(t.mono_xs_bold())
+                                        .color(t.text),
+                                )
+                                .child(micro_badge(t, user_summary.0, user_summary.2)),
+                        )
+                        .child(
+                            row()
+                                .key("hermes-open-user-md")
+                                .role("button")
+                                .label("Open USER.md")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .hover(t.hover)
+                                .on_press(move |_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                                    let _ = tx.open_path(&user_open);
+                                })
+                                .child(text("Open").font(t.mono_xs()).color(t.accent)),
+                        ),
+                )
+                .child(
+                    text(user_summary.1)
+                        .font(t.mono_xs())
+                        .color(t.text_muted)
+                        .selectable(true)
+                        .wrap(),
+                ),
         )
 }

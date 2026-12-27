@@ -670,7 +670,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
     const int vocab_size = model_->config().n_vocab;
     const bool use_mtp = req.use_mtp && mtp_.is_loaded() && model_->config().arch == ModelArch::GEMMA4;
     const bool use_hybrid = req.use_spec_hybrid && model_->config().arch == ModelArch::GEMMA4;
-    const bool greedy_mode = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
+    const bool greedy_mode = req.sampling.is_pure_greedy();
     const bool use_tree = req.use_spec_tree && use_mtp && greedy_mode;
     if (use_mtp || use_hybrid) mtp_.reset_stats();
     if (use_mtp) mtp_.prepare_for_prompt(prompt_tokens, compute_stream_.get());

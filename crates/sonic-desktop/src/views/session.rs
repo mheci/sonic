@@ -16,11 +16,12 @@ use rune::{
 use crate::daemon_client::{EngineLoadPhase, GenerationPhase};
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
+use crate::opencode_parity::{PendingQuestion, TodoItem, TodoPriority, TodoStatus};
 use crate::state::{CenterView, ComposerTriggerKind, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     SonicTokens, Tone, apply_composer_elevation, apply_floating_elevation, ghost_icon_button,
-    icons, micro_badge, pill_button, progress_meter, render_markdown, render_streaming_markdown,
-    status_dot, svg_icon,
+    icons, keycap, micro_badge, pill_button, progress_meter, render_markdown,
+    render_streaming_markdown, status_dot, svg_icon,
 };
 
 #[must_use]
@@ -30,6 +31,7 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     }
 
     let mut stream = col()
+        .key("session-timeline-stream")
         .w_full()
         .max_w(860.0)
         .px(32.0)
@@ -40,6 +42,7 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     if let Some(notice) = &s.last_notice {
         stream = stream.child(
             row()
+                .key("session-notice-banner")
                 .w_full()
                 .px(12.0)
                 .py(8.0)
@@ -77,6 +80,11 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .selected()
         .and_then(|thr| thr.pending_approval.clone());
 
+    let pending_question = s
+        .inbox
+        .selected()
+        .and_then(|thr| thr.pending_question.clone());
+
     let running_roles: Vec<_> = s
         .harness
         .swarm
@@ -84,7 +92,22 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .filter(|r| r.status == AgentRoleStatus::Running)
         .collect();
 
+    let find_query = if s.session_find_open {
+        s.session_find_input.text.trim().to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let mut find_match_count = 0usize;
+
     if let Some(thr) = s.inbox.selected() {
+        if !thr.snapshots.is_empty() || !thr.unrevert_stack.is_empty() {
+            stream = stream.child(render_snapshot_revert_bar(t, thr));
+        }
+
+        if !thr.todos.is_empty() {
+            stream = stream.child(render_session_todo_widget(t, &thr.todos));
+        }
+
         let thread_id = thr.id.clone();
         let mut inserted_swarm_summary = false;
         let last_asst_id = thr
@@ -96,7 +119,12 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         for entry in &thr.timeline {
             let is_bookmarked = thr.bookmarked_entries.iter().any(|b| b == &entry.id);
             let is_last_asst = last_asst_id.as_deref() == Some(entry.id.as_str());
-            stream = stream.child(render_timeline_entry(
+            let is_find_hit =
+                !find_query.is_empty() && entry.body.to_ascii_lowercase().contains(&find_query);
+            if is_find_hit {
+                find_match_count += 1;
+            }
+            let rendered_entry = render_timeline_entry(
                 s,
                 t,
                 &thread_id,
@@ -104,7 +132,24 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 &thr.model,
                 is_bookmarked,
                 is_last_asst,
-            ));
+            );
+            if is_find_hit {
+                stream = stream.child(
+                    col()
+                        .key(format!("tl-find-wrap-{}", entry.id))
+                        .w_full()
+                        .pl(10.0)
+                        .py(4.0)
+                        .gap(4.0)
+                        .radius(8.0)
+                        .fill(t.accent_subtle)
+                        .border_sides([0.0, 0.0, 0.0, 2.5], t.accent)
+                        .child(micro_badge(t, "Find match", Tone::Accent))
+                        .child(rendered_entry),
+                );
+            } else {
+                stream = stream.child(rendered_entry);
+            }
             // Right after the first UserPrompt on an active Running thread, show the clean
             // T3 Code inline subagent coordination summary matching the reference layout
             if !inserted_swarm_summary
@@ -202,6 +247,7 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             let names: Vec<&str> = running_roles.iter().map(|r| r.name.as_str()).collect();
             stream = stream.child(
                 row()
+                    .key("session-running-subagents")
                     .w_full()
                     .pt(4.0)
                     .gap(8.0)
@@ -259,12 +305,42 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .min_h(0.0)
-        .child(timeline_scroll);
+        .min_h(0.0);
+
+    if s.session_find_open {
+        view = view.child(render_session_find_bar(s, t, find_match_count));
+    }
+
+    view = view.child(timeline_scroll);
+
+    if let Some((ref btw_q, ref btw_a)) = s.btw_banner {
+        view = view.child(
+            row()
+                .key("session-btw-wrap")
+                .w_full()
+                .center()
+                .px(28.0)
+                .pb(8.0)
+                .child(render_btw_side_card(t, btw_q, btw_a)),
+        );
+    }
+
+    if let Some(ref q) = pending_question {
+        view = view.child(
+            row()
+                .key("session-question-wrap")
+                .w_full()
+                .center()
+                .px(28.0)
+                .pb(8.0)
+                .child(render_pending_question_card(s, t, q)),
+        );
+    }
 
     if let Some(req) = pending_approval {
         view = view.child(
             row()
+                .key("session-approval-wrap")
                 .w_full()
                 .center()
                 .px(28.0)
@@ -275,6 +351,7 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     view.child(
         row()
+            .key("session-composer-wrap")
             .w_full()
             .center()
             .px(32.0)
@@ -661,7 +738,12 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .border(t.hairline_width, t.border_strong);
 
     if !s.context_pills.is_empty() {
-        let mut ctx_row = row().w_full().gap(5.0).flex_wrap().center_y();
+        let mut ctx_row = row()
+            .key("composer-ctx-pills")
+            .w_full()
+            .gap(5.0)
+            .flex_wrap()
+            .center_y();
         for pill in &s.context_pills {
             let p_rm = pill.clone();
             let (badge_txt, badge_tone, short_label) =
@@ -799,6 +881,61 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                         .color(t.text_muted)
                         .nowrap(),
                 ),
+        )
+        .child(
+            row()
+                .key("composer-paste-img-btn")
+                .role("button")
+                .label("Paste clipboard image (Ctrl+Shift+V)")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .continuous_corners()
+                .hover(t.hover)
+                .center()
+                .on_press(|app: &mut SonicLinuxApp| app.paste_clipboard_image())
+                .child(svg_icon(&icons::COPY, 13.0, t.text_muted)),
+        )
+        .child(
+            row()
+                .key("composer-voice-btn")
+                .role("button")
+                .label(if s.dictation_active {
+                    "Stop voice dictation"
+                } else {
+                    "Push-to-talk voice dictation"
+                })
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .continuous_corners()
+                .fill(if s.dictation_active {
+                    t.danger_subtle
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    t.hairline_width,
+                    if s.dictation_active {
+                        t.danger.alpha(0.55)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover(t.hover)
+                .center()
+                .on_press(|app: &mut SonicLinuxApp| app.toggle_voice_dictation())
+                .child(svg_icon(
+                    &icons::WAVEFORM,
+                    13.0,
+                    if s.dictation_active {
+                        t.danger
+                    } else {
+                        t.text_muted
+                    },
+                )),
         )
         .child(
             row()
@@ -1122,6 +1259,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         });
 
     let toolbar = row()
+        .key("composer-toolbar")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
@@ -1132,7 +1270,11 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
 
     let composer_card = apply_composer_elevation(t, box_col.child(input).child(toolbar));
 
-    let mut stack = col().w_full().max_w(max_width).gap(6.0);
+    let mut stack = col()
+        .key("composer-stack")
+        .w_full()
+        .max_w(max_width)
+        .gap(6.0);
 
     // Floating interactive autocomplete popover for `/skills`, `@files`, and `$subagents/macros`
     if let Some((trig_kind, items)) = s.active_composer_completions() {
@@ -2240,5 +2382,493 @@ fn msg_action_chip(
                 .font(t.text_2xs())
                 .color(t.text_faint)
                 .nowrap(),
+        )
+}
+
+/// In-session `Ctrl+F` transcript find bar docked at the top of the active Session canvas.
+fn render_session_find_bar(s: &SonicLinuxApp, t: &SonicTokens, match_count: usize) -> El {
+    let has_query = !s.session_find_input.text.trim().is_empty();
+    let badge_lbl = if !has_query {
+        "Find in transcript".to_owned()
+    } else if match_count == 1 {
+        "1 match".to_owned()
+    } else {
+        format!("{match_count} matches")
+    };
+    let badge_tone = if !has_query {
+        Tone::Neutral
+    } else if match_count > 0 {
+        Tone::Accent
+    } else {
+        Tone::Warning
+    };
+
+    row()
+        .key("session-find-bar")
+        .w_full()
+        .px(24.0)
+        .py(8.0)
+        .gap(10.0)
+        .fill(t.panel_subtle)
+        .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_strong)
+        .center_y()
+        .child(svg_icon(&icons::MAGNIFYING_GLASS, 13.5, t.accent))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .max_w(440.0)
+                .px(9.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(t.composer_bg)
+                .border(t.hairline_width, t.border_strong)
+                .child(
+                    text_input(&s.session_find_input, t.text_xs())
+                        .key("session-find-input")
+                        .label("Find in active session transcript")
+                        .w_full()
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text)
+                        .placeholder(
+                            "Search turns, code blocks, and tool outputs...",
+                            t.text_faint,
+                        )
+                        .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                            &mut app.session_find_input
+                        })),
+                ),
+        )
+        .child(micro_badge(t, badge_lbl, badge_tone))
+        .child(if has_query {
+            pill_button(
+                t,
+                "session-find-clear",
+                "Clear",
+                false,
+                false,
+                |app: &mut SonicLinuxApp| {
+                    app.session_find_input.text.clear();
+                    app.session_find_input.focus = 0;
+                    app.session_find_input.anchor = 0;
+                },
+            )
+        } else {
+            el().key("session-find-clear-empty")
+        })
+        .child(
+            row()
+                .key("session-find-close")
+                .role("button")
+                .label("Close transcript find bar")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(3.0)
+                .gap(5.0)
+                .radius(6.0)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|app: &mut SonicLinuxApp| {
+                    app.session_find_open = false;
+                })
+                .child(keycap(t, "Esc"))
+                .child(svg_icon(&icons::CLOSE, 12.0, t.text_muted)),
+        )
+}
+
+/// Floating `/btw` side-channel answer card rendered without polluting the main session transcript.
+fn render_btw_side_card(t: &SonicTokens, question: &str, answer: &str) -> El {
+    let copy_ans = answer.to_owned();
+    apply_floating_elevation(
+        t,
+        col()
+            .key("session-btw-card")
+            .w_full()
+            .max_w(860.0)
+            .padding(14.0)
+            .gap(8.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(t.card)
+            .border(1.0, t.info.alpha(0.45))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .child(micro_badge(t, "/btw side answer", Tone::Info))
+                            .child(
+                                text(question.to_owned())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .key("btw-copy-btn")
+                                    .role("button")
+                                    .label("Copy side answer")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(7.0)
+                                    .py(3.5)
+                                    .gap(4.0)
+                                    .radius(6.0)
+                                    .fill(t.panel_subtle)
+                                    .border(t.hairline_width, t.border_subtle)
+                                    .hover(t.hover)
+                                    .center_y()
+                                    .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                                        tx.copy(copy_ans.clone());
+                                        app.last_notice = Some("Copied /btw answer.".to_owned());
+                                    })
+                                    .child(svg_icon(&icons::COPY, 11.5, t.text_muted))
+                                    .child(text("Copy").font(t.text_2xs()).color(t.text_muted)),
+                            )
+                            .child(pill_button(
+                                t,
+                                "btw-dismiss-btn",
+                                "Dismiss",
+                                false,
+                                false,
+                                |app: &mut SonicLinuxApp| app.btw_banner = None,
+                            )),
+                    ),
+            )
+            .child(render_markdown(t, "session-btw-md", answer)),
+    )
+}
+
+/// Interactive `ask_user` question card with clickable option pills and freeform input.
+fn render_pending_question_card(s: &SonicLinuxApp, t: &SonicTokens, q: &PendingQuestion) -> El {
+    let mut card = col()
+        .key("session-question-card")
+        .w_full()
+        .max_w(860.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.composer_bg)
+        .border(1.0, t.accent.alpha(0.55))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(svg_icon(&icons::INFO, 15.0, t.accent))
+                        .child(
+                            text(if q.header.trim().is_empty() {
+                                "Agent Question".to_owned()
+                            } else {
+                                q.header.clone()
+                            })
+                            .font(t.text_sm_bold())
+                            .color(t.text),
+                        ),
+                )
+                .child(micro_badge(t, "ask_user · input needed", Tone::Accent)),
+        )
+        .child(
+            text(q.question.clone())
+                .font(t.text_body())
+                .color(t.text)
+                .selectable(true)
+                .wrap(),
+        );
+
+    if !q.options.is_empty() {
+        let mut opts_row = row()
+            .key("question-options-row")
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y();
+        for (idx, opt) in q.options.iter().enumerate() {
+            let answer_val = opt.label.clone();
+            opts_row = opts_row.child(
+                col()
+                    .key(format!("question-opt-{idx}"))
+                    .role("button")
+                    .label(opt.label.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(11.0)
+                    .py(7.0)
+                    .gap(2.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(t.panel_subtle)
+                    .border(t.hairline_width, t.accent.alpha(0.4))
+                    .hover(t.hover)
+                    .on_press(move |app: &mut SonicLinuxApp| {
+                        app.answer_pending_question(&answer_val);
+                    })
+                    .child(
+                        text(opt.label.clone())
+                            .font(t.text_xs_bold())
+                            .color(t.accent)
+                            .nowrap(),
+                    )
+                    .child(if opt.description.trim().is_empty() {
+                        el().key(format!("q-opt-desc-empty-{idx}"))
+                    } else {
+                        text(opt.description.clone())
+                            .key(format!("q-opt-desc-{idx}"))
+                            .font(t.text_2xs())
+                            .color(t.text_muted)
+                            .max_w(260.0)
+                            .wrap()
+                    }),
+            );
+        }
+        card = card.child(opts_row);
+    }
+
+    if q.allow_freeform || q.options.is_empty() {
+        card = card.child(
+            row()
+                .key("question-freeform-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(t.panel)
+                        .border(t.hairline_width, t.border_strong)
+                        .child(
+                            text_input(&s.question_answer_input, t.text_xs())
+                                .key("session-question-input")
+                                .label("Type custom answer to agent question")
+                                .w_full()
+                                .fill(Color::TRANSPARENT)
+                                .color(t.text)
+                                .placeholder(
+                                    "Or type a custom answer and press Enter...",
+                                    t.text_faint,
+                                )
+                                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                    &mut app.question_answer_input
+                                }))
+                                .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                                    let ans = app.question_answer_input.text.clone();
+                                    app.answer_pending_question(&ans);
+                                }),
+                        ),
+                )
+                .child(pill_button(
+                    t,
+                    "question-submit-btn",
+                    "Send answer",
+                    false,
+                    true,
+                    |app: &mut SonicLinuxApp| {
+                        let ans = app.question_answer_input.text.clone();
+                        app.answer_pending_question(&ans);
+                    },
+                )),
+        );
+    }
+
+    apply_composer_elevation(t, card)
+}
+
+/// Live Session Todo Checklist widget (`todo_write` / `todo_read`).
+fn render_session_todo_widget(t: &SonicTokens, todos: &[TodoItem]) -> El {
+    let done_cnt = todos
+        .iter()
+        .filter(|i| i.status == TodoStatus::Completed)
+        .count();
+    let total = todos.len();
+    let ratio = if total > 0 {
+        done_cnt as f32 / total as f32
+    } else {
+        0.0
+    };
+
+    let mut rows = col().key("session-todo-rows").w_full().gap(4.0);
+    for (idx, item) in todos.iter().enumerate() {
+        let is_done = item.status == TodoStatus::Completed;
+        let tone = match item.status {
+            TodoStatus::Completed => Tone::Success,
+            TodoStatus::InProgress => Tone::Accent,
+            TodoStatus::Cancelled => Tone::Neutral,
+            TodoStatus::Pending => match item.priority {
+                TodoPriority::High => Tone::Warning,
+                _ => Tone::Neutral,
+            },
+        };
+        let status_icon = match item.status {
+            TodoStatus::Completed => &icons::CIRCLE_CHECK,
+            TodoStatus::Cancelled => &icons::CIRCLE_X,
+            _ => &icons::CHECKLIST,
+        };
+        rows = rows.child(
+            row()
+                .key(format!("session-todo-{}", item.id))
+                .role("button")
+                .label(format!("Cycle status for {}", item.content))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .radius(7.0)
+                .hover(t.hover)
+                .justify_between()
+                .center_y()
+                .on_press(move |app: &mut SonicLinuxApp| {
+                    if let Some(thr) = app.inbox.selected_mut()
+                        && let Some(todo) = thr.todos.get_mut(idx)
+                    {
+                        todo.status = todo.status.next();
+                    }
+                    app.persist_sessions();
+                })
+                .child(
+                    row()
+                        .gap(7.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .child(svg_icon(status_icon, 13.0, t.tone_fg(tone)))
+                        .child(
+                            text(item.content.clone())
+                                .font(if is_done {
+                                    t.text_xs()
+                                } else {
+                                    t.text_xs_bold()
+                                })
+                                .color(if is_done { t.text_faint } else { t.text })
+                                .wrap(),
+                        ),
+                )
+                .child(micro_badge(t, item.status.label(), tone)),
+        );
+    }
+
+    col()
+        .key("session-todo-widget")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(7.0)
+                        .center_y()
+                        .child(svg_icon(&icons::CHECKLIST, 13.5, t.accent))
+                        .child(
+                            text(format!("Session Checklist · {done_cnt}/{total} done"))
+                                .font(t.text_xs_bold())
+                                .color(t.text),
+                        ),
+                )
+                .child(progress_meter(t, ratio, Tone::Success)),
+        )
+        .child(rows)
+}
+
+/// One-click Workspace Snapshot Revert / Unrevert bar when turn checkpoints exist.
+fn render_snapshot_revert_bar(t: &SonicTokens, thr: &crate::inbox::InboxThread) -> El {
+    let latest_snap = thr.snapshots.last();
+    let latest_unrev = thr.unrevert_stack.last();
+    let label = if let Some(snap) = latest_snap {
+        format!("Checkpoint: {} ({} file(s))", snap.label, snap.files.len())
+    } else if let Some(unrev) = latest_unrev {
+        format!("Reverted: {} (ready to unrevert)", unrev.label)
+    } else {
+        "Workspace checkpoints".to_owned()
+    };
+
+    row()
+        .key("session-snapshot-bar")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_strong)
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .gap(7.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .child(svg_icon(&icons::RESET, 13.5, t.accent))
+                .child(text(label).font(t.text_xs_bold()).color(t.text).truncate())
+                .child(micro_badge(
+                    t,
+                    format!("{} saved", thr.snapshots.len()),
+                    Tone::Neutral,
+                )),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .shrink_by(0.0)
+                .center_y()
+                .child(if !thr.snapshots.is_empty() {
+                    pill_button(
+                        t,
+                        "snapshot-revert-btn",
+                        "Revert turn",
+                        false,
+                        false,
+                        |app: &mut SonicLinuxApp| app.revert_latest_snapshot(),
+                    )
+                } else {
+                    el().key("snapshot-revert-empty")
+                })
+                .child(if !thr.unrevert_stack.is_empty() {
+                    pill_button(
+                        t,
+                        "snapshot-unrevert-btn",
+                        "Unrevert",
+                        false,
+                        true,
+                        |app: &mut SonicLinuxApp| app.unrevert_latest_snapshot(),
+                    )
+                } else {
+                    el().key("snapshot-unrevert-empty")
+                }),
         )
 }

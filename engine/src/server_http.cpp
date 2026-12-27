@@ -2,6 +2,7 @@
 #include "sonic/json.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -182,6 +183,195 @@ json::Value make_telemetry_json(const TelemetrySnapshot& t) {
     j["model_loaded"] = t.model_loaded;
     j["mmproj_loaded"] = t.mmproj_loaded;
     j["mtp_loaded"] = t.mtp_loaded;
+    return j;
+}
+
+const char* tier_mode_str(MemoryTierMode m) {
+    switch (m) {
+        case MemoryTierMode::GPU_ONLY: return "gpu_only";
+        case MemoryTierMode::GPU_RAM: return "gpu_ram";
+        case MemoryTierMode::GPU_NVME: return "gpu_nvme";
+        case MemoryTierMode::GPU_RAM_NVME: return "gpu_ram_nvme";
+        default: return "auto";
+    }
+}
+
+const char* kv_dtype_str(KVCacheDType dt) {
+    switch (dt) {
+        case KVCacheDType::FP8_E4M3: return "fp8";
+        case KVCacheDType::Q8_0: return "q8";
+        case KVCacheDType::Q4_0: return "q4";
+        case KVCacheDType::BF16: return "bf16";
+        default: return "f16";
+    }
+}
+
+std::string lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+json::Value make_recommended_sampling_json(const std::string& arch_raw, const std::string& name_raw) {
+    const std::string arch = lower_ascii(arch_raw);
+    const std::string name = lower_ascii(name_raw);
+
+    std::string family = "generic";
+    double temp = 0.7;
+    double top_p = 0.9;
+    int top_k = 40;
+    double min_p = 0.05;
+    double repeat_penalty = 1.05;
+    bool supports_thinking = false;
+    int max_out = 4096;
+    int ctx_k = 16;
+    std::string notes = "Balanced general-purpose sampling defaults.";
+
+    if (arch == "gemma4" || arch == "gemma4-assistant" ||
+        name.find("gemma-4") != std::string::npos || name.find("gemma4") != std::string::npos) {
+        family = "gemma4";
+        temp = 1.0; top_p = 0.95; top_k = 64; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = true; max_out = 8192; ctx_k = 128;
+        notes = "Google Gemma 4 official baseline (temp=1.0, top_p=0.95, top_k=64); thinking OFF by default in Sonic.";
+    } else if (arch.find("gpt-oss") != std::string::npos || name.find("gpt-oss") != std::string::npos ||
+               name.find("gpt_oss") != std::string::npos) {
+        family = "gpt-oss";
+        temp = 1.0; top_p = 1.0; top_k = 0; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = true; max_out = 16384; ctx_k = 64;
+        notes = "OpenAI gpt-oss official Harmony defaults (temp=1.0, top_p=1.0, top_k=0).";
+    } else if ((arch.find("qwen3") != std::string::npos || name.find("qwen3") != std::string::npos) &&
+               name.find("coder") != std::string::npos) {
+        family = "qwen3-coder";
+        temp = 0.7; top_p = 0.8; top_k = 20; min_p = 0.0; repeat_penalty = 1.05;
+        supports_thinking = true; max_out = 16384; ctx_k = 64;
+        notes = "Qwen3-Coder official non-thinking defaults (temp=0.7, top_p=0.8, top_k=20, repeat_penalty=1.05).";
+    } else if (arch.find("qwen3") != std::string::npos || name.find("qwen3") != std::string::npos) {
+        family = "qwen3";
+        temp = 0.7; top_p = 0.8; top_k = 20; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = true; max_out = 8192; ctx_k = 32;
+        notes = "Qwen3 official non-thinking defaults (temp=0.7, top_p=0.8, top_k=20).";
+    } else if (arch.find("qwen2") != std::string::npos || name.find("qwen2.5") != std::string::npos) {
+        family = "qwen2.5";
+        temp = 0.7; top_p = 0.8; top_k = 20; min_p = 0.0; repeat_penalty = 1.05;
+        supports_thinking = false; max_out = 8192; ctx_k = 32;
+        notes = "Qwen2.5 official defaults (temp=0.7, top_p=0.8, top_k=20, repeat_penalty=1.05).";
+    } else if ((arch.find("deepseek") != std::string::npos || name.find("deepseek") != std::string::npos) &&
+               (name.find("-r1") != std::string::npos || name.find("_r1") != std::string::npos)) {
+        family = "deepseek-r1";
+        temp = 0.6; top_p = 0.95; top_k = 40; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = true; max_out = 16384; ctx_k = 32;
+        notes = "DeepSeek-R1 official sampling (temp=0.6, top_p=0.95).";
+    } else if (arch.find("deepseek") != std::string::npos || name.find("deepseek") != std::string::npos) {
+        family = "deepseek-v3";
+        temp = 0.3; top_p = 0.95; top_k = 40; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = (name.find("v3.1") != std::string::npos || name.find("v3.2") != std::string::npos);
+        max_out = 8192; ctx_k = 32;
+        notes = "DeepSeek-V3 coding-balanced defaults (temp=0.3, top_p=0.95).";
+    } else if (name.find("devstral") != std::string::npos) {
+        family = "devstral";
+        temp = 0.15; top_p = 0.95; top_k = 0; min_p = 0.01; repeat_penalty = 1.0;
+        supports_thinking = false; max_out = 8192; ctx_k = 64;
+        notes = "Mistral Devstral official generation_config defaults (temp=0.15, min_p=0.01).";
+    } else if (arch.find("mistral") != std::string::npos || name.find("mistral") != std::string::npos ||
+               name.find("codestral") != std::string::npos) {
+        family = "mistral";
+        temp = (name.find("codestral") != std::string::npos) ? 0.2 : 0.3;
+        top_p = 0.95; top_k = 0; min_p = 0.05; repeat_penalty = 1.0;
+        supports_thinking = (name.find("magistral") != std::string::npos);
+        max_out = 8192; ctx_k = 32;
+        notes = "Mistral AI low-temperature instruct/coding defaults.";
+    } else if (arch.find("phi") != std::string::npos || name.find("phi-4") != std::string::npos ||
+               name.find("phi4") != std::string::npos) {
+        family = "phi4";
+        const bool is_reason = (name.find("reason") != std::string::npos);
+        temp = is_reason ? 0.8 : 0.1;
+        top_p = is_reason ? 0.95 : 0.7;
+        top_k = 40; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = is_reason; max_out = is_reason ? 8192 : 4096; ctx_k = 16;
+        notes = "Microsoft Phi-4 official defaults (temp=0.1, top_p=0.7).";
+    } else if (arch == "llama" || name.find("llama-3") != std::string::npos || name.find("llama3") != std::string::npos) {
+        family = "llama3";
+        temp = 0.6; top_p = 0.9; top_k = 40; min_p = 0.0; repeat_penalty = 1.0;
+        supports_thinking = false; max_out = 8192; ctx_k = 32;
+        notes = "Meta Llama 3.1/3.2/3.3 official instruction defaults (temp=0.6, top_p=0.9).";
+    }
+
+    json::Value s = json::Value::object();
+    s["family"] = family;
+    s["temperature"] = temp;
+    s["top_p"] = top_p;
+    s["top_k"] = top_k;
+    s["min_p"] = min_p;
+    s["repeat_penalty"] = repeat_penalty;
+    s["supports_thinking"] = supports_thinking;
+    s["recommended_thinking"] = false;
+    s["recommended_max_output_tokens"] = max_out;
+    s["recommended_ctx_k"] = ctx_k;
+    s["notes"] = notes;
+    return s;
+}
+
+json::Value make_autotune_json(SonicEngine& engine) {
+    const TelemetrySnapshot t = engine.telemetry();
+    const GpuMemoryInfo gi = query_gpu_memory_info(0);
+    const LoadOptions& opts = engine.load_options();
+    const auto& sdef = http_spec_defaults();
+
+    json::Value j = json::Value::object();
+    j["model_loaded"] = engine.is_loaded();
+
+    std::string arch_name;
+    std::string model_name;
+    int model_max_ctx = 0;
+    int shared_kv_layers = 0;
+    int swa_window = 0;
+    if (engine.is_loaded()) {
+        const ModelConfig& cfg = engine.model_config();
+        arch_name = cfg.arch_name;
+        model_name = cfg.model_name;
+        model_max_ctx = cfg.max_context;
+        shared_kv_layers = cfg.shared_kv_layers;
+        swa_window = cfg.swa_window;
+    }
+    j["architecture"] = arch_name;
+    j["model_name"] = model_name;
+
+    json::Value gpu = json::Value::object();
+    gpu["name"] = gi.device_name;
+    gpu["sm_major"] = gi.sm_major;
+    gpu["sm_minor"] = gi.sm_minor;
+    gpu["vram_total_bytes"] = static_cast<uint64_t>(gi.total_bytes);
+    gpu["vram_free_bytes"] = static_cast<uint64_t>(gi.free_bytes);
+    gpu["vram_used_bytes"] = static_cast<uint64_t>(t.vram_used_bytes);
+    gpu["vram_budget_bytes"] = static_cast<uint64_t>(opts.vram_budget_bytes);
+    j["gpu"] = std::move(gpu);
+
+    json::Value active = json::Value::object();
+    active["tier"] = tier_mode_str(opts.tier_mode);
+    active["kv_dtype"] = kv_dtype_str(opts.kv_dtype);
+    active["max_context"] = opts.max_context;
+    active["model_max_context"] = model_max_ctx;
+    active["lm_head_q4"] = opts.lm_head_q4;
+    active["mmproj_loaded"] = t.mmproj_loaded;
+    active["mtp_loaded"] = t.mtp_loaded;
+    active["use_mtp"] = t.mtp_loaded && sdef.use_mtp.load(std::memory_order_relaxed);
+    active["use_spec_tree"] = t.mtp_loaded && sdef.use_spec_tree.load(std::memory_order_relaxed);
+    active["use_spec_hybrid"] = t.mtp_loaded && sdef.use_spec_hybrid.load(std::memory_order_relaxed);
+    active["enable_thinking"] = sdef.enable_thinking.load(std::memory_order_relaxed);
+    j["active_config"] = std::move(active);
+
+    const auto& kv = engine.kv_cache();
+    json::Value kvj = json::Value::object();
+    kvj["vram_bytes"] = static_cast<uint64_t>(kv.vram_bytes());
+    kvj["pages_vram"] = static_cast<int>(kv.pages_in_vram());
+    kvj["seq_len"] = kv.seq_len();
+    kvj["physical_layers"] = kv.num_physical_layers();
+    kvj["shared_kv_layers"] = shared_kv_layers;
+    kvj["swa_window"] = swa_window;
+    j["kv_cache"] = std::move(kvj);
+
+    j["recommended_sampling"] = make_recommended_sampling_json(arch_name, model_name);
     return j;
 }
 
@@ -392,6 +582,13 @@ void HttpServer::handle_client(intptr_t sock_fd) {
         return;
     }
 
+    // ---- GET /v1/autotune ----
+    if (method == "GET" && (path == "/v1/autotune" || path == "/sonic/v1/autotune")) {
+        send_json_response(s, 200, "OK", make_autotune_json(engine_).dump());
+        close_sock(s);
+        return;
+    }
+
     // ---- GET /sonic/v1/kv/stats ----
     if (method == "GET" && path == "/sonic/v1/kv/stats") {
         const auto& kv = engine_.kv_cache();
@@ -531,6 +728,12 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             if (j.contains("repeat_penalty")) {
                 greq.sampling.repeat_penalty = static_cast<float>(j.at("repeat_penalty").as_double(1.0));
             }
+            if (j.contains("presence_penalty")) {
+                greq.sampling.presence_penalty = static_cast<float>(j.at("presence_penalty").as_double(0.0));
+            }
+            if (j.contains("frequency_penalty")) {
+                greq.sampling.frequency_penalty = static_cast<float>(j.at("frequency_penalty").as_double(0.0));
+            }
             if (j.contains("seed")) {
                 greq.sampling.seed = j.at("seed").as_u64(42);
             }
@@ -651,6 +854,18 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             greq.sampling.temperature = static_cast<float>(j.at("temperature").as_double(0.7));
             greq.sampling.top_p = static_cast<float>(j.at("top_p").as_double(0.95));
             greq.sampling.top_k = static_cast<int>(j.at("top_k").as_i64(64));
+            if (j.contains("min_p")) {
+                greq.sampling.min_p = static_cast<float>(j.at("min_p").as_double(0.05));
+            }
+            if (j.contains("repeat_penalty")) {
+                greq.sampling.repeat_penalty = static_cast<float>(j.at("repeat_penalty").as_double(1.0));
+            }
+            if (j.contains("presence_penalty")) {
+                greq.sampling.presence_penalty = static_cast<float>(j.at("presence_penalty").as_double(0.0));
+            }
+            if (j.contains("frequency_penalty")) {
+                greq.sampling.frequency_penalty = static_cast<float>(j.at("frequency_penalty").as_double(0.0));
+            }
             if (j.contains("stop_sequences") && j.at("stop_sequences").is_array()) {
                 for (const auto& item : j.at("stop_sequences").as_array()) {
                     if (item.is_string()) {

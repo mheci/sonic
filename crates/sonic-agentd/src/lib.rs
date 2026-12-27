@@ -3,6 +3,7 @@
 //! and all Sonic agent, worktree, memory, context, skills, MCP, sandbox, cron, extensibility,
 //! and benchmark capabilities.
 
+pub mod autotune;
 pub mod benchmarks;
 pub mod catalog;
 pub mod downloader;
@@ -11,6 +12,7 @@ pub(crate) mod harness_routes;
 pub mod server;
 pub mod state;
 
+pub use autotune::*;
 pub use benchmarks::{
     BenchmarkLogEvent, BenchmarkReport, BenchmarkRunSnapshot, BenchmarkRunState, BenchmarkRunner,
     HardwareSpecEntry, HeadToHeadBenchmarkRow, MemoryTierBenchmarkRow, OptimizationIterationRow,

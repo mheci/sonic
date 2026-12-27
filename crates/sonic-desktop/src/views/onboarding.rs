@@ -48,6 +48,7 @@ pub fn render_onboarding_modal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let has_models = !s.config.local_models.is_empty();
 
     let header = row()
+        .key("onboarding-header")
         .w_full()
         .px(22.0)
         .py(18.0)
@@ -108,6 +109,7 @@ pub fn render_onboarding_modal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         );
 
     let tab_bar = row()
+        .key("onboarding-tab-bar")
         .w_full()
         .px(22.0)
         .py(10.0)
@@ -150,9 +152,9 @@ pub fn render_onboarding_modal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             .clip_rounded(14.0)
             .on_press(|_app: &mut SonicLinuxApp| {})
             .child(header)
-            .child(hairline_h(t))
+            .child(hairline_h(t).key("onboarding-div-1"))
             .child(tab_bar)
-            .child(hairline_h(t))
+            .child(hairline_h(t).key("onboarding-div-2"))
             .child(body),
     );
 
@@ -228,7 +230,12 @@ fn onboarding_tab_btn(
 fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let ob = &s.onboarding;
 
-    let mut platform_row = row().w_full().gap(6.0).center_y().flex_wrap();
+    let mut platform_row = row()
+        .key("ob-dl-platform-row")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
     for (src, label) in REMOTE_PLATFORMS {
         let active = ob.platform == src;
         platform_row = platform_row.child(pill_button(
@@ -242,6 +249,7 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     }
 
     let search_bar = row()
+        .key("ob-dl-search-bar")
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -282,12 +290,14 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ));
 
     let quick_chips = row()
+        .key("ob-dl-quick-chips")
         .w_full()
         .gap(6.0)
         .center_y()
         .flex_wrap()
         .child(
             text("Popular:")
+                .key("ob-dl-popular-lbl")
                 .font(t.text_xs())
                 .color(t.text_faint)
                 .nowrap(),
@@ -298,6 +308,7 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(quick_search_chip(t, "DeepSeek R1", "deepseek r1 gguf"));
 
     let mut content = col()
+        .key("ob-download-tab-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -458,6 +469,7 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     content.child(
         col()
+            .key("ob-dl-results-scroll")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -474,25 +486,30 @@ fn render_repo_files_panel(
 ) -> El {
     let ob = &s.onboarding;
 
-    let top_bar = row().w_full().justify_between().center_y().child(
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(pill_button(
-                t,
-                "ob-files-back",
-                "Back to results",
-                false,
-                false,
-                |app: &mut SonicLinuxApp| {
-                    app.onboarding.selected_repo = None;
-                    app.onboarding.repo_files.clear();
-                    app.onboarding.repo_companions.clear();
-                },
-            ))
-            .child(text(repo.to_owned()).font(t.text_sm_bold()).color(t.text))
-            .child(micro_badge(t, platform_display_name(source), Tone::Accent)),
-    );
+    let top_bar = row()
+        .key("ob-repo-files-top-bar")
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(pill_button(
+                    t,
+                    "ob-files-back",
+                    "Back to results",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| {
+                        app.onboarding.selected_repo = None;
+                        app.onboarding.repo_files.clear();
+                        app.onboarding.repo_companions.clear();
+                    },
+                ))
+                .child(text(repo.to_owned()).font(t.text_sm_bold()).color(t.text))
+                .child(micro_badge(t, platform_display_name(source), Tone::Accent)),
+        );
 
     let mut out = col()
         .key("ob-repo-files-panel")
@@ -532,11 +549,18 @@ fn render_repo_files_panel(
         .count();
 
     if vision_count + mtp_count + lora_count > 0 {
-        let mut comp_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-            text("Auto-detected add-ons:")
-                .font(t.text_xs_bold())
-                .color(t.text_muted),
-        );
+        let mut comp_row = row()
+            .key("ob-remote-comp-row")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text("Auto-detected add-ons:")
+                    .key("ob-comp-addons-lbl")
+                    .font(t.text_xs_bold())
+                    .color(t.text_muted),
+            );
         if vision_count > 0 {
             comp_row = comp_row.child(pill_button(
                 t,
@@ -791,6 +815,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let ob = &s.onboarding;
 
     let path_bar = row()
+        .key("ob-local-path-bar")
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -827,6 +852,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ));
 
     let picker_row = row()
+        .key("ob-local-picker-row")
         .w_full()
         .gap(8.0)
         .center_y()
@@ -914,6 +940,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         );
 
     let mut content = col()
+        .key("ob-local-tab-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1014,6 +1041,7 @@ fn render_detected_local_card(t: &SonicTokens, det: &DetectedLocalModel) -> El {
         .gap(12.0)
         .child(
             row()
+                .key("ob-detected-summary")
                 .w_full()
                 .px(14.0)
                 .py(12.0)
@@ -1125,6 +1153,7 @@ fn render_detected_local_card(t: &SonicTokens, det: &DetectedLocalModel) -> El {
 
     card.child(
         col()
+            .key("ob-detected-companions-section")
             .w_full()
             .gap(6.0)
             .pb(6.0)
