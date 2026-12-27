@@ -2188,6 +2188,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonic-checkers"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "sonic-ext"
 version = "0.1.0"
 dependencies = [
@@ -2202,6 +2218,20 @@ dependencies = [
  "tracing",
  "uuid",
  "wasmtime",
+]
+
+[[package]]
+name = "sonic-lsp"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "toml",
+ "url",
+ "uuid",
 ]
 
 [[package]]
