@@ -5,6 +5,7 @@ members = [
     "crates/sonic-sandbox",
     "crates/sonic-agent",
     "crates/sonic-ext",
+    "crates/sonic-agentd",
 ]
 
 [workspace.package]
