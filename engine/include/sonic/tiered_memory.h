@@ -26,7 +26,9 @@ struct ManagedTensor {
     uint32_t file_id = 0;
 
     // Valid when tier == VRAM
-    void* gpu_ptr = nullptr;
+    void*  gpu_ptr = nullptr;
+    bool   repacked = false;     // true when converted at load time to GPU-native SuperTileQ4K / SuperTileQ6K!
+    float* d_fp8_scale = nullptr; // Precomputed device scalar max(|W|)/448.0f for sm_89 FP8 TC prefill!
 
     // Valid when tier == PINNED_RAM
     void* ram_ptr = nullptr;
@@ -114,6 +116,10 @@ public:
                            ManagedTensor** out_handle = nullptr);
 
     ManagedTensor* find(const std::string& name);
+
+    // Replace a VRAM tensor's backing GPU buffer in-place (e.g. after load-time repacking),
+    // immediately freeing the old GGML buffer so VRAM usage stays minimal.
+    bool replace_vram_buffer(ManagedTensor* t, CudaBuffer&& new_buf, bool mark_repacked = true);
 
     // Returns a GPU device pointer for the tensor, streaming from Pinned RAM or Direct NVMe
     // into the double-buffered GPU scratch slot on `dma_stream` if the tensor is offloaded.

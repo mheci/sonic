@@ -60,6 +60,13 @@ struct ForwardRequest {
     const int32_t* tokens = nullptr;        // [n_tokens] (if nullptr, use raw_embeddings)
     const float*   d_raw_embeddings = nullptr; // Optional GPU [n_tokens, n_embd] (multimodal)
     const uint8_t* is_raw_embd_mask = nullptr; // Optional host [n_tokens]: 1 if row is raw embedding
+    const int32_t* tree_depths = nullptr;   // Optional host [n_tokens]: RoPE depth offsets for Tree Speculation
+    const uint32_t* tree_masks = nullptr;   // Optional host [n_tokens]: ancestor bitmasks for Tree Speculation
+    // Optional Continuous Batched Multi-Sequence Decode (B = n_tokens in [2..16]):
+    bool is_batched_decode = false;
+    const int32_t* batch_positions = nullptr; // [B] RoPE position per sequence
+    const int32_t* batch_kv_starts = nullptr; // [B] base physical KV slot per sequence
+    const int32_t* batch_kv_lens   = nullptr; // [B] total KV length (including current token) per sequence
     int n_tokens = 0;
     int start_pos = 0;
     bool return_all_logits = false;         // true for MTP verification batch
@@ -83,6 +90,7 @@ public:
     virtual Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) = 0;
     virtual Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) = 0;
     virtual void unload() = 0;
+    virtual void set_lm_head_q4(bool /*enable*/) {}
 
     virtual Status forward(const ForwardRequest& req,
                            PagedKVCache& kv,
@@ -112,6 +120,7 @@ public:
     Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) override;
     Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) override;
     void unload() override;
+    void set_lm_head_q4(bool enable) override { lm_head_q4_opt_ = enable; }
 
     Status forward(const ForwardRequest& req,
                    PagedKVCache& kv,
@@ -147,7 +156,7 @@ private:
     void ensure_scratch(int max_tokens, int max_out);
     void destroy_cuda_graph();
     void run_single_decode_body(PagedKVCache& kv, cudaStream_t stream);
-    void run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream);
+    void run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream, bool is_batched_decode = false);
     void run_pruned_tail_body(PagedKVCache& kv, cudaStream_t stream);
 
     ModelConfig cfg_;
@@ -164,12 +173,21 @@ private:
     std::vector<LayerWeights> layers_;
 
     bool all_compute_on_vram_ = false;
+    bool lm_head_q4_opt_ = false;
+    bool use_lm_head_q4_ = false;
+    CudaBuffer w_lm_q4_qs_;
+    CudaBuffer w_lm_q4_scales_;
 
     // Reusable activation scratch buffers
     int scratch_max_tok_ = 0;
     int scratch_max_out_ = 0;
     CudaBuffer d_tok_ids_;
     CudaBuffer d_positions_;
+    CudaBuffer d_kv_base_pos_; // Single int32 base KV slot for Tree/Linear verify graph
+    CudaBuffer d_tree_mask_;   // Up to 16 uint32 ancestor bitmasks for Tree Speculation
+    CudaBuffer d_batch_kv_starts_; // [16] int32 KV base slots for batched multi-sequence decode
+    CudaBuffer d_batch_kv_slots_;  // [16] int32 KV write slots for batched multi-sequence decode
+    CudaBuffer d_batch_kv_lens_;   // [16] int32 KV lengths for batched multi-sequence decode
     CudaBuffer d_hidden_;      // [M, n_embd]
     CudaBuffer d_norm_;        // [M, n_embd]
     CudaBuffer d_q_;           // [M, max_q_dim]
@@ -190,16 +208,19 @@ private:
     CudaBuffer d_f16_w_scratch_;
     CudaBuffer d_f16_x_scratch_;
     CudaBuffer d_f16_y_scratch_;
-    CudaBuffer d_q8_x_;        // DP4A Q8_1 quantized activation scratch
+    CudaBuffer d_q8_x_;        // DP4A / small-M INT8 TC Q8_1 activation scratch
+    CudaBuffer d_q8k_x_;       // Prefill INT8 TC Q8_K super-block activation scratch
+    CudaBuffer d_fp8_scales_;  // Device float pool: [0..1023] per-tensor W scales, [1024..1027] dynamic X scales
 
-    // Single-token decode, MTP M=2..8 verify & Prefill pruned-tail CUDA Graph state
+    // Single-token decode, multi-M (2..16) Tree/Linear verify & Prefill pruned-tail CUDA Graph state
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
-    cudaGraph_t verify_graph_ = nullptr;
-    cudaGraphExec_t verify_graph_exec_ = nullptr;
+    cudaGraph_t verify_graphs_[17]{};
+    cudaGraphExec_t verify_graph_execs_[17]{};
+    cudaGraph_t batch_graphs_[17]{};
+    cudaGraphExec_t batch_graph_execs_[17]{};
     cudaGraph_t tail_graph_ = nullptr;
     cudaGraphExec_t tail_graph_exec_ = nullptr;
-    int verify_graph_m_ = 0;
     const PagedKVCache* graph_kv_ptr_ = nullptr;
     uint32_t cuda_graph_hits_ = 0;
 };
@@ -261,6 +282,11 @@ private:
     int scratch_max_out_ = 0;
     CudaBuffer d_tok_ids_;
     CudaBuffer d_positions_;
+    CudaBuffer d_kv_base_pos_; // Single int32 base KV slot for Tree/Linear verify graph
+    CudaBuffer d_tree_mask_;   // Up to 16 uint32 ancestor bitmasks for Tree Speculation
+    CudaBuffer d_batch_kv_starts_; // [16] int32 KV base slots for batched multi-sequence decode
+    CudaBuffer d_batch_kv_slots_;  // [16] int32 KV write slots for batched multi-sequence decode
+    CudaBuffer d_batch_kv_lens_;   // [16] int32 KV lengths for batched multi-sequence decode
     CudaBuffer d_hidden_;
     CudaBuffer d_norm_;
     CudaBuffer d_q_;
