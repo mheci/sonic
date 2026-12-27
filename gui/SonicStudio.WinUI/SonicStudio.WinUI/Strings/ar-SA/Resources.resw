@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="AppBrand" xml:space="preserve"><value>سونيك</value></data>
+  <data name="AppSubtitle" xml:space="preserve"><value>منصة سطح المكتب · WinUI 3</value></data>
+  <data name="NavInbox" xml:space="preserve"><value>صندوق المحادثات</value></data>
+  <data name="NavTimeline" xml:space="preserve"><value>الخط الزمني للجلسة</value></data>
+  <data name="NavSwarm" xml:space="preserve"><value>سرب الوكلاء الفرعيين</value></data>
+  <data name="NavDiagnostics" xml:space="preserve"><value>خوادم LSP والتشخيصات</value></data>
+  <data name="NavSkills" xml:space="preserve"><value>المهارات (skills.sh)</value></data>
+  <data name="NavSandbox" xml:space="preserve"><value>الحماية المعزولة و MCP</value></data>
+  <data name="NavTerminal" xml:space="preserve"><value>الطرفية المدمجة</value></data>
+  <data name="NavModels" xml:space="preserve"><value>متصفح النماذج</value></data>
+  <data name="NavWorktrees" xml:space="preserve"><value>فروع العمل والفروقات</value></data>
+  <data name="NavContext" xml:space="preserve"><value>إدارة السياق</value></data>
+  <data name="NavMemory" xml:space="preserve"><value>ذاكرة هيرميس</value></data>
+  <data name="NavAutomations" xml:space="preserve"><value>الأتمتة المجدولة</value></data>
+  <data name="NavTelemetry" xml:space="preserve"><value>قياسات المحرك</value></data>
+  <data name="NavBenchmarks" xml:space="preserve"><value>ساحة اختبارات الأداء</value></data>
+  <data name="NavStudio" xml:space="preserve"><value>الاستوديو المرن</value></data>
+  <data name="NavSettings" xml:space="preserve"><value>الإعدادات</value></data>
+  <data name="InboxTitle" xml:space="preserve"><value>صندوق المحادثات</value></data>
+  <data name="InboxSubtitle" xml:space="preserve"><value>قائمة موحدة لجلسات الوكلاء · تسوية تلقائية عند الخمول أو دمج طلبات الدمج · Ctrl+K</value></data>
+  <data name="InboxActiveSection" xml:space="preserve"><value>الجلسات النشطة</value></data>
+  <data name="InboxSettledSection" xml:space="preserve"><value>الجلسات المسواة</value></data>
+  <data name="InboxNewThread" xml:space="preserve"><value>+ جلسة جديدة</value></data>
+  <data name="InboxCommandPalette" xml:space="preserve"><value>بحث Ctrl+K</value></data>
+  <data name="FilterAll" xml:space="preserve"><value>الكل</value></data>
+  <data name="FilterActive" xml:space="preserve"><value>النشطة</value></data>
+  <data name="FilterNeedsMe" xml:space="preserve"><value>تحتاجني</value></data>
+  <data name="FilterFailed" xml:space="preserve"><value>فاشلة</value></data>
+  <data name="FilterSettled" xml:space="preserve"><value>مسواة</value></data>
+  <data name="FilterStarred" xml:space="preserve"><value>مميزة</value></data>
+  <data name="ComposerPlaceholder" xml:space="preserve"><value>اكتب رسالة لسونيك · استخدم @ للإشارة أو / للأوامر...</value></data>
+  <data name="ComposerSend" xml:space="preserve"><value>إرسال</value></data>
+  <data name="ComposerSpeedMode" xml:space="preserve"><value>وضع السرعة الفائقة</value></data>
+  <data name="CapabilitiesPopoverTitle" xml:space="preserve"><value>ماذا تستطيع هذه الجلسة فعله؟</value></data>
+  <data name="SwarmTitle" xml:space="preserve"><value>سرب الوكلاء الفرعيين (15 دوراً)</value></data>
+  <data name="DiagnosticsTitle" xml:space="preserve"><value>خوادم LSP (18) والتشخيصات الموحدة (30+ فاحص)</value></data>
+  <data name="SkillsTitle" xml:space="preserve"><value>إدارة المهارات وسجل skills.sh</value></data>
+  <data name="SandboxTitle" xml:space="preserve"><value>الحماية المعزولة وطبقة CoW و MCP</value></data>
+  <data name="TerminalTitle" xml:space="preserve"><value>الطرفية المدمجة</value></data>
+  <data name="SettingsTitle" xml:space="preserve"><value>مركز الإعدادات</value></data>
+  <data name="SettingsLanguage" xml:space="preserve"><value>اللغة واتجاه النص (من اليمين لليسار)</value></data>
+  <data name="SettingsTheme" xml:space="preserve"><value>المظهر وألوان إمكانية الوصول</value></data>
+  <data name="SettingsAutoSettle" xml:space="preserve"><value>أيام الخمول للتسوية التلقائية</value></data>
+  <data name="SettingsColdStart" xml:space="preserve"><value>زمن الإقلاع البارد</value></data>
+  <data name="InspectorToggle" xml:space="preserve"><value>الفاحص</value></data>
+  <data name="StatusReady" xml:space="preserve"><value>جاهز · 120 إطار/ثانية DirectComposition + Mica</value></data>
+</root>

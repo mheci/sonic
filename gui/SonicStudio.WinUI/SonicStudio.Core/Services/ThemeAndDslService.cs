@@ -19,7 +19,7 @@ public sealed class ThemeAndDslService
     private readonly List<PluginSummary> _plugins = [];
 
     public ThemeSheet ActiveTheme { get; private set; }
-    public LayoutState Layout { get; private set; } = new(true, true, "models", "comfortable", 1.0);
+    public LayoutState Layout { get; private set; } = new(true, true, "inbox", "comfortable", 1.0);
     public IReadOnlyCollection<ThemeSheet> Themes => _themes.Values;
     public IReadOnlyList<PluginSummary> Plugins => _plugins;
 
@@ -27,8 +27,8 @@ public sealed class ThemeAndDslService
     {
         _repoRoot = repoRoot;
         LoadBuiltInAndPresetThemes();
-        ActiveTheme = _themes.TryGetValue("obsidian-dark", out ThemeSheet? dark)
-            ? dark
+        ActiveTheme = _themes.TryGetValue("sonic-dark", out ThemeSheet? sonicDark)
+            ? sonicDark
             : _themes.Values.First();
         LoadPresetPlugins();
     }
@@ -401,6 +401,27 @@ public sealed class ThemeAndDslService
 
     private void LoadBuiltInAndPresetThemes()
     {
+        // Primary Sonic Brand Palettes (Charcoal + Deep Sonic Blue + Electric Cyan)
+        _themes["sonic-dark"] = new ThemeSheet(
+            "sonic-dark", "Sonic Dark (Charcoal + Cyan)", "Sonic Team", "dark", "2.0.0",
+            new ThemePalette("#0B0F17", "#0A1628", "#111E36", "#1E3252", "#EDF4FF", "#8AA2C4", "#00D4FF", "#3B82F6", "#10B981", "#F59E0B", "#F43F5E", "#070B12", "#0D2F27", "#361422"),
+            "Segoe UI Variable", "Cascadia Code", 0.88);
+
+        _themes["sonic-light"] = new ThemeSheet(
+            "sonic-light", "Sonic Light", "Sonic Team", "light", "2.0.0",
+            new ThemePalette("#F4F7FB", "#FFFFFF", "#E8F0FA", "#C8D7EA", "#0A1628", "#4B607F", "#0088CC", "#2563EB", "#059669", "#D97706", "#DC2626", "#ECF2F9", "#D1FAE5", "#FEE2E2"),
+            "Segoe UI Variable", "Cascadia Code", 0.94);
+
+        _themes["sonic-high-contrast"] = new ThemeSheet(
+            "sonic-high-contrast", "Sonic High Contrast", "Sonic Team", "high_contrast", "2.0.0",
+            new ThemePalette("#000000", "#080D16", "#101A2C", "#00D4FF", "#FFFFFF", "#D1E8FF", "#00F0FF", "#FFE600", "#00FF88", "#FFD000", "#FF4D6D", "#000000", "#003D22", "#4A0A18"),
+            "Segoe UI Variable", "Cascadia Code", 0.98);
+
+        _themes["sonic-colorblind"] = new ThemeSheet(
+            "sonic-colorblind", "Sonic Colorblind-Safe (Okabe-Ito)", "Sonic Team", "dark", "2.0.0",
+            new ThemePalette("#0B0F17", "#0A1628", "#13223A", "#253D61", "#F2F6FC", "#9AB0CE", "#56B4E9", "#CC79A7", "#009E73", "#E69F00", "#D55E00", "#070B12", "#0B3328", "#3D1D0A"),
+            "Segoe UI Variable", "Cascadia Code", 0.90);
+
         string themesDir = Path.Combine(_repoRoot, "presets", "themes");
         if (Directory.Exists(themesDir))
         {

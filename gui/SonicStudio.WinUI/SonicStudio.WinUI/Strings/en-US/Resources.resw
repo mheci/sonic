@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="AppBrand" xml:space="preserve"><value>SONIC</value></data>
+  <data name="AppSubtitle" xml:space="preserve"><value>Desktop Harness · WinUI 3</value></data>
+  <data name="NavInbox" xml:space="preserve"><value>Inbox</value></data>
+  <data name="NavTimeline" xml:space="preserve"><value>Thread Timeline</value></data>
+  <data name="NavSwarm" xml:space="preserve"><value>Sub-Agent Swarm</value></data>
+  <data name="NavDiagnostics" xml:space="preserve"><value>LSP &amp; Diagnostics</value></data>
+  <data name="NavSkills" xml:space="preserve"><value>Skills (skills.sh)</value></data>
+  <data name="NavSandbox" xml:space="preserve"><value>Sandbox &amp; MCP</value></data>
+  <data name="NavTerminal" xml:space="preserve"><value>Terminal</value></data>
+  <data name="NavModels" xml:space="preserve"><value>Model Browser</value></data>
+  <data name="NavWorktrees" xml:space="preserve"><value>Worktrees &amp; Diff</value></data>
+  <data name="NavContext" xml:space="preserve"><value>Context Manager</value></data>
+  <data name="NavMemory" xml:space="preserve"><value>Hermes Memory</value></data>
+  <data name="NavAutomations" xml:space="preserve"><value>Automations</value></data>
+  <data name="NavTelemetry" xml:space="preserve"><value>Engine Telemetry</value></data>
+  <data name="NavBenchmarks" xml:space="preserve"><value>Benchmark Arena</value></data>
+  <data name="NavStudio" xml:space="preserve"><value>Malleable Studio</value></data>
+  <data name="NavSettings" xml:space="preserve"><value>Settings</value></data>
+  <data name="InboxTitle" xml:space="preserve"><value>Inbox</value></data>
+  <data name="InboxSubtitle" xml:space="preserve"><value>Flat agent thread inbox · Auto-settle on inactivity or PR merge · Ctrl+K command palette</value></data>
+  <data name="InboxActiveSection" xml:space="preserve"><value>ACTIVE THREADS</value></data>
+  <data name="InboxSettledSection" xml:space="preserve"><value>SETTLED</value></data>
+  <data name="InboxNewThread" xml:space="preserve"><value>+ New Thread</value></data>
+  <data name="InboxCommandPalette" xml:space="preserve"><value>Ctrl+K Search</value></data>
+  <data name="FilterAll" xml:space="preserve"><value>All</value></data>
+  <data name="FilterActive" xml:space="preserve"><value>Active</value></data>
+  <data name="FilterNeedsMe" xml:space="preserve"><value>Needs me</value></data>
+  <data name="FilterFailed" xml:space="preserve"><value>Failed</value></data>
+  <data name="FilterSettled" xml:space="preserve"><value>Settled</value></data>
+  <data name="FilterStarred" xml:space="preserve"><value>Starred</value></data>
+  <data name="ComposerPlaceholder" xml:space="preserve"><value>Message Sonic Harness · type @ for mentions, / for commands...</value></data>
+  <data name="ComposerSend" xml:space="preserve"><value>Send</value></data>
+  <data name="ComposerSpeedMode" xml:space="preserve"><value>Sonic Speed Mode</value></data>
+  <data name="CapabilitiesPopoverTitle" xml:space="preserve"><value>What can this session do?</value></data>
+  <data name="SwarmTitle" xml:space="preserve"><value>Sub-Agent Swarm (15 Roles)</value></data>
+  <data name="DiagnosticsTitle" xml:space="preserve"><value>LSP Servers (18) &amp; Unified Diagnostics (30+ Checkers)</value></data>
+  <data name="SkillsTitle" xml:space="preserve"><value>Skills Manager &amp; skills.sh Registry</value></data>
+  <data name="SandboxTitle" xml:space="preserve"><value>Per-Session Sandbox, CoW Overlay &amp; MCP</value></data>
+  <data name="TerminalTitle" xml:space="preserve"><value>Embedded Terminal</value></data>
+  <data name="SettingsTitle" xml:space="preserve"><value>Settings Hub</value></data>
+  <data name="SettingsLanguage" xml:space="preserve"><value>Language &amp; Text Direction (RTL)</value></data>
+  <data name="SettingsTheme" xml:space="preserve"><value>Theme &amp; Accessibility Palette</value></data>
+  <data name="SettingsAutoSettle" xml:space="preserve"><value>Inbox Auto-Settle Inactivity (Days)</value></data>
+  <data name="SettingsColdStart" xml:space="preserve"><value>Cold-Start Timing</value></data>
+  <data name="InspectorToggle" xml:space="preserve"><value>Inspector</value></data>
+  <data name="StatusReady" xml:space="preserve"><value>Ready · 120 FPS DirectComposition + Mica</value></data>
+</root>
