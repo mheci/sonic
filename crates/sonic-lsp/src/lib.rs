@@ -687,4 +687,123 @@ command = "definitely-nonexistent-sonic-lsp-binary-xyz"
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn lsp_client_flat_symbol_information_and_location_link_zero_clone_dispatch() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, mut server_write) = tokio::io::split(server_stream);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            while let Ok(Some(body)) = read_frame(&mut reader).await {
+                let msg: Value = serde_json::from_slice(&body).expect("valid jsonrpc");
+                let method = msg
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "textDocument/documentSymbol" => {
+                        let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": [{
+                                "name": "FlatKernelSymbol",
+                                "kind": 12,
+                                "containerName": "kernels",
+                                "location": {
+                                    "uri": uri,
+                                    "range": {
+                                        "start": { "line": 10, "character": 0 },
+                                        "end": { "line": 14, "character": 1 }
+                                    }
+                                }
+                            }]
+                        });
+                        write_frame(&mut server_write, &serde_json::to_vec(&resp).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                    "textDocument/definition" => {
+                        let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": [{
+                                "targetUri": uri,
+                                "targetRange": {
+                                    "start": { "line": 10, "character": 0 },
+                                    "end": { "line": 14, "character": 1 }
+                                },
+                                "targetSelectionRange": {
+                                    "start": { "line": 10, "character": 4 },
+                                    "end": { "line": 10, "character": 20 }
+                                }
+                            }]
+                        });
+                        write_frame(&mut server_write, &serde_json::to_vec(&resp).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                    "shutdown" => {
+                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": null });
+                        write_frame(&mut server_write, &serde_json::to_vec(&resp).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                    "exit" => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let telemetry = LspTelemetry::new("clangd");
+        let client = LspClient::from_streams(
+            "clangd",
+            client_read,
+            client_write,
+            Duration::from_secs(5),
+            telemetry,
+        );
+        let uri = "file:///tmp/kernels.cu";
+        client
+            .did_open(uri, "cuda-cpp", 1, "__global__ void FlatKernelSymbol() {}")
+            .expect("borrowed did_open");
+        client
+            .did_change(
+                uri,
+                2,
+                "__global__ void FlatKernelSymbol(int n) { (void)n; }",
+            )
+            .expect("borrowed did_change");
+
+        let syms = client
+            .document_symbol(uri)
+            .await
+            .expect("flat document_symbol");
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "FlatKernelSymbol");
+        assert_eq!(syms[0].detail.as_deref(), Some("kernels"));
+        assert_eq!(syms[0].range.start.line, 10);
+
+        let defs = client
+            .definition(
+                uri,
+                Position {
+                    line: 10,
+                    character: 5,
+                },
+            )
+            .await
+            .expect("location_link definition");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].uri, uri);
+        assert_eq!(defs[0].range.start.character, 4);
+
+        client.shutdown().await.expect("shutdown");
+        server_task.await.expect("server join");
+    }
 }

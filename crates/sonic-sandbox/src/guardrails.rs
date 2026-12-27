@@ -1,11 +1,12 @@
 //! Security guardrails: prompt-injection screening, tool-output sanitization,
 //! secret redaction, and sandbox escape detection.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{NetworkPolicy, SandboxPolicy};
@@ -482,47 +483,47 @@ struct SecretRule {
     regex: Regex,
 }
 
+const SECRET_SPECS: &[(SecretKind, &str)] = &[
+    (
+        SecretKind::PrivateKey,
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    ),
+    (
+        SecretKind::AnthropicKey,
+        r"\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b",
+    ),
+    (
+        SecretKind::OpenAiKey,
+        r"\bsk-(?:proj-|svcacct-|live-)?[A-Za-z0-9_-]{20,}\b",
+    ),
+    (
+        SecretKind::GithubPat,
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    ),
+    (
+        SecretKind::AwsAccessKey,
+        r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b",
+    ),
+    (
+        SecretKind::AwsSecretKey,
+        r#"(?i)\baws_secret_access_key\s*[:=]\s*["']?[A-Za-z0-9/+=]{32,48}["']?"#,
+    ),
+    (SecretKind::GoogleApiKey, r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    (
+        SecretKind::Jwt,
+        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    ),
+    (
+        SecretKind::BearerToken,
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}",
+    ),
+];
+
 fn secret_rules() -> &'static [SecretRule] {
     static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
     RULES.get_or_init(|| {
         // Ordered from most specific to more general so e.g. `sk-ant-...` matches Anthropic before OpenAI.
-        let specs: &[(SecretKind, &str)] = &[
-            (
-                SecretKind::PrivateKey,
-                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            ),
-            (
-                SecretKind::AnthropicKey,
-                r"\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b",
-            ),
-            (
-                SecretKind::OpenAiKey,
-                r"\bsk-(?:proj-|svcacct-|live-)?[A-Za-z0-9_-]{20,}\b",
-            ),
-            (
-                SecretKind::GithubPat,
-                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b",
-            ),
-            (
-                SecretKind::AwsAccessKey,
-                r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b",
-            ),
-            (
-                SecretKind::AwsSecretKey,
-                r#"(?i)\baws_secret_access_key\s*[:=]\s*["']?[A-Za-z0-9/+=]{32,48}["']?"#,
-            ),
-            (SecretKind::GoogleApiKey, r"\bAIza[0-9A-Za-z_-]{35}\b"),
-            (
-                SecretKind::Jwt,
-                r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
-            ),
-            (
-                SecretKind::BearerToken,
-                r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}",
-            ),
-        ];
-
-        specs
+        SECRET_SPECS
             .iter()
             .filter_map(|(kind, pat)| {
                 Regex::new(pat)
@@ -530,6 +531,14 @@ fn secret_rules() -> &'static [SecretRule] {
                     .map(|regex| SecretRule { kind: *kind, regex })
             })
             .collect()
+    })
+}
+
+fn secret_regex_set() -> &'static RegexSet {
+    static SET: OnceLock<RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let patterns: Vec<&str> = SECRET_SPECS.iter().map(|(_, pat)| *pat).collect();
+        RegexSet::new(patterns).unwrap_or_else(|_| RegexSet::empty())
     })
 }
 
@@ -543,19 +552,40 @@ impl SecretRedactor {
         Self
     }
 
+    /// Zero-allocation fast path returning `Cow::Borrowed(input)` when no secret pattern matches.
+    #[must_use]
+    pub fn redact_cow<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        if !secret_regex_set().is_match(input) {
+            return Cow::Borrowed(input);
+        }
+        Cow::Owned(self.redact_matched(input).redacted)
+    }
+
     /// Redacts all detected secret patterns from `input`.
     #[must_use]
     pub fn redact(&self, input: &str) -> RedactionResult {
+        if !secret_regex_set().is_match(input) {
+            return RedactionResult {
+                redacted: input.to_owned(),
+                findings: Vec::new(),
+            };
+        }
+        self.redact_matched(input)
+    }
+
+    fn redact_matched(&self, input: &str) -> RedactionResult {
         let mut current = input.to_owned();
         let mut findings = Vec::new();
 
         for rule in secret_rules() {
+            let mut m_iter = rule.regex.find_iter(&current).peekable();
+            if m_iter.peek().is_none() {
+                continue;
+            }
             let mut next = String::with_capacity(current.len());
             let mut last_end = 0usize;
-            let mut matched_any = false;
 
-            for m in rule.regex.find_iter(&current) {
-                matched_any = true;
+            for m in m_iter {
                 next.push_str(&current[last_end..m.start()]);
                 next.push_str(rule.kind.placeholder());
                 findings.push(RedactedSecret {
@@ -566,10 +596,8 @@ impl SecretRedactor {
                 last_end = m.end();
             }
 
-            if matched_any {
-                next.push_str(&current[last_end..]);
-                current = next;
-            }
+            next.push_str(&current[last_end..]);
+            current = next;
         }
 
         RedactionResult {
@@ -581,7 +609,7 @@ impl SecretRedactor {
     /// Convenience helper returning only the scrubbed text.
     #[must_use]
     pub fn redact_str(&self, input: &str) -> String {
-        self.redact(input).redacted
+        self.redact_cow(input).into_owned()
     }
 }
 

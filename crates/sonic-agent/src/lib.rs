@@ -1699,4 +1699,207 @@ Run `cargo clippy --all-targets -- -D warnings`.
         assert!(probe.latency_ms.is_some());
         let _ = srv.await;
     }
+
+    #[test]
+    fn inbox_incremental_fts_batch_hydration_and_organization_preservation() {
+        let dir = temp_dir("inbox_wave2_perf");
+        let store = InboxStore::open(&dir).expect("open inbox");
+
+        // Create 12 threads to exercise >8 single-query batch message hydration in `query_threads`.
+        let mut ids = Vec::with_capacity(12);
+        for idx in 0..12usize {
+            let t = store
+                .create_thread(NewInboxThread {
+                    project: "sonic".to_owned(),
+                    title: format!("HeaderQuantumTitle_{idx}"),
+                    status: InboxStatus::Idle,
+                    tags: vec!["wave2".to_owned()],
+                    summary: format!("Initial summary {idx}"),
+                    ..NewInboxThread::default()
+                })
+                .expect("create thread");
+            store
+                .append_message(
+                    &t.id,
+                    NewTimelineMessage {
+                        kind: TimelineItemKind::User,
+                        content: format!("UniquePayloadToken_{idx} first message"),
+                        metadata: json!({"seq": 1}),
+                        created_at: None,
+                    },
+                )
+                .expect("append m1");
+            store
+                .append_message(
+                    &t.id,
+                    NewTimelineMessage {
+                        kind: TimelineItemKind::Assistant,
+                        content: format!("FollowupVectorToken_{idx} second message"),
+                        metadata: json!({"seq": 2}),
+                        created_at: None,
+                    },
+                )
+                .expect("append m2");
+            ids.push(t.id);
+        }
+
+        let hydrated = store
+            .query_threads(InboxQuery::default())
+            .expect("batch hydrated query");
+        assert_eq!(hydrated.len(), 12);
+        assert!(hydrated.iter().all(|t| t.messages.len() == 2));
+
+        // Header update must update header FTS while preserving incremental message FTS hits.
+        let target_id = &ids[7];
+        store
+            .update_organization(
+                target_id,
+                Some(vec!["retagged_nvme".to_owned()]),
+                Some(Some("perf_folder".to_owned())),
+                Some("UpdatedSummarySentinel".to_owned()),
+            )
+            .expect("update organization");
+        store
+            .bulk_action(
+                std::slice::from_ref(target_id),
+                BulkAction::AddTag {
+                    tag: "bulk_simd".to_owned(),
+                },
+            )
+            .expect("bulk add tag");
+
+        let msg_hits = store
+            .search("UniquePayloadToken_7", 5)
+            .expect("search incremental message token");
+        assert_eq!(msg_hits.len(), 1);
+        assert_eq!(&msg_hits[0].thread.id, target_id);
+        assert!(msg_hits[0].fts_matched);
+        assert_eq!(msg_hits[0].thread.messages.len(), 2);
+
+        let tag_hits = store.search("bulk_simd", 5).expect("search updated tag");
+        assert_eq!(tag_hits.len(), 1);
+        assert_eq!(&tag_hits[0].thread.id, target_id);
+
+        // Deleting the thread purges both header and incremental message FTS rows.
+        store
+            .bulk_action(std::slice::from_ref(target_id), BulkAction::Delete)
+            .expect("bulk delete");
+        assert!(
+            store
+                .search("UniquePayloadToken_7", 5)
+                .expect("deleted message token search")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search("UpdatedSummarySentinel", 5)
+                .expect("deleted summary search")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_binary_embedding_blob_legacy_json_fallback_and_cached_tfidf_invalidation() {
+        let dir = temp_dir("mem_wave2_perf");
+        let store = MemoryStore::open(&dir).expect("open memory store");
+
+        let m1 = store
+            .add_memory(NewMemory {
+                layer: MemoryLayer::Semantic,
+                title: "CUDA FlashDecoding".to_owned(),
+                content: "Warp reduction over KV tiles on sm_89".to_owned(),
+                tags: vec!["cuda".to_owned(), "attention".to_owned()],
+                pinned: false,
+                importance: 0.9,
+                source_session: Some("s1".to_owned()),
+                embedding: Some(vec![0.8_f32, 0.2_f32, 0.0_f32]),
+            })
+            .expect("add m1");
+        assert_eq!(
+            store
+                .get_memory(&m1.id)
+                .expect("get m1")
+                .expect("present")
+                .embedding,
+            Some(vec![0.8_f32, 0.2_f32, 0.0_f32])
+        );
+
+        // Insert a legacy row directly with `embedding_json` populated and `embedding_blob` = NULL.
+        {
+            let raw_conn = rusqlite::Connection::open(dir.join("memory.db")).expect("raw sqlite");
+            let now = chrono::Utc::now().to_rfc3339();
+            raw_conn
+                .execute(
+                    "INSERT INTO memories (id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, embedding_blob, created_at, updated_at)
+                     VALUES ('legacy-row', 'semantic', 'Legacy Vector Entry', 'SQLite WAL tuning', '[\"sqlite\"]', 0, 0.75, NULL, '[0.1, 0.9, 0.0]', NULL, ?1, ?1)",
+                    rusqlite::params![now],
+                )
+                .expect("insert legacy row");
+            raw_conn
+                .execute(
+                    "INSERT INTO memories_fts (id, title, content, tags) VALUES ('legacy-row', 'Legacy Vector Entry', 'SQLite WAL tuning', 'sqlite')",
+                    [],
+                )
+                .expect("insert legacy fts");
+        }
+
+        // Re-open so generation cache loads both binary BLOB and legacy JSON rows.
+        let reopened = MemoryStore::open(&dir).expect("reopen memory store");
+        let legacy = reopened
+            .get_memory("legacy-row")
+            .expect("get legacy")
+            .expect("legacy present");
+        assert_eq!(legacy.embedding, Some(vec![0.1_f32, 0.9_f32, 0.0_f32]));
+
+        // First search populates generation-cached TF-IDF corpus; second search hits cache.
+        let hits_warm1 = reopened
+            .hybrid_search("SQLite WAL", Some(&[0.05_f32, 0.95_f32, 0.0_f32]), None, 5)
+            .expect("hybrid 1");
+        let hits_warm2 = reopened
+            .hybrid_search("SQLite WAL", Some(&[0.05_f32, 0.95_f32, 0.0_f32]), None, 5)
+            .expect("hybrid 2");
+        assert_eq!(hits_warm1[0].entry.id, "legacy-row");
+        assert_eq!(hits_warm1[0].entry.id, hits_warm2[0].entry.id);
+
+        // Batched extraction invalidates generation cache and syncs pinned markdown once.
+        let chat_msgs = vec![
+            (
+                "user".to_owned(),
+                "Remember that we prefer zero-copy Cow::Borrowed fast paths".to_owned(),
+            ),
+            (
+                "user".to_owned(),
+                "I prefer strict Clippy -D warnings".to_owned(),
+            ),
+        ];
+        let extracted = reopened
+            .extract_memories_from_messages("sess-batch", &chat_msgs)
+            .expect("batch extract");
+        assert_eq!(extracted.len(), 2);
+        assert!(
+            reopened
+                .read_memory_md()
+                .expect("MEMORY.md")
+                .contains("Cow::Borrowed")
+        );
+        assert!(reopened.read_user_md().expect("USER.md").contains("Clippy"));
+
+        let post_extract_hits = reopened
+            .hybrid_search("Cow Borrowed fast paths", None, None, 5)
+            .expect("search post invalidation");
+        assert!(!post_extract_hits.is_empty());
+
+        assert!(reopened.delete_memory("legacy-row").expect("delete legacy"));
+        assert!(
+            !reopened
+                .hybrid_search("Legacy Vector Entry", None, None, 5)
+                .expect("search after delete")
+                .iter()
+                .any(|h| h.entry.id == "legacy-row")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

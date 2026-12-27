@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -93,6 +94,19 @@ pub struct EpisodeLog {
     pub created_at: DateTime<Utc>,
 }
 
+struct CachedDocTfidf {
+    entry: MemoryEntry,
+    sparse_vec: HashMap<String, f64>,
+    sparse_norm: f64,
+}
+
+struct CachedTfidfCorpus {
+    generation: u64,
+    layer_filter: Option<MemoryLayer>,
+    idf: HashMap<String, f64>,
+    docs: Vec<CachedDocTfidf>,
+}
+
 /// Hermes-style layered persistent memory combining `MEMORY.md`, `USER.md`, and SQLite FTS5 + vector recall.
 #[derive(Clone)]
 pub struct MemoryStore {
@@ -100,6 +114,8 @@ pub struct MemoryStore {
     memory_md_path: PathBuf,
     user_md_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    generation: Arc<AtomicU64>,
+    tfidf_cache: Arc<Mutex<Option<CachedTfidfCorpus>>>,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -142,6 +158,8 @@ impl MemoryStore {
             memory_md_path,
             user_md_path,
             conn: Arc::new(Mutex::new(conn)),
+            generation: Arc::new(AtomicU64::new(1)),
+            tfidf_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -190,18 +208,17 @@ impl MemoryStore {
 
         let tags_json = serde_json::to_string(&entry.tags)?;
         let tags_text = entry.tags.join(" ");
-        let emb_json = entry
-            .embedding
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        let emb_blob = entry.embedding.as_deref().map(encode_embedding_blob);
 
         {
             let conn = self.lock_conn()?;
-            conn.execute(
-                "INSERT INTO memories (id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let tx_res = (|| -> Result<(), AgentError> {
+                let mut ins_stmt = conn.prepare_cached(
+                    "INSERT INTO memories (id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, embedding_blob, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)",
+                )?;
+                ins_stmt.execute(params![
                     entry.id,
                     entry.layer.as_str(),
                     entry.title,
@@ -210,16 +227,25 @@ impl MemoryStore {
                     i64::from(entry.pinned),
                     f64::from(entry.importance),
                     entry.source_session,
-                    emb_json,
+                    emb_blob,
                     entry.created_at.to_rfc3339(),
                     entry.updated_at.to_rfc3339(),
-                ],
-            )?;
-            conn.execute(
-                "INSERT INTO memories_fts (id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
-                params![entry.id, entry.title, entry.content, tags_text],
-            )?;
+                ])?;
+                let mut fts_stmt = conn.prepare_cached(
+                    "INSERT INTO memories_fts (id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                fts_stmt.execute(params![entry.id, entry.title, entry.content, tags_text])?;
+                Ok(())
+            })();
+            match tx_res {
+                Ok(()) => conn.execute_batch("COMMIT;")?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(err);
+                }
+            }
         }
+        self.generation.fetch_add(1, Ordering::AcqRel);
 
         if entry.pinned && matches!(entry.layer, MemoryLayer::Core | MemoryLayer::User) {
             self.sync_pinned_to_markdown()?;
@@ -231,8 +257,8 @@ impl MemoryStore {
     /// Retrieves a memory entry by ID.
     pub fn get_memory(&self, id: &str) -> Result<Option<MemoryEntry>, AgentError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, created_at, updated_at
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, created_at, updated_at, embedding_blob
              FROM memories WHERE id = ?1",
         )?;
         stmt.query_row(params![id], row_to_memory_entry)
@@ -299,6 +325,7 @@ impl MemoryStore {
                 params![existing.id, existing.title, existing.content, tags_text],
             )?;
         }
+        self.generation.fetch_add(1, Ordering::AcqRel);
 
         if matches!(existing.layer, MemoryLayer::Core | MemoryLayer::User) {
             self.sync_pinned_to_markdown()?;
@@ -314,6 +341,9 @@ impl MemoryStore {
             conn.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
             conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?
         };
+        if affected > 0 {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(affected > 0)
     }
 
@@ -326,7 +356,7 @@ impl MemoryStore {
     ) -> Result<Vec<MemoryEntry>, AgentError> {
         let conn = self.lock_conn()?;
         let mut sql = String::from(
-            "SELECT id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, created_at, updated_at
+            "SELECT id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, created_at, updated_at, embedding_blob
              FROM memories WHERE 1=1",
         );
         if let Some(l) = layer {
@@ -337,7 +367,7 @@ impl MemoryStore {
         }
         sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT ?1");
 
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(
                 params![i64::try_from(limit).unwrap_or(100)],
@@ -347,7 +377,7 @@ impl MemoryStore {
         Ok(rows)
     }
 
-    /// Hybrid FTS5 BM25 + TF-IDF / dense cosine vector recall across persistent memories.
+    /// Hybrid FTS5 BM25 + generation-cached TF-IDF / dense cosine vector recall across persistent memories.
     pub fn hybrid_search(
         &self,
         query: &str,
@@ -355,47 +385,90 @@ impl MemoryStore {
         layer_filter: Option<MemoryLayer>,
         limit: usize,
     ) -> Result<Vec<MemorySearchHit>, AgentError> {
-        let all_entries = self.list_memories(layer_filter, false, 1000)?;
-        if all_entries.is_empty() {
+        let cur_gen = self.generation.load(Ordering::Acquire);
+        let fts_scores = self.query_fts_scores(query)?;
+        let query_tokens = tokenize_for_tfidf(query);
+
+        // Reuse generation-cached corpus IDF & per-document sparse TF-IDF vectors when unchanged.
+        let mut cache_guard = self
+            .tfidf_cache
+            .lock()
+            .map_err(|_| AgentError::Io(std::io::Error::other("tfidf cache lock poisoned")))?;
+
+        let needs_rebuild = cache_guard
+            .as_ref()
+            .is_none_or(|c| c.generation != cur_gen || c.layer_filter != layer_filter);
+
+        if needs_rebuild {
+            let all_entries = self.list_memories(layer_filter, false, 1000)?;
+            let doc_tokens: Vec<Vec<String>> = all_entries
+                .iter()
+                .map(|e| {
+                    tokenize_for_tfidf(&format!("{} {} {}", e.title, e.content, e.tags.join(" ")))
+                })
+                .collect();
+            let idf = compute_idf(&doc_tokens);
+            let docs: Vec<CachedDocTfidf> = all_entries
+                .into_iter()
+                .zip(doc_tokens)
+                .map(|(entry, tokens)| {
+                    let sparse_vec = tfidf_vector(&tokens, &idf);
+                    let sparse_norm = sparse_vec.values().map(|v| v * v).sum::<f64>().sqrt();
+                    CachedDocTfidf {
+                        entry,
+                        sparse_vec,
+                        sparse_norm,
+                    }
+                })
+                .collect();
+            *cache_guard = Some(CachedTfidfCorpus {
+                generation: cur_gen,
+                layer_filter,
+                idf,
+                docs,
+            });
+        }
+
+        let Some(corpus) = cache_guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if corpus.docs.is_empty() {
             return Ok(Vec::new());
         }
 
-        // 1. SQLite FTS5 BM25 lexical recall
-        let fts_scores = self.query_fts_scores(query)?;
+        let query_vec = tfidf_vector(&query_tokens, &corpus.idf);
+        let query_norm = query_vec.values().map(|v| v * v).sum::<f64>().sqrt();
 
-        // 2. Corpus-wide TF-IDF + char-trigram vector cosine similarity (or dense embedding cosine)
-        let query_tokens = tokenize_for_tfidf(query);
-        let doc_tokens: Vec<Vec<String>> = all_entries
+        let mut hits: Vec<MemorySearchHit> = corpus
+            .docs
             .iter()
-            .map(|e| tokenize_for_tfidf(&format!("{} {} {}", e.title, e.content, e.tags.join(" "))))
-            .collect();
-        let idf = compute_idf(&doc_tokens);
-        let query_vec = tfidf_vector(&query_tokens, &idf);
-
-        let mut hits: Vec<MemorySearchHit> = all_entries
-            .into_iter()
-            .zip(doc_tokens)
-            .map(|(entry, tokens)| {
-                let fts_score = fts_scores.get(&entry.id).copied().unwrap_or(0.0);
-                let vector_score = match (query_embedding, entry.embedding.as_deref()) {
+            .filter_map(|doc| {
+                let fts_score = fts_scores.get(&doc.entry.id).copied().unwrap_or(0.0);
+                let vector_score = match (query_embedding, doc.entry.embedding.as_deref()) {
                     (Some(q), Some(e)) if q.len() == e.len() && !q.is_empty() => cosine_dense(q, e),
-                    _ => {
-                        let doc_vec = tfidf_vector(&tokens, &idf);
-                        cosine_sparse(&query_vec, &doc_vec)
-                    }
+                    _ => cosine_sparse_prenormed(
+                        &query_vec,
+                        query_norm,
+                        &doc.sparse_vec,
+                        doc.sparse_norm,
+                    ),
                 };
-                let pin_boost = if entry.pinned { 0.15 } else { 0.0 };
-                let imp_boost = f64::from(entry.importance) * 0.10;
+                if fts_score <= 0.0 && vector_score <= 0.01 {
+                    return None;
+                }
+                let pin_boost = if doc.entry.pinned { 0.15 } else { 0.0 };
+                let imp_boost = f64::from(doc.entry.importance) * 0.10;
                 let combined = (fts_score * 0.50) + (vector_score * 0.50) + pin_boost + imp_boost;
-                MemorySearchHit {
-                    entry,
+                Some(MemorySearchHit {
+                    entry: doc.entry.clone(),
                     score: combined,
                     fts_score,
                     vector_score,
-                }
+                })
             })
-            .filter(|h| h.fts_score > 0.0 || h.vector_score > 0.01)
             .collect();
+
+        drop(cache_guard);
 
         hits.sort_by(|a, b| {
             b.score
@@ -496,13 +569,14 @@ impl MemoryStore {
         session_id: &str,
         messages: &[(String, String)],
     ) -> Result<Vec<MemoryEntry>, AgentError> {
-        let existing_contents: HashSet<String> = self
+        let mut seen_contents: HashSet<String> = self
             .list_memories(None, false, 500)?
             .into_iter()
             .map(|e| e.content.to_lowercase())
             .collect();
 
-        let mut created = Vec::new();
+        let now = Utc::now();
+        let mut pending: Vec<MemoryEntry> = Vec::new();
         for (role, text) in messages {
             if role != "user" && role != "assistant" {
                 continue;
@@ -513,7 +587,7 @@ impl MemoryStore {
                 .filter(|s| s.len() >= 12)
             {
                 let lower = sentence.to_lowercase();
-                if existing_contents.contains(&lower) {
+                if seen_contents.contains(&lower) {
                     continue;
                 }
 
@@ -527,7 +601,7 @@ impl MemoryStore {
                         "User Preference",
                         vec!["preference".to_owned(), "auto-extracted".to_owned()],
                         true,
-                        0.85,
+                        0.85f32,
                     ))
                 } else if lower.contains("remember that ")
                     || lower.contains("architecture:")
@@ -539,14 +613,16 @@ impl MemoryStore {
                         "Project Fact",
                         vec!["project".to_owned(), "auto-extracted".to_owned()],
                         true,
-                        0.80,
+                        0.80f32,
                     ))
                 } else {
                     None
                 };
 
                 if let Some((layer, title, tags, pinned, importance)) = candidate {
-                    let entry = self.add_memory(NewMemory {
+                    seen_contents.insert(lower);
+                    pending.push(MemoryEntry {
+                        id: Uuid::new_v4().to_string(),
                         layer,
                         title: title.to_owned(),
                         content: sentence.to_owned(),
@@ -555,12 +631,67 @@ impl MemoryStore {
                         importance,
                         source_session: Some(session_id.to_owned()),
                         embedding: None,
-                    })?;
-                    created.push(entry);
+                        created_at: now,
+                        updated_at: now,
+                    });
                 }
             }
         }
-        Ok(created)
+
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut needs_md_sync = false;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let tx_res = (|| -> Result<(), AgentError> {
+                let mut ins_stmt = conn.prepare_cached(
+                    "INSERT INTO memories (id, layer, title, content, tags_json, pinned, importance, source_session, embedding_json, embedding_blob, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, ?10)",
+                )?;
+                let mut fts_stmt = conn.prepare_cached(
+                    "INSERT INTO memories_fts (id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let now_str = now.to_rfc3339();
+                for entry in &pending {
+                    let tags_json = serde_json::to_string(&entry.tags)?;
+                    let tags_text = entry.tags.join(" ");
+                    ins_stmt.execute(params![
+                        entry.id,
+                        entry.layer.as_str(),
+                        entry.title,
+                        entry.content,
+                        tags_json,
+                        i64::from(entry.pinned),
+                        f64::from(entry.importance),
+                        entry.source_session,
+                        now_str,
+                        now_str,
+                    ])?;
+                    fts_stmt.execute(params![entry.id, entry.title, entry.content, tags_text])?;
+                    if entry.pinned && matches!(entry.layer, MemoryLayer::Core | MemoryLayer::User)
+                    {
+                        needs_md_sync = true;
+                    }
+                }
+                Ok(())
+            })();
+            match tx_res {
+                Ok(()) => conn.execute_batch("COMMIT;")?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(err);
+                }
+            }
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if needs_md_sync {
+            self.sync_pinned_to_markdown()?;
+        }
+
+        Ok(pending)
     }
 
     fn query_fts_scores(&self, query: &str) -> Result<HashMap<String, f64>, AgentError> {
@@ -573,7 +704,7 @@ impl MemoryStore {
         }
         let fts_expr = terms.join(" OR ");
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ?1 ORDER BY rank LIMIT 100",
         )?;
         let mut scores = HashMap::new();
@@ -601,6 +732,8 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
         CREATE TABLE IF NOT EXISTS memories (
             id TEXT PRIMARY KEY,
             layer TEXT NOT NULL,
@@ -611,6 +744,7 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             importance REAL NOT NULL DEFAULT 0.5,
             source_session TEXT,
             embedding_json TEXT,
+            embedding_blob BLOB,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -631,7 +765,29 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_episode_session ON episode_logs(session_id, created_at);
         ",
-    )
+    )?;
+    // Backwards-compatible migration for existing memory.db files created prior to `embedding_blob`.
+    let _ = conn.execute("ALTER TABLE memories ADD COLUMN embedding_blob BLOB", []);
+    Ok(())
+}
+
+fn encode_embedding_blob(emb: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(emb.len() * 4);
+    for &val in emb {
+        bytes.extend_from_slice(&val.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_embedding_blob(blob: &[u8]) -> Option<Vec<f32>> {
+    if blob.is_empty() || !blob.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(blob.len() / 4);
+    for &chunk in blob.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(chunk));
+    }
+    Some(out)
 }
 
 fn row_to_memory_entry(row: &rusqlite::Row<'_>) -> Result<MemoryEntry, rusqlite::Error> {
@@ -639,12 +795,18 @@ fn row_to_memory_entry(row: &rusqlite::Row<'_>) -> Result<MemoryEntry, rusqlite:
     let tags_json: String = row.get(4)?;
     let pinned_int: i64 = row.get(5)?;
     let importance: f64 = row.get(6)?;
-    let emb_json: Option<String> = row.get(8)?;
     let created_raw: String = row.get(9)?;
     let updated_raw: String = row.get(10)?;
+    let emb_blob: Option<Vec<u8>> = row.get(11).unwrap_or(None);
 
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-    let embedding: Option<Vec<f32>> = emb_json.and_then(|s| serde_json::from_str(&s).ok());
+    let embedding: Option<Vec<f32>> = match emb_blob.as_deref().and_then(decode_embedding_blob) {
+        Some(vec) => Some(vec),
+        None => {
+            let emb_json: Option<String> = row.get(8)?;
+            emb_json.and_then(|s| serde_json::from_str(&s).ok())
+        }
+    };
     let created_at = DateTime::parse_from_rfc3339(&created_raw)
         .map(|d| d.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
@@ -705,23 +867,23 @@ fn tfidf_vector(tokens: &[String], idf: &HashMap<String, f64>) -> HashMap<String
         .collect()
 }
 
-fn cosine_sparse(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
-    if a.is_empty() || b.is_empty() {
+fn cosine_sparse_prenormed(
+    a: &HashMap<String, f64>,
+    norm_a: f64,
+    b: &HashMap<String, f64>,
+    norm_b: f64,
+) -> f64 {
+    if norm_a == 0.0 || norm_b == 0.0 || a.is_empty() || b.is_empty() {
         return 0.0;
     }
+    let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let mut dot = 0.0;
-    for (k, va) in a {
-        if let Some(vb) = b.get(k) {
+    for (k, va) in smaller {
+        if let Some(vb) = larger.get(k) {
             dot += va * vb;
         }
     }
-    let norm_a = a.values().map(|v| v * v).sum::<f64>().sqrt();
-    let norm_b = b.values().map(|v| v * v).sum::<f64>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
-        0.0
-    } else {
-        dot / (norm_a * norm_b)
-    }
+    dot / (norm_a * norm_b)
 }
 
 fn cosine_dense(a: &[f32], b: &[f32]) -> f64 {

@@ -5,9 +5,37 @@ use crate::error::CheckerError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Streaming SHA-256 content digest and byte length of a single workspace or config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileContentDigest {
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Hashes a file on disk using a 64 KiB stack buffer without allocating a full-file `Vec<u8>`.
+#[must_use]
+pub fn hash_file_streaming(path: &Path) -> Option<FileContentDigest> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        len = len.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    let sha256: [u8; 32] = hasher.finalize().into();
+    Some(FileContentDigest { len, sha256 })
+}
 
 /// Cached diagnostic result entry for a single checker invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,8 +105,38 @@ impl CheckerCache {
         workspace_root: &Path,
         files: &[PathBuf],
     ) -> Result<String, CheckerError> {
+        Self::compute_key_with_digests(
+            checker_id,
+            checker_version,
+            ci_parity,
+            config_file,
+            workspace_root,
+            files,
+            None,
+        )
+    }
+
+    /// Computes a deterministic SHA-256 cache key reusing pre-hashed file digests when provided.
+    pub fn compute_key_with_digests(
+        checker_id: &str,
+        checker_version: &str,
+        ci_parity: bool,
+        config_file: Option<&Path>,
+        workspace_root: &Path,
+        files: &[PathBuf],
+        precomputed: Option<&HashMap<PathBuf, Option<FileContentDigest>>>,
+    ) -> Result<String, CheckerError> {
+        let lookup_digest = |resolved: &Path| -> Option<FileContentDigest> {
+            if let Some(map) = precomputed
+                && let Some(found) = map.get(resolved)
+            {
+                return *found;
+            }
+            hash_file_streaming(resolved)
+        };
+
         let mut hasher = Sha256::new();
-        hasher.update(b"sonic-checker-cache-v1\0");
+        hasher.update(b"sonic-checker-cache-v2\0");
         hasher.update(checker_id.as_bytes());
         hasher.update(b"\0");
         hasher.update(checker_version.as_bytes());
@@ -93,8 +151,9 @@ impl CheckerCache {
         if let Some(cfg) = config_file {
             hasher.update(normalize_path_key(cfg).as_bytes());
             hasher.update(b"\0");
-            if let Ok(bytes) = std::fs::read(cfg) {
-                hasher.update(&bytes);
+            if let Some(digest) = lookup_digest(cfg) {
+                hasher.update(digest.len.to_le_bytes());
+                hasher.update(digest.sha256);
             }
         }
         hasher.update(b"\0FILES\0");
@@ -111,9 +170,9 @@ impl CheckerCache {
             let rel = resolved.strip_prefix(workspace_root).unwrap_or(&resolved);
             hasher.update(normalize_path_key(rel).as_bytes());
             hasher.update(b"\0");
-            if let Ok(bytes) = std::fs::read(&resolved) {
-                hasher.update((bytes.len() as u64).to_le_bytes());
-                hasher.update(&bytes);
+            if let Some(digest) = lookup_digest(&resolved) {
+                hasher.update(digest.len.to_le_bytes());
+                hasher.update(digest.sha256);
             } else {
                 hasher.update(b"<missing>");
             }
@@ -154,15 +213,13 @@ impl CheckerCache {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let snapshot = self
-            .entries
-            .read()
-            .map_err(|_| CheckerError::Storage {
+        let json = {
+            let guard = self.entries.read().map_err(|_| CheckerError::Storage {
                 path: path.clone(),
                 reason: "cache lock poisoned".to_owned(),
-            })?
-            .clone();
-        let json = serde_json::to_vec_pretty(&snapshot)?;
+            })?;
+            serde_json::to_vec(&*guard)?
+        };
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)?;

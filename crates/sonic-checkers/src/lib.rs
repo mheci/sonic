@@ -626,4 +626,91 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    struct CountingVersionExecutor {
+        probe_calls: Arc<AtomicUsize>,
+        exec_calls: Arc<AtomicUsize>,
+    }
+
+    impl CheckerExecutor for CountingVersionExecutor {
+        fn execute(
+            &self,
+            _cmd: BuiltCommand,
+            _timeout: Duration,
+        ) -> BoxFuture<'static, Result<CommandOutput, CheckerError>> {
+            let exec_calls = Arc::clone(&self.exec_calls);
+            Box::pin(async move {
+                exec_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "[]".to_owned(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn probe_version(
+            &self,
+            binary: String,
+            _version_arg: String,
+            _timeout: Duration,
+        ) -> BoxFuture<'static, String> {
+            let probe_calls = Arc::clone(&self.probe_calls);
+            Box::pin(async move {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                format!("{binary} 0.11.2")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn version_probe_memoization_and_compact_cache_persistence() {
+        let root = unique_temp_dir("memo_ver");
+        let py_a = root.join("a.py");
+        let py_b = root.join("b.py");
+        std::fs::write(&py_a, "x = 1\n").expect("write a.py");
+        std::fs::write(&py_b, "y = 2\n").expect("write b.py");
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let executor = Arc::new(CountingVersionExecutor {
+            probe_calls: Arc::clone(&probe_calls),
+            exec_calls: Arc::clone(&exec_calls),
+        });
+        let cache_path = root.join(".sonic").join("checkers-cache.json");
+        let cache = Arc::new(CheckerCache::load_or_create(&cache_path).expect("open cache"));
+        let runner = CheckerRunner::with_executor_and_cache(
+            CheckerRegistry::with_builtins(),
+            executor,
+            Arc::clone(&cache),
+            4,
+        );
+
+        let mut req = RunRequest::new(&root, vec![py_a.clone(), py_b.clone()]);
+        req.checkers = vec!["ruff".to_owned()];
+
+        let r1 = runner.run(req.clone()).await.expect("run 1");
+        assert!(!r1.checker_stats[0].cache_hit);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        // Warm hit AND subsequent invalidated run must NOT re-spawn `ruff --version`!
+        let r2 = runner.run(req.clone()).await.expect("run 2");
+        assert!(r2.checker_stats[0].cache_hit);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        std::fs::write(&py_a, "x = 42\n").expect("mutate a.py");
+        let r3 = runner.run(req.clone()).await.expect("run 3");
+        assert!(!r3.checker_stats[0].cache_hit);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
+
+        // Flush compact JSON cache to disk, reopen, and confirm entries survived.
+        cache.persist().expect("persist cache");
+        let reloaded_cache = CheckerCache::load_or_create(&cache_path).expect("reload cache");
+        assert!(reloaded_cache.stats().entries >= 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
