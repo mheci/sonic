@@ -98,7 +98,11 @@
                     <NavigationViewItem x:Name="NavDiagnostics" Content="LSP &amp; Diagnostics" Tag="diagnostics" Icon="Repair" />
                     <NavigationViewItem x:Name="NavSkills" Content="Skills (skills.sh)" Tag="skills" Icon="Page2" />
                     <NavigationViewItem x:Name="NavSandbox" Content="Sandbox &amp; MCP" Tag="mcp" Icon="Permissions" />
-                    <NavigationViewItem x:Name="NavTerminal" Content="Terminal" Tag="terminal" Icon="CommandPrompt" />
+                    <NavigationViewItem x:Name="NavTerminal" Content="Terminal" Tag="terminal">
+                        <NavigationViewItem.Icon>
+                            <FontIcon Glyph="&#xE756;" />
+                        </NavigationViewItem.Icon>
+                    </NavigationViewItem>
                     <NavigationViewItemSeparator />
                     <NavigationViewItem x:Name="NavModels" Content="Model Browser" Tag="models" Icon="Download" />
                     <NavigationViewItem x:Name="NavWorktrees" Content="Worktrees &amp; Diff" Tag="worktrees" Icon="Remote" />

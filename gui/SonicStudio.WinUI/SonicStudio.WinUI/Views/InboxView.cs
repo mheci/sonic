@@ -277,7 +277,7 @@ public sealed class InboxView : UserControl
 
     private void OnInboxKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (FocusManager.GetFocusedElement(XamlRoot) is TextBox) return;
+        if (XamlRoot is not null && FocusManager.GetFocusedElement(XamlRoot) is TextBox) return;
         bool ctrlDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
         if (ctrlDown) return;
 
