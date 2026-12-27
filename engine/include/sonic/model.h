@@ -70,13 +70,15 @@ struct ForwardRequest {
     int n_tokens = 0;
     int start_pos = 0;
     bool return_all_logits = false;         // true for MTP verification batch
+    bool greedy_argmax_only = false;        // true => skip logits write & compute fused GPU argmax directly into d_greedy_ids!
     bool return_embeddings = false;
     bool skip_logits = false;               // true for intermediate prefill chunks (skips shared-KV layers & LM head!)
 };
 
 struct ForwardResult {
-    const float* d_logits = nullptr;  // [n_out, n_vocab] on GPU
-    const float* d_h_nextn = nullptr; // [n_out, n_embd] post-output-norm hidden state on GPU
+    const float* d_logits = nullptr;      // [n_out, n_vocab] on GPU (null when greedy_argmax_only fused path ran)
+    const int32_t* d_greedy_ids = nullptr; // [n_out] GPU greedy argmax token IDs when fused argmax ran
+    const float* d_h_nextn = nullptr;     // [n_out, n_embd] post-output-norm hidden state on GPU
     int n_out = 0;
 };
 
@@ -155,8 +157,8 @@ private:
 
     void ensure_scratch(int max_tokens, int max_out);
     void destroy_cuda_graph();
-    void run_single_decode_body(PagedKVCache& kv, cudaStream_t stream);
-    void run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream, bool is_batched_decode = false);
+    void run_single_decode_body(PagedKVCache& kv, cudaStream_t stream, bool greedy_argmax = false, bool profile_phases = false);
+    void run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream, bool is_batched_decode = false, bool greedy_argmax = false, bool profile_phases = false);
     void run_pruned_tail_body(PagedKVCache& kv, cudaStream_t stream);
 
     ModelConfig cfg_;
@@ -202,8 +204,10 @@ private:
     CudaBuffer d_ple_proj_;    // [M, n_layers * d_ple]
     CudaBuffer d_ple_all_;     // [n_layers, M, d_ple]
     CudaBuffer d_ple_gate_;    // [M, d_ple]
-    CudaBuffer d_h_nextn_;     // [M_out, n_embd]
+    CudaBuffer d_h_nextn_;     // [max(M_out, 32), n_embd]
     CudaBuffer d_logits_;      // [M_out, n_vocab]
+    CudaBuffer d_greedy_ids_;  // [32] GPU fused argmax token IDs
+    CudaBuffer d_lm_argmax_scratch_; // [64 KiB] block top-1 scratch for fused zero-logits argmax LM head
     CudaBuffer d_split_kv_;    // Split-KV FlashDecoding scratch
     CudaBuffer d_f16_w_scratch_;
     CudaBuffer d_f16_x_scratch_;
@@ -212,13 +216,19 @@ private:
     CudaBuffer d_q8k_x_;       // Prefill INT8 TC Q8_K super-block activation scratch
     CudaBuffer d_fp8_scales_;  // Device float pool: [0..1023] per-tensor W scales, [1024..1027] dynamic X scales
 
-    // Single-token decode, multi-M (2..16) Tree/Linear verify & Prefill pruned-tail CUDA Graph state
+    // Single-token decode, multi-M (2..32) Tree/Linear verify & Prefill pruned-tail CUDA Graph state
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
-    cudaGraph_t verify_graphs_[17]{};
-    cudaGraphExec_t verify_graph_execs_[17]{};
-    cudaGraph_t batch_graphs_[17]{};
-    cudaGraphExec_t batch_graph_execs_[17]{};
+    cudaGraph_t decode_graph_greedy_ = nullptr;
+    cudaGraphExec_t decode_graph_greedy_exec_ = nullptr;
+    cudaGraph_t verify_graphs_[33]{};
+    cudaGraphExec_t verify_graph_execs_[33]{};
+    cudaGraph_t verify_graphs_greedy_[33]{};
+    cudaGraphExec_t verify_graph_greedy_execs_[33]{};
+    cudaGraph_t batch_graphs_[33]{};
+    cudaGraphExec_t batch_graph_execs_[33]{};
+    cudaGraph_t batch_graphs_greedy_[33]{};
+    cudaGraphExec_t batch_graph_greedy_execs_[33]{};
     cudaGraph_t tail_graph_ = nullptr;
     cudaGraphExec_t tail_graph_exec_ = nullptr;
     const PagedKVCache* graph_kv_ptr_ = nullptr;
