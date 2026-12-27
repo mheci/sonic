@@ -638,7 +638,7 @@ public sealed class ChatAgentView : UserControl
             IsPinned: false,
             IsPruned: false,
             BranchId: active.BranchId,
-            Attachments: _pendingAttachments.Count > 0 ? [.. _pendingAttachments] : null);
+            Attachments: _pendingAttachments.Count > 0 ? _pendingAttachments.ToArray() : null);
         _ctrl.ChatMessages.Add(userMsg);
 
         ThreadTimelineEntry userEntry = new(

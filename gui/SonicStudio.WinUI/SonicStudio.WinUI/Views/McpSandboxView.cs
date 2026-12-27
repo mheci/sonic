@@ -428,10 +428,10 @@ public sealed class McpSandboxView : UserControl
             _newEndpointBox.Text.Trim(),
             true,
             _ctrl.SandboxApprovalMode,
-            ["tools.discover"],
-            [],
-            [],
-            [$"[info] Added {transport} server at {DateTime.Now:HH:mm:ss}"]));
+            new[] { "tools.discover" },
+            Array.Empty<string>(),
+            Array.Empty<string>(),
+            new[] { $"[info] Added {transport} server at {DateTime.Now:HH:mm:ss}" }));
         _ctrl.Workspace.SaveMcpServers(_servers);
         _newNameBox.Text = string.Empty;
         _newEndpointBox.Text = string.Empty;

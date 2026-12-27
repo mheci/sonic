@@ -121,7 +121,7 @@ jobs:
   build-linux:
     name: Build Linux Release Artifacts (.deb + .rpm + Tarball)
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       SONIC_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
