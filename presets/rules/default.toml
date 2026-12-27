@@ -1,0 +1,61 @@
+id = "default"
+name = "Sonic Default Workspace Guardrails"
+version = "1.0.0"
+approval_mode = "auto_safe"
+description = "Balanced local coding guardrails: path-jailed workspace edits, read-only diagnostics auto-approved, destructive or remote actions gated."
+
+[limits]
+max_command_timeout_secs = 120
+max_memory_mb = 4096
+max_output_bytes = 1048576
+allow_network = false
+
+[paths]
+allow = [
+    "**",
+]
+deny = [
+    "**/.env",
+    "**/.env.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/.git/config",
+    "**/.aws/**",
+    "**/.ssh/**",
+]
+
+[commands]
+allow = [
+    "cargo check*",
+    "cargo test*",
+    "cargo clippy*",
+    "cargo fmt*",
+    "git status*",
+    "git diff*",
+    "git log*",
+    "git worktree list*",
+    "rg *",
+    "fd *",
+]
+require_approval = [
+    "git commit*",
+    "git merge*",
+    "git rebase*",
+    "cargo install*",
+]
+deny = [
+    "git push*",
+    "git reset --hard*",
+    "git clean -fd*",
+    "rm -rf /*",
+    "format *",
+    "shutdown*",
+]
+
+[guidelines]
+isolate_worktrees = true
+forbid_diagnostic_suppression = true
+require_tests_for_behavior_changes = true
+never_log_secrets = true

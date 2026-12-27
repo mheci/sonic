@@ -1,0 +1,16 @@
+id = "quick-prompts"
+name = "Quick Agent Prompts"
+version = "1.0.0"
+description = "Declarative Rune UI panel providing one-click coding, review, and CUDA profiling workflow launchers."
+author = "Sonic Team"
+kind = "declarative"
+entry = "panel.json"
+slot = "sidebar"
+panel_title = "Quick Workflows"
+order = 20
+enabled = true
+
+[initial_state]
+custom_focus = "crates/sonic-ext"
+include_diff = true
+last_selected = "Ready"

@@ -1,0 +1,61 @@
+id = "obsidian-dark"
+name = "Obsidian Dark"
+author = "Sonic Team"
+variant = "dark"
+version = "1.0.0"
+
+[palette]
+bg = "#0B0D12"
+surface = "#121620"
+surface_elevated = "#1A2030"
+border = "#263046"
+text = "#E8ECF4"
+text_muted = "#8B95A8"
+accent = "#38BDF8"
+accent_secondary = "#818CF8"
+success = "#34D399"
+warning = "#FBBF24"
+danger = "#F87171"
+code_bg = "#0E121B"
+diff_add = "#133629"
+diff_del = "#3B1820"
+
+[typography]
+font_sans = "Inter"
+font_mono = "JetBrains Mono"
+xs = 11.0
+sm = 12.0
+base = 14.0
+md = 15.0
+lg = 18.0
+xl = 22.0
+xxl = 28.0
+display = 36.0
+line_height = 1.45
+mono_line_height = 1.4
+
+[radii]
+none = 0.0
+sm = 4.0
+md = 8.0
+lg = 12.0
+xl = 16.0
+pill = 999.0
+
+[spacing]
+xxs = 2.0
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+xxl = 32.0
+
+[effects]
+glass_opacity = 0.86
+backdrop_blur_px = 14.0
+glow_radius_px = 18.0
+glow_intensity = 0.24
+shadow_elevation = 12.0
+scanline_opacity = 0.0
+animation_speed = 1.0
