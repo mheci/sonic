@@ -1,0 +1,21 @@
+id = "token-budget-wasm"
+name = "Token Budget Guard (WASM)"
+version = "1.0.0"
+description = "Capability-gated WebAssembly plugin tracking session token budget thresholds and persisting budget caps via host KV storage."
+author = "Sonic Team"
+kind = "wasm"
+entry = "plugin.wasm"
+slot = "inspector"
+panel_title = "Token Budget (WASM)"
+order = 30
+enabled = true
+capabilities = [
+    "ui_render",
+    "read_telemetry",
+    "register_tool",
+    "storage",
+]
+
+[[tools]]
+name = "token_budget.set_limit"
+description = "Set or reset the session token budget warning threshold persisted in WASM plugin storage."
