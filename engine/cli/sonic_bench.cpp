@@ -1,6 +1,10 @@
 #include "sonic/engine.h"
 #include "sonic/json.h"
 
+#include <cublasLt.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -139,7 +143,7 @@ int main(int argc, char** argv) {
         sonic::CudaBuffer d_x(512ULL * 10240 * sizeof(float));
         sonic::CudaBuffer d_y(512ULL * 262144 * sizeof(float));
         sonic::CudaBuffer d_q8(512ULL * (10240 / 32) * sizeof(sonic::kernels::BlockQ8_1));
-        sonic::CudaBuffer d_fw(56ULL * 1024 * 1024);
+        sonic::CudaBuffer d_fw(64ULL * 1024 * 1024);
         sonic::CudaBuffer d_fx(24ULL * 1024 * 1024);
         sonic::CudaBuffer d_fy(24ULL * 1024 * 1024);
         d_w_q4k.zero(); d_w_q4k_b.zero(); d_w_q6k_down.zero(); d_w_q6k_lm.zero();
@@ -203,9 +207,11 @@ int main(int argc, char** argv) {
         sonic::CudaBuffer d_rep_q4k_b(sonic::kernels::repacked_q4_k_bytes(10240, 2560));
         sonic::CudaBuffer d_rep_q6k_down(sonic::kernels::repacked_q6_k_bytes(2560, 10240));
         sonic::CudaBuffer d_rep_q6k_lm(sonic::kernels::repacked_q6_k_bytes(262144, 2560));
-        sonic::kernels::repack_q4_k(d_w_q4k.data(), d_rep_q4k.data(), 10240, 2560, stream.get());
+        sonic::CudaBuffer d_fp8_sc_q4(sizeof(float));
+        sonic::CudaBuffer d_fp8_sc_q6(sizeof(float));
+        sonic::kernels::repack_q4_k(d_w_q4k.data(), d_rep_q4k.data(), 10240, 2560, stream.get(), d_fp8_sc_q4.as<float>());
         sonic::kernels::repack_q4_k(d_w_q4k_b.data(), d_rep_q4k_b.data(), 10240, 2560, stream.get());
-        sonic::kernels::repack_q6_k(d_w_q6k_down.data(), d_rep_q6k_down.data(), 2560, 10240, stream.get());
+        sonic::kernels::repack_q6_k(d_w_q6k_down.data(), d_rep_q6k_down.data(), 2560, 10240, stream.get(), d_fp8_sc_q6.as<float>());
         sonic::kernels::repack_q6_k(d_w_q6k_lm.data(), d_rep_q6k_lm.data(), 262144, 2560, stream.get());
         stream.synchronize();
 
@@ -270,6 +276,274 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        // --- Sprint Roofline Microbenchmarks ---
+        std::printf("\n--- Roofline Microbenchmarks (FP8 Dequant, FlashAttn, L2 Top-2 LM Head, cublasLt INT8) ---\n");
+        sonic::json::Value prof = sonic::json::Value::object();
+
+        // 1. Repacked SuperTile -> FP8 Dequant Alone (read + write effective bandwidth!)
+        {
+            const size_t q4_rw_bytes = d_rep_q4k.size() + 10240ULL * 2560;
+            const double dq4_ms = time_ms(50, [&]() {
+                sonic::kernels::dequant_repacked_q4_k_to_fp8(
+                    d_rep_q4k.data(), d_fw.data(), d_fp8_sc_q4.as<float>(), 10240, 2560, stream.get());
+            });
+            const double dq4_rw_gbps = (static_cast<double>(q4_rw_bytes) / 1e9) / (dq4_ms / 1e3);
+            std::printf("  %-34s N=%6d K=%5d | %6.3f ms | %6.1f GB/s (R+W)\n",
+                        "dequant_repacked_q4_k_to_fp8", 10240, 2560, dq4_ms, dq4_rw_gbps);
+            prof["dequant_repacked_q4_k_to_fp8_ms"] = dq4_ms;
+            prof["dequant_repacked_q4_k_to_fp8_rw_gbps"] = dq4_rw_gbps;
+
+            const size_t q6_rw_bytes = d_rep_q6k_down.size() + 2560ULL * 10240;
+            const double dq6_ms = time_ms(50, [&]() {
+                sonic::kernels::dequant_repacked_q6_k_to_fp8(
+                    d_rep_q6k_down.data(), d_fw.data(), d_fp8_sc_q6.as<float>(), 2560, 10240, stream.get());
+            });
+            const double dq6_rw_gbps = (static_cast<double>(q6_rw_bytes) / 1e9) / (dq6_ms / 1e3);
+            std::printf("  %-34s N=%6d K=%5d | %6.3f ms | %6.1f GB/s (R+W)\n",
+                        "dequant_repacked_q6_k_to_fp8", 2560, 10240, dq6_ms, dq6_rw_gbps);
+            prof["dequant_repacked_q6_k_to_fp8_ms"] = dq6_ms;
+            prof["dequant_repacked_q6_k_to_fp8_rw_gbps"] = dq6_rw_gbps;
+        }
+
+        // 2. FlashAttention Prefill (M=512, SWA hd=256 & Global hd=512) & FlashDecoding (d=512 SWA & d=2048 Global)
+        {
+            constexpr int N_Q_HEADS = 8;
+            constexpr int N_KV_HEADS = 2;
+            sonic::KVCacheConfig kv_cfg;
+            kv_cfg.n_layers = 2;
+            kv_cfg.n_kv_heads = N_KV_HEADS;
+            kv_cfg.head_dim_swa = 256;
+            kv_cfg.head_dim_global = 512;
+            kv_cfg.swa_window = 512;
+            kv_cfg.max_context = 2560;
+            kv_cfg.page_tokens = 16;
+            kv_cfg.dtype = sonic::KVCacheDType::F16;
+            kv_cfg.is_swa = {true, false};
+            kv_cfg.kv_source = {0, 1};
+
+            sonic::PagedKVCache kv_prof;
+            if (kv_prof.init(kv_cfg)) {
+                sonic::CudaBuffer d_q_attn(512ULL * N_Q_HEADS * 512 * sizeof(float));
+                sonic::CudaBuffer d_kv_init(2048ULL * N_KV_HEADS * 512 * sizeof(float));
+                sonic::CudaBuffer d_o_attn(512ULL * N_Q_HEADS * 512 * sizeof(float));
+                sonic::CudaBuffer d_split_attn(N_Q_HEADS * 8 * (512 + 2) * sizeof(float));
+                d_q_attn.zero();
+                d_kv_init.zero();
+                d_o_attn.zero();
+
+                kv_prof.append_kv(0, d_kv_init.as<float>(), d_kv_init.as<float>(), 0, 512, stream.get());
+                kv_prof.append_kv(1, d_kv_init.as<float>(), d_kv_init.as<float>(), 0, 512, stream.get());
+                kv_prof.set_seq_len(512, stream.get());
+                stream.synchronize();
+
+                const double fa_swa_ms = time_ms(30, [&]() {
+                    sonic::kernels::flash_attention_prefill(
+                        d_q_attn.as<float>(), kv_prof, 0, d_o_attn.as<float>(),
+                        0, 512, N_Q_HEADS, 1.0f, stream.get(), &ws);
+                });
+                const double fa_glb_ms = time_ms(30, [&]() {
+                    sonic::kernels::flash_attention_prefill(
+                        d_q_attn.as<float>(), kv_prof, 1, d_o_attn.as<float>(),
+                        0, 512, N_Q_HEADS, 1.0f, stream.get(), &ws);
+                });
+                const double fa_42l_ms = 35.0 * fa_swa_ms + 7.0 * fa_glb_ms;
+                std::printf("  %-34s M= 512 hd=256 (SWA) | %6.3f ms/layer | 35L=%5.2f ms\n",
+                            "flash_attention_prefill (SWA)", fa_swa_ms, 35.0 * fa_swa_ms);
+                std::printf("  %-34s M= 512 hd=512 (Glb) | %6.3f ms/layer |  7L=%5.2f ms (42L=%5.2f ms)\n",
+                            "flash_attention_prefill (Global)", fa_glb_ms, 7.0 * fa_glb_ms, fa_42l_ms);
+                prof["flash_attn_prefill_m512_swa_hd256_ms"] = fa_swa_ms;
+                prof["flash_attn_prefill_m512_global_hd512_ms"] = fa_glb_ms;
+                prof["flash_attn_prefill_m512_42l_total_ms"] = fa_42l_ms;
+
+                // FlashDecoding at d=512 (SWA hd=256)
+                kv_prof.set_seq_len(512, stream.get());
+                stream.synchronize();
+                const double fd_swa_ms = time_ms(80, [&]() {
+                    sonic::kernels::flash_decoding_step(
+                        d_q_attn.as<float>(), kv_prof, 0, d_o_attn.as<float>(),
+                        d_split_attn.as<float>(), kv_prof.d_seq_len(), N_Q_HEADS, 1.0f, stream.get());
+                });
+                const size_t swa_kv_logical_bytes = 2ULL * 512 * N_KV_HEADS * 256 * sizeof(__half);
+                const double fd_swa_gbps = (static_cast<double>(swa_kv_logical_bytes) / 1e9) / (fd_swa_ms / 1e3);
+
+                // FlashDecoding at d=2048 (Global hd=512)
+                kv_prof.append_kv(1, d_kv_init.as<float>(), d_kv_init.as<float>(), 512, 1536, stream.get());
+                kv_prof.set_seq_len(2048, stream.get());
+                stream.synchronize();
+                const double fd_glb_ms = time_ms(80, [&]() {
+                    sonic::kernels::flash_decoding_step(
+                        d_q_attn.as<float>(), kv_prof, 1, d_o_attn.as<float>(),
+                        d_split_attn.as<float>(), kv_prof.d_seq_len(), N_Q_HEADS, 1.0f, stream.get());
+                });
+                const size_t glb_kv_logical_bytes = 2ULL * 2048 * N_KV_HEADS * 512 * sizeof(__half);
+                const double fd_glb_gbps = (static_cast<double>(glb_kv_logical_bytes) / 1e9) / (fd_glb_ms / 1e3);
+                const double fd_42l_ms = 35.0 * fd_swa_ms + 7.0 * fd_glb_ms;
+
+                std::printf("  %-34s d= 512 hd=256 (SWA) | %6.3f ms (%5.1f us) | %6.1f GB/s logical KV\n",
+                            "flash_decoding_step (SWA)", fd_swa_ms, fd_swa_ms * 1e3, fd_swa_gbps);
+                std::printf("  %-34s d=2048 hd=512 (Glb) | %6.3f ms (%5.1f us) | %6.1f GB/s logical KV | 42L=%5.2f ms\n",
+                            "flash_decoding_step (Global)", fd_glb_ms, fd_glb_ms * 1e3, fd_glb_gbps, fd_42l_ms);
+                prof["flash_decoding_d512_swa_ms"] = fd_swa_ms;
+                prof["flash_decoding_d2048_global_ms"] = fd_glb_ms;
+                prof["flash_decoding_42l_total_ms"] = fd_42l_ms;
+            }
+        }
+
+        // 3. Assistant LM Head L2 Roofline Check: N=262144, K=256 (37.75 MB -> GDDR6) vs N=49152, K=256 (7.08 MB -> 24 MiB L2!)
+        {
+            sonic::CudaBuffer d_q4_qs(262144ULL * (256 / 32) * 16);
+            sonic::CudaBuffer d_q4_sc(262144ULL * (256 / 32) * sizeof(uint16_t));
+            sonic::CudaBuffer d_top2_sc(64ULL * 1024);
+            sonic::CudaBuffer d_top2_ids(16 * sizeof(int32_t));
+            sonic::CudaBuffer d_top2_mrg(4 * sizeof(float));
+            d_q4_qs.zero();
+            d_q4_sc.zero();
+
+            const size_t full_bytes = 262144ULL * (256 / 32) * (16 + sizeof(uint16_t));
+            const size_t short_bytes = 49152ULL * (256 / 32) * (16 + sizeof(uint16_t));
+            int32_t* p_ids = d_top2_ids.as<int32_t>();
+
+            const double top2_262k_ms = time_ms(80, [&]() {
+                sonic::kernels::matmul_q4_g32_lm_top2_m1(
+                    d_q4_qs.data(), d_q4_sc.data(), d_x.as<float>(), 262144, 256,
+                    d_top2_sc.data(), p_ids, p_ids + 1, p_ids + 2, d_top2_mrg.as<float>(), stream.get());
+            });
+            const double top2_49k_ms = time_ms(200, [&]() {
+                sonic::kernels::matmul_q4_g32_lm_top2_m1(
+                    d_q4_qs.data(), d_q4_sc.data(), d_x.as<float>(), 49152, 256,
+                    d_top2_sc.data(), p_ids, p_ids + 1, p_ids + 2, d_top2_mrg.as<float>(), stream.get());
+            });
+            const double gbps_262k = (static_cast<double>(full_bytes) / 1e9) / (top2_262k_ms / 1e3);
+            const double gbps_49k  = (static_cast<double>(short_bytes) / 1e9) / (top2_49k_ms / 1e3);
+            std::printf("  %-34s N=262144 K=256 (37.7MB GDDR6) | %6.3f ms | %6.1f GB/s | K=10: %5.2f ms\n",
+                        "matmul_q4_g32_lm_top2_m1 (Full)", top2_262k_ms, gbps_262k, 10.0 * top2_262k_ms);
+            std::printf("  %-34s N= 49152 K=256 ( 7.1MB L2!)   | %6.3f ms | %6.1f GB/s | K=10: %5.2f ms (%.2fx!)\n",
+                        "matmul_q4_g32_lm_top2_m1 (L2)", top2_49k_ms, gbps_49k, 10.0 * top2_49k_ms,
+                        (top2_49k_ms > 0.0) ? (top2_262k_ms / top2_49k_ms) : 0.0);
+            prof["lm_top2_q4g32_262k_ms"] = top2_262k_ms;
+            prof["lm_top2_q4g32_262k_gbps"] = gbps_262k;
+            prof["lm_top2_q4g32_49k_l2_ms"] = top2_49k_ms;
+            prof["lm_top2_q4g32_49k_l2_gbps"] = gbps_49k;
+        }
+
+        // 4. Pure cublasLt INT8 Tensor Core Roofline (CUDA_R_8I x CUDA_R_8I -> CUDA_R_32I, CUBLAS_COMPUTE_32I)
+        //    vs Pure cublasLt FP8 Tensor Core at M=512 (and M=1024), N=10240, K=2560!
+        {
+            sonic::CudaBuffer d_i8_w(10240ULL * 2560);
+            sonic::CudaBuffer d_i8_x(1024ULL * 2560);
+            sonic::CudaBuffer d_i32_y(1024ULL * 10240 * sizeof(int32_t));
+            d_i8_w.zero();
+            d_i8_x.zero();
+            d_i32_y.zero();
+
+            const double fp8_m512_ms = time_ms(20, [&]() {
+                sonic::kernels::matmul_fp8_cublaslt_bench(
+                    d_fw.data(), d_fx.data(), d_fy.data(), 512, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+            });
+            const double fp8_m512_tflops = (2.0 * 512.0 * 10240.0 * 2560.0 / 1e12) / (fp8_m512_ms / 1e3);
+            prof["cublaslt_fp8_m512_tflops"] = fp8_m512_tflops;
+
+            cublasLtHandle_t lt_i8 = nullptr;
+            if (cublasLtCreate(&lt_i8) == CUBLAS_STATUS_SUCCESS && lt_i8 != nullptr) {
+                for (int M_i8 : {512, 1024}) {
+                    constexpr int N_i8 = 10240;
+                    constexpr int K_i8 = 2560;
+                    cublasLtMatmulDesc_t op_desc = nullptr;
+                    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+                    cublasLtMatmulPreference_t pref = nullptr;
+
+                    cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+                    cublasOperation_t trans_a = CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
+                    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+                    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+
+                    cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8I, K_i8, N_i8, K_i8);
+                    cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8I, K_i8, M_i8, K_i8);
+                    cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32I, N_i8, M_i8, N_i8);
+
+                    const size_t ws_cap = d_lt_ws.size();
+                    cublasLtMatmulPreferenceCreate(&pref);
+                    cublasLtMatmulPreferenceSetAttribute(
+                        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_cap, sizeof(ws_cap));
+
+                    cublasLtMatmulHeuristicResult_t heurs[16]{};
+                    int returned = 0;
+                    cublasLtMatmulAlgoGetHeuristic(
+                        lt_i8, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 16, heurs, &returned);
+
+                    const int32_t alpha = 1, beta = 0;
+                    int best_idx = -1;
+                    double best_ms = 1e30;
+                    for (int h = 0; h < returned; ++h) {
+                        if (heurs[h].workspaceSize > ws_cap) continue;
+                        cublasStatus_t tst = cublasLtMatmul(
+                            lt_i8, op_desc, &alpha,
+                            d_i8_w.data(), a_desc, d_i8_x.data(), b_desc,
+                            &beta, d_i32_y.data(), c_desc, d_i32_y.data(), c_desc,
+                            &heurs[h].algo, d_lt_ws.data(), ws_cap, stream.get());
+                        if (tst != CUBLAS_STATUS_SUCCESS) continue;
+                        const double h_ms = time_ms(6, [&]() {
+                            cublasLtMatmul(
+                                lt_i8, op_desc, &alpha,
+                                d_i8_w.data(), a_desc, d_i8_x.data(), b_desc,
+                                &beta, d_i32_y.data(), c_desc, d_i32_y.data(), c_desc,
+                                &heurs[h].algo, d_lt_ws.data(), ws_cap, stream.get());
+                        });
+                        if (h_ms < best_ms) {
+                            best_ms = h_ms;
+                            best_idx = h;
+                        }
+                    }
+
+                    if (best_idx >= 0) {
+                        const cublasLtMatmulAlgo_t best_algo = heurs[best_idx].algo;
+                        const double i8_ms = time_ms(30, [&]() {
+                            cublasLtMatmul(
+                                lt_i8, op_desc, &alpha,
+                                d_i8_w.data(), a_desc, d_i8_x.data(), b_desc,
+                                &beta, d_i32_y.data(), c_desc, d_i32_y.data(), c_desc,
+                                &best_algo, d_lt_ws.data(), ws_cap, stream.get());
+                        });
+                        const double i8_tops = (2.0 * M_i8 * N_i8 * K_i8 / 1e12) / (i8_ms / 1e3);
+                        const double vs_fp8 = (fp8_m512_tflops > 0.0) ? (i8_tops / fp8_m512_tflops) : 0.0;
+                        std::printf("  %-34s M=%4d N=%6d K=%5d | %6.3f ms | %6.2f TOPS (%.2fx vs FP8 %.1f TFLOP/s, algos=%d)\n",
+                                    "Pure cublasLt INT8 TC (R_32I)", M_i8, N_i8, K_i8,
+                                    i8_ms, i8_tops, vs_fp8, fp8_m512_tflops, returned);
+                        if (M_i8 == 512) {
+                            prof["cublaslt_int8_m512_ms"] = i8_ms;
+                            prof["cublaslt_int8_m512_tops"] = i8_tops;
+                            prof["cublaslt_int8_vs_fp8_ratio"] = vs_fp8;
+                        } else {
+                            prof["cublaslt_int8_m1024_ms"] = i8_ms;
+                            prof["cublaslt_int8_m1024_tops"] = i8_tops;
+                        }
+                    } else {
+                        std::printf("  Pure cublasLt INT8 TC (M=%d): no valid heuristic returned (returned=%d)\n",
+                                    M_i8, returned);
+                    }
+
+                    cublasLtMatmulPreferenceDestroy(pref);
+                    cublasLtMatrixLayoutDestroy(c_desc);
+                    cublasLtMatrixLayoutDestroy(b_desc);
+                    cublasLtMatrixLayoutDestroy(a_desc);
+                    cublasLtMatmulDescDestroy(op_desc);
+                }
+                cublasLtDestroy(lt_i8);
+            }
+        }
+
+        report["profile"] = std::move(prof);
+        if (!json_out.empty()) {
+            const std::string dumped = report.dump();
+            if (json_out == "-") {
+                std::printf("\n%s\n", dumped.c_str());
+            } else {
+                std::ofstream ofs(json_out, std::ios::binary);
+                ofs << dumped << "\n";
+                std::printf("Wrote JSON profile report to %s\n", json_out.c_str());
+            }
+        }
         return 0;
     }
 
@@ -286,18 +560,38 @@ int main(int argc, char** argv) {
         opts.lm_head_q4 = lm_head_q4;
         opts.max_context = max_ctx;
 
+        const auto t_load0 = std::chrono::steady_clock::now();
         sonic::Status st = engine.load(opts);
+        const auto t_load1 = std::chrono::steady_clock::now();
         if (!st) {
             std::fprintf(stderr, "Failed to load model: %s\n", st.message.c_str());
             return 1;
         }
+        const double cold_load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+        report["load_ms"] = cold_load_ms;
+        std::printf("Model Cold Load Time: %.1f ms\n", cold_load_ms);
 
         const double nvme_gbps = engine.memory_manager().benchmark_nvme_bandwidth(0, 128ULL * 1024 * 1024);
         report["nvme_direct_4k_gbps"] = nvme_gbps;
         std::printf("Direct 4 KiB Overlapped NVMe Read Bandwidth (QD=8): %.2f GB/s\n", nvme_gbps);
 
-        double pp512 = 0, tg128 = 0, acc = 0;
+        double pp53 = 0, pp64 = 0, pp512 = 0, tg128 = 0, acc = 0;
         const int tg_n = quick ? 64 : 128;
+        for (int rep = 0; rep < (quick ? 1 : 2); ++rep) {
+            double p53 = 0, p64 = 0, g = 0;
+            if (engine.benchmark_tokens(53, 0, false, 4, p53, g, acc) && p53 > pp53) pp53 = p53;
+            if (engine.benchmark_tokens(64, 0, false, 4, p64, g, acc) && p64 > pp64) pp64 = p64;
+        }
+        const double pp53_ms = (pp53 > 0.0) ? (53000.0 / pp53) : 0.0;
+        const double pp64_ms = (pp64 > 0.0) ? (64000.0 / pp64) : 0.0;
+        std::printf("pp53 (short chat): %.2f tok/s (%.2f ms) | pp64: %.2f tok/s (%.2f ms)\n",
+                    pp53, pp53_ms, pp64, pp64_ms);
+        report["pp53_tps"] = pp53;
+        report["pp53_tok_per_s"] = pp53;
+        report["pp53_ms"] = pp53_ms;
+        report["pp64_tps"] = pp64;
+        report["pp64_tok_per_s"] = pp64;
+        report["pp64_ms"] = pp64_ms;
         // Apples-to-apples with llama-bench: pp512 and tg128 (d=0) measured separately (best of 2 reps to filter WDDM spikes)
         for (int rep = 0; rep < (quick ? 1 : 2); ++rep) {
             double p = 0, g = 0;
@@ -527,10 +821,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16 independent KV sequences!)
+        // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16, 32, 64 independent KV sequences!)
         if (!quick) {
-            std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16) ---\n");
-            for (int bs : {1, 4, 8, 16}) {
+            std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16, 32, 64) ---\n");
+            for (int bs : {1, 4, 8, 16, 32, 64}) {
                 double agg = 0.0, per_seq = 0.0;
                 bool exact = false;
                 if (engine.benchmark_batched_decode(bs, 64, agg, per_seq, exact)) {
@@ -634,7 +928,10 @@ int main(int argc, char** argv) {
 
             sonic::json::Value row = sonic::json::Value::object();
             row["tier"] = tier_str(m);
+            const auto tl0 = std::chrono::steady_clock::now();
             sonic::Status st = eng.load(o);
+            const auto tl1 = std::chrono::steady_clock::now();
+            const double tier_load_ms = std::chrono::duration<double, std::milli>(tl1 - tl0).count();
             if (!st) {
                 std::printf("  %-13s: skipped (%s)\n", tier_str(m), st.message.c_str());
                 row["status"] = "oom_or_skipped";
@@ -645,13 +942,14 @@ int main(int argc, char** argv) {
             double pp = 0, tg = 0, acc = 0;
             st = eng.benchmark_tokens(128, 32, false, 4, pp, tg, acc);
             const auto t = eng.telemetry();
-            std::printf("  %-13s: pp128=%7.1f tok/s | tg32=%6.2f tok/s | VRAM=%5.0f MiB | RAM=%5.0f MiB | NVMe=%6.2f MiB (%.2f GB/s)\n",
-                        tier_str(m), pp, tg,
+            std::printf("  %-13s: load=%5.0f ms | pp128=%7.1f tok/s | tg32=%6.2f tok/s | VRAM=%5.0f MiB | RAM=%5.0f MiB | NVMe=%6.2f MiB (%.2f GB/s)\n",
+                        tier_str(m), tier_load_ms, pp, tg,
                         eng.memory_manager().vram_allocated_bytes() / (1024.0 * 1024.0),
                         eng.memory_manager().ram_allocated_bytes() / (1024.0 * 1024.0),
                         t.nvme_bytes_read / (1024.0 * 1024.0),
                         t.nvme_bandwidth_gbps);
             row["status"] = "ok";
+            row["load_ms"] = tier_load_ms;
             row["pp128_tps"] = pp;
             row["tg32_tps"] = tg;
             row["weights_vram_mib"] = eng.memory_manager().vram_allocated_bytes() / (1024.0 * 1024.0);
