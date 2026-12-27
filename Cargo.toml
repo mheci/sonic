@@ -8,7 +8,7 @@ members = [
     "crates/sonic-agentd",
     "crates/sonic-lsp",
     "crates/sonic-checkers",
-    "crates/sonic-linux",
+    "crates/sonic-desktop",
     "crates/sonic-cli",
 ]
 

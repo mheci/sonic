@@ -20,7 +20,7 @@ Sonic is a local-first desktop agentic coding harness that executes tools, langu
 Instead, report vulnerabilities privately through **GitHub Security Advisories**:
 
 1. Navigate to `https://github.com/mheci/sonic/security/advisories/new`.
-2. Provide a clear description of the vulnerability, affected crate/component (`sonic-sandbox`, `sonic-agent`, `sonic-agentd`, `SonicStudio.WinUI`, `sonic-linux`, `engine/`, or packaging), reproduction steps or proof-of-concept, and any suggested mitigation.
+2. Provide a clear description of the vulnerability, affected crate/component (`sonic-sandbox`, `sonic-agent`, `sonic-agentd`, `sonic-desktop`, `engine/`, or packaging), reproduction steps or proof-of-concept, and any suggested mitigation.
 
 ### Response Timeline
 

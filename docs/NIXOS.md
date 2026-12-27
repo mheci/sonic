@@ -28,7 +28,7 @@ nix develop github:mheci/sonic
 | Output | Description |
 |---|---|
 | `packages.<system>.sonic` | Core Rust CLI (`sonic`) and background daemon (`sonic-agentd`) |
-| `packages.<system>.sonic-desktop` | Full native Linux GPU desktop shell (`sonic-linux`, powered by `anomalyco/rune`) + CLI & daemon |
+| `packages.<system>.sonic-desktop` | Full unified native GPU desktop shell (`sonic-desktop`, powered by `anomalyco/rune`) + CLI & daemon |
 | `packages.<system>.default` | Alias to `packages.<system>.sonic` |
 | `apps.<system>.sonic` | Runnable app entry point for `nix run` |
 | `devShells.<system>.default` | Full Rust + Wayland/X11/Vulkan + `bwrap` development environment |

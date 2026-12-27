@@ -7,7 +7,7 @@ Sonic distributes signed, verifiable binaries across Windows 11 and Linux, backe
 ## 1. Windows Code Signing (Authenticode)
 
 Windows release artifacts include:
-- Executables: `SonicStudio.WinUI.exe`, `sonic.exe`, `sonic-agentd.exe`
+- Executables: `sonic-desktop.exe`, `sonic.exe`, `sonic-agentd.exe`
 - Installers: `Sonic-<version>-x64.msix` (MSIX) and `Sonic-<version>-x64.msi` (WiX v4 MSI)
 
 ### Option A: Azure Trusted Signing (Recommended for CI)
@@ -28,7 +28,7 @@ signtool sign /v /debug /fd SHA256 `
   /tr http://timestamp.acs.microsoft.com /td SHA256 `
   /dlib "$env:AZURE_SIGNING_DLIB" `
   /dmdf "$env:AZURE_SIGNING_METADATA_JSON" `
-  .\dist\SonicStudio.WinUI.exe .\dist\sonic.exe .\dist\sonic-agentd.exe `
+  .\dist\sonic-desktop.exe .\dist\sonic.exe .\dist\sonic-agentd.exe `
   .\dist\Sonic-0.1.0-x64.msi .\dist\Sonic-0.1.0-x64.msix
 ```
 

@@ -23,8 +23,8 @@ binary = "csharp-ls"
 fallback_binaries = ["OmniSharp"]
 language_ids = ["csharp"]
 extensions = ["cs", "csx"]
-root_markers = ["SonicStudio.sln", "*.sln", "*.csproj"]
-args = ["--solution", "gui/SonicStudio.WinUI/SonicStudio.sln"]
+root_markers = ["*.sln", "*.csproj"]
+args = []
 enabled = true
 
 [servers.cpp]

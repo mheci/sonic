@@ -7,15 +7,15 @@ export CARGO_HOME = $(CURDIR)/debian/.cargo
 	dh $@
 
 override_dh_auto_build:
-	cargo build --release --locked -p sonic-cli -p sonic-agentd -p sonic-linux
+	cargo build --release --locked -p sonic-cli -p sonic-agentd -p sonic-desktop
 
 override_dh_auto_test:
-	cargo test --locked -p sonic-cli -p sonic-agentd -p sonic-linux
+	cargo test --locked -p sonic-cli -p sonic-agentd -p sonic-desktop
 
 override_dh_auto_install:
 	install -Dm755 target/release/sonic debian/sonic/usr/bin/sonic
 	install -Dm755 target/release/sonic-agentd debian/sonic/usr/bin/sonic-agentd
-	install -Dm755 target/release/sonic-linux debian/sonic/usr/bin/sonic-linux
+	install -Dm755 target/release/sonic-desktop debian/sonic/usr/bin/sonic-desktop
 	install -Dm644 packaging/debian/sonic.desktop debian/sonic/usr/share/applications/sonic.desktop
 	install -Dm644 packaging/debian/sonic.1 debian/sonic/usr/share/man/man1/sonic.1
 	install -Dm644 assets/logo/sonic-mark.svg debian/sonic/usr/share/icons/hicolor/scalable/apps/sonic.svg

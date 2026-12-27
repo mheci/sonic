@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Launches Sonic Studio (WinUI 3), optionally starting sonic-server and sonic-agentd in the background.
+    Launches Sonic Desktop (native GPU-rendered Rune app), optionally starting sonic-server and sonic-agentd in the background.
 #>
 [CmdletBinding()]
 param(
@@ -13,13 +13,24 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$ExePath = Join-Path $RepoRoot "gui\SonicStudio.WinUI\SonicStudio.WinUI\bin\x64\$Configuration\net10.0-windows10.0.26100.0\win-x64\SonicStudio.WinUI.exe"
+$ProfileDir = if ($Configuration -eq "Debug") { "debug" } else { "release" }
+$DesktopExe = Join-Path $RepoRoot "target\$ProfileDir\sonic-desktop.exe"
 
-if (-not (Test-Path $ExePath)) {
-    if ($BuildIfMissing) {
-        & (Join-Path $PSScriptRoot "build-gui.ps1") -Configuration $Configuration -SkipTests
+if (-not (Test-Path $DesktopExe)) {
+    $FallbackProfile = if ($ProfileDir -eq "release") { "debug" } else { "release" }
+    $FallbackExe = Join-Path $RepoRoot "target\$FallbackProfile\sonic-desktop.exe"
+    if (-not $BuildIfMissing -and (Test-Path $FallbackExe)) {
+        $DesktopExe = $FallbackExe
+    } elseif ($BuildIfMissing) {
+        $cargoArgs = @("build", "-p", "sonic-desktop")
+        if ($Configuration -eq "Release") { $cargoArgs += "--release" }
+        Write-Host "==> Building sonic-desktop ($Configuration)..." -ForegroundColor Cyan
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build -p sonic-desktop failed with exit code $LASTEXITCODE"
+        }
     } else {
-        throw "SonicStudio.WinUI.exe not found at $ExePath. Run scripts\build-gui.ps1 -Configuration $Configuration first (or pass -BuildIfMissing)."
+        throw "sonic-desktop.exe not found at $DesktopExe. Run `cargo build --release -p sonic-desktop` first (or pass -BuildIfMissing)."
     }
 }
 
@@ -45,5 +56,5 @@ if (-not $NoBackends) {
     }
 }
 
-Write-Host "==> Launching Sonic Studio ($Configuration)..." -ForegroundColor Green
-Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath -Parent)
+Write-Host "==> Launching Sonic Desktop ($DesktopExe)..." -ForegroundColor Green
+Start-Process -FilePath $DesktopExe -WorkingDirectory $RepoRoot

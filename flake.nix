@@ -118,22 +118,22 @@
 
             cargoBuildFlags = [
               "-p"
-              "sonic-linux"
+              "sonic-desktop"
             ];
 
             cargoTestFlags = [
               "-p"
-              "sonic-linux"
+              "sonic-desktop"
             ];
 
             postInstall = ''
-              wrapProgram "$out/bin/sonic-linux" \
+              wrapProgram "$out/bin/sonic-desktop" \
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath desktopRuntimeLibs}"
 
               if [ -f packaging/debian/sonic.desktop ]; then
                 install -Dm644 packaging/debian/sonic.desktop "$out/share/applications/sonic.desktop"
                 substituteInPlace "$out/share/applications/sonic.desktop" \
-                  --replace-quiet "/usr/bin/sonic-linux" "$out/bin/sonic-linux" \
+                  --replace-quiet "/usr/bin/sonic-desktop" "$out/bin/sonic-desktop" \
                   --replace-quiet "/usr/bin/sonic" "${sonic}/bin/sonic"
               fi
 
@@ -149,11 +149,11 @@
             '';
 
             meta = with lib; {
-              description = "Sonic native Linux Rune GPU desktop shell";
+              description = "Sonic unified native Rune GPU desktop app";
               homepage = "https://github.com/mheci/sonic";
               license = licenses.mit;
               platforms = platforms.linux;
-              mainProgram = "sonic-linux";
+              mainProgram = "sonic-desktop";
             };
           };
         in
@@ -174,7 +174,7 @@
         };
         sonic-desktop = {
           type = "app";
-          program = "${self.packages.${system}.sonic-desktop}/bin/sonic-linux";
+          program = "${self.packages.${system}.sonic-desktop}/bin/sonic-desktop";
         };
         default = self.apps.${system}.sonic;
       });

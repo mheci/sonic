@@ -32,7 +32,7 @@
   <Applications>
     <Application
       Id="App"
-      Executable="SonicStudio.WinUI.exe"
+      Executable="sonic-desktop.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="Sonic"

@@ -9,8 +9,8 @@ priority: optional
 maintainer: "Sonic Contributors <maintainers@sonic.dev>"
 description: |
   Local-first native desktop agentic coding harness.
-  Sonic bundles the sonic CLI, sonic-agentd local daemon, and sonic-linux
-  native GPU-rendered Rune desktop shell with built-in LSP, parallel code
+  Sonic bundles the sonic CLI, sonic-agentd local daemon, and sonic-desktop
+  native GPU-rendered Rune desktop app with built-in LSP, parallel code
   checkers, skills.sh interop, and per-session Linux sandboxing.
 vendor: "Sonic Contributors"
 homepage: "https://github.com/mheci/sonic"
@@ -44,8 +44,8 @@ contents:
     file_info:
       mode: 0755
 
-  - src: target/release/sonic-linux
-    dst: /usr/bin/sonic-linux
+  - src: target/release/sonic-desktop
+    dst: /usr/bin/sonic-desktop
     file_info:
       mode: 0755
 

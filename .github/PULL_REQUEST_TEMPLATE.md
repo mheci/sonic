@@ -15,8 +15,7 @@
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
-- [ ] `scripts/build-gui.ps1 -Configuration Release` & `dotnet test` (if Windows UI changed)
-- [ ] `cargo run -p sonic-linux -- --headless-check` (if Linux Rune UI changed)
+- [ ] `cargo run -p sonic-desktop -- --headless-check` (if Rune desktop UI changed)
 - [ ] Zero diagnostic suppressions (`#[allow]`, `#pragma warning disable`, skipped tests) added
 
 ## Security & Accessibility Checklist

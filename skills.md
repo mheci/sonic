@@ -92,4 +92,4 @@ sonic skills sync                               # Discover bundled skills in pac
 
 ## 5. Starter & Repository Skills
 
-Starter skills bundled in [`presets/`](presets/) can be imported into `.sonic/skills/` via `sonic skills add ./presets/<skill>` or toggled directly from the **Skills Manager** view in `SonicStudio.WinUI` and `sonic-linux`.
+Starter skills bundled in [`presets/`](presets/) can be imported into `.sonic/skills/` via `sonic skills add ./presets/<skill>` or toggled directly from the **Skills Manager** view in `sonic-desktop`.
