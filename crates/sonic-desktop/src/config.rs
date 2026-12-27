@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::inbox::{FilesystemAccessPreset, SandboxProfile, ThreadSandboxPolicy};
+use crate::opencode_parity::{
+    KeymapEntry, LocalAutomation, McpServerConfig, default_keymap_entries,
+};
 
 /// KV-cache quantization format for extreme local LLM throughput & VRAM efficiency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -434,15 +437,17 @@ pub enum SettingsSection {
     SystemPrompt,
     Sandbox,
     Projects,
+    Mcp,
     Appearance,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::LocalLlm,
         Self::SystemPrompt,
         Self::Sandbox,
         Self::Projects,
+        Self::Mcp,
         Self::Appearance,
     ];
 
@@ -453,6 +458,7 @@ impl SettingsSection {
             Self::SystemPrompt => "prompt",
             Self::Sandbox => "sandbox",
             Self::Projects => "projects",
+            Self::Mcp => "mcp",
             Self::Appearance => "appearance",
         }
     }
@@ -464,6 +470,7 @@ impl SettingsSection {
             Self::SystemPrompt => "System Prompt",
             Self::Sandbox => "Safety & Limits",
             Self::Projects => "Project Folders",
+            Self::Mcp => "MCP Servers",
             Self::Appearance => "Look & Shortcuts",
         }
     }
@@ -537,6 +544,24 @@ pub struct SonicConfig {
     /// Optional user-customized base system prompt (when `None`, uses OpenCode's default prompt).
     #[serde(default)]
     pub custom_system_prompt: Option<String>,
+    /// Automatically run language formatters (`rustfmt`, `biome`, `ruff format`, `gofmt`) after edits.
+    #[serde(default = "default_true")]
+    pub auto_format_on_edit: bool,
+    /// Play a subtle local sound chime when a long turn completes or requests user input.
+    #[serde(default)]
+    pub completion_sound: bool,
+    /// Show OS attention notifications when unfocused and a turn finishes or asks a question.
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    /// Local MCP servers configured via Settings -> MCP or `sonic mcp`.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+    /// Scheduled / event-driven local automations managed via `CenterView::Automations`.
+    #[serde(default)]
+    pub automations: Vec<LocalAutomation>,
+    /// User-customizable desktop keyboard shortcuts.
+    #[serde(default = "default_keymap_entries")]
+    pub keymap: Vec<KeymapEntry>,
 }
 
 impl SonicConfig {
@@ -596,6 +621,12 @@ impl SonicConfig {
             locale_code: None,
             default_thread_policy: None,
             custom_system_prompt: None,
+            auto_format_on_edit: true,
+            completion_sound: false,
+            desktop_notifications: true,
+            mcp_servers: Vec::new(),
+            automations: Vec::new(),
+            keymap: default_keymap_entries(),
         }
     }
 

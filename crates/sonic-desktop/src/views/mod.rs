@@ -167,6 +167,7 @@ fn render_center_stage(
 
     let main_body = match s.center_view {
         CenterView::Session => session::render_session_view(s, t),
+        CenterView::Files => panels::render_worktrees_view(s, t),
         CenterView::History => panels::render_history_view(s, t),
         CenterView::Soul => panels::render_soul_view(s, t),
         CenterView::Skills => panels::render_skills_view(s, t),
@@ -175,6 +176,8 @@ fn render_center_stage(
         CenterView::Sandbox => panels::render_sandbox_view(s, t),
         CenterView::Terminal => panels::render_terminal_view(s, t),
         CenterView::Worktrees => panels::render_worktrees_view(s, t),
+        CenterView::Automations => panels::render_skills_view(s, t),
+        CenterView::Stats => panels::render_history_view(s, t),
         CenterView::Settings => panels::render_settings_view(s, t),
     };
 

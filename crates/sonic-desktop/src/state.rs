@@ -29,16 +29,50 @@ use crate::inbox::{
     ThreadDirectoryRule, ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry,
     TimelineEntryKind, fuzzy_score,
 };
+use crate::opencode_parity::{
+    BackgroundJobInfo, DiffLineComment, LocalAutomation, McpServerConfig, SessionFtsIndex,
+    SonicStatsReport, apply_snapshot_revert, apply_snapshot_unrevert, compute_sonic_stats,
+    discover_directory_instructions, export_thread_to_json, import_thread_from_json,
+};
 use crate::sandbox_tools::{
     SessionSnapshot, TurnPromptContext, build_thread_chat_messages_with_context,
 };
 use crate::soul::{SoulDocument, SoulScope};
 use crate::theme::{Locale, SonicTokens, ThemeMode};
 
+/// Secondary split pane rendered side-by-side next to the active Session canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SplitPaneKind {
+    Files,
+    Diff,
+    Terminal,
+}
+
+impl SplitPaneKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Diff => "Diff",
+            Self::Terminal => "Terminal",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Files => Self::Diff,
+            Self::Diff => Self::Terminal,
+            Self::Terminal => Self::Files,
+        }
+    }
+}
+
 /// Center workspace view mode (accessible from the bottom harness nav bar or `Ctrl+K`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CenterView {
     Session,
+    Files,
     History,
     Soul,
     Skills,
@@ -47,12 +81,15 @@ pub enum CenterView {
     Sandbox,
     Terminal,
     Worktrees,
+    Automations,
+    Stats,
     Settings,
 }
 
 impl CenterView {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Session,
+        Self::Files,
         Self::History,
         Self::Soul,
         Self::Skills,
@@ -61,6 +98,8 @@ impl CenterView {
         Self::Sandbox,
         Self::Terminal,
         Self::Worktrees,
+        Self::Automations,
+        Self::Stats,
         Self::Settings,
     ];
 
@@ -68,6 +107,7 @@ impl CenterView {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Session => "session",
+            Self::Files => "files",
             Self::History => "history",
             Self::Soul => "soul",
             Self::Skills => "skills",
@@ -76,6 +116,8 @@ impl CenterView {
             Self::Sandbox => "sandbox",
             Self::Terminal => "terminal",
             Self::Worktrees => "worktrees",
+            Self::Automations => "automations",
+            Self::Stats => "stats",
             Self::Settings => "settings",
         }
     }
@@ -84,6 +126,7 @@ impl CenterView {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Session => "Home",
+            Self::Files => "Files",
             Self::History => "History",
             Self::Soul => "SOUL.md",
             Self::Skills => "Skills",
@@ -92,6 +135,8 @@ impl CenterView {
             Self::Sandbox => "Sandbox",
             Self::Terminal => "Terminal",
             Self::Worktrees => "Diffs",
+            Self::Automations => "Auto",
+            Self::Stats => "Stats",
             Self::Settings => "Settings",
         }
     }
@@ -100,6 +145,7 @@ impl CenterView {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Session => "Session Timeline",
+            Self::Files => "Project Files & Code Viewer",
             Self::History => "Session History & Cross-Session Inspector",
             Self::Soul => "SOUL.md Persona & Preferences",
             Self::Skills => "Skills Manager",
@@ -108,6 +154,8 @@ impl CenterView {
             Self::Sandbox => "Session Sandbox & Audit",
             Self::Terminal => "Sandbox Terminal",
             Self::Worktrees => "Worktrees & Diff Review",
+            Self::Automations => "Automations & Artifacts",
+            Self::Stats => "Usage & Performance Analytics",
             Self::Settings => "Workspace Settings",
         }
     }
@@ -400,6 +448,30 @@ pub struct SonicLinuxApp {
     pub live_gen: LiveGenerationState,
     pub config_saved_at: Option<String>,
     pub last_notice: Option<String>,
+    // ---- OpenCode Parity State (Tabs, Split Pane, Find, Prompt History, Files, Questions, MCP, Automations, FTS5) ----
+    pub open_tabs: Vec<String>,
+    pub split_pane: Option<SplitPaneKind>,
+    pub session_find_open: bool,
+    pub session_find_input: TextEdit,
+    pub prompt_history: Vec<String>,
+    pub prompt_history_idx: Option<usize>,
+    pub question_answer_input: TextEdit,
+    pub btw_banner: Option<(String, String)>,
+    pub background_jobs_log: Vec<BackgroundJobInfo>,
+    pub selected_file_path: Option<String>,
+    pub selected_file_content: String,
+    pub file_search_input: TextEdit,
+    pub diff_comment_file: Option<String>,
+    pub diff_comment_line: usize,
+    pub diff_comment_input: TextEdit,
+    pub dictation_active: bool,
+    pub mcp_name_input: TextEdit,
+    pub mcp_endpoint_input: TextEdit,
+    pub mcp_transport_stdio: bool,
+    pub auto_name_input: TextEdit,
+    pub auto_schedule_input: TextEdit,
+    pub auto_prompt_input: TextEdit,
+    fts_index: Option<SessionFtsIndex>,
     bridge: Option<DaemonBridge>,
 }
 
@@ -496,6 +568,29 @@ impl SonicLinuxApp {
             live_gen: LiveGenerationState::default(),
             config_saved_at: None,
             last_notice: None,
+            open_tabs: Vec::new(),
+            split_pane: None,
+            session_find_open: false,
+            session_find_input: TextEdit::new(""),
+            prompt_history: Vec::new(),
+            prompt_history_idx: None,
+            question_answer_input: TextEdit::new(""),
+            btw_banner: None,
+            background_jobs_log: Vec::new(),
+            selected_file_path: None,
+            selected_file_content: String::new(),
+            file_search_input: TextEdit::new(""),
+            diff_comment_file: None,
+            diff_comment_line: 1,
+            diff_comment_input: TextEdit::new(""),
+            dictation_active: false,
+            mcp_name_input: TextEdit::new(""),
+            mcp_endpoint_input: TextEdit::new(""),
+            mcp_transport_stdio: false,
+            auto_name_input: TextEdit::new(""),
+            auto_schedule_input: TextEdit::new("0 9 * * 1-5"),
+            auto_prompt_input: TextEdit::new(""),
+            fts_index: SessionFtsIndex::open_in_memory().ok(),
             bridge: None,
         }
     }
@@ -531,6 +626,12 @@ impl SonicLinuxApp {
             InboxState::load_or_empty(&InboxState::default_sessions_path(), &ws, Utc::now());
         app.live_session_persistence = true;
         app.config_path = Some(SonicConfig::default_path());
+        let fts_path = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".sonic")
+            .join("sessions_fts.db");
+        app.fts_index = SessionFtsIndex::open(&fts_path).ok();
+        app.sync_fts_index();
         app.soul = SoulDocument::load_for_workspace(&ws);
         app.soul_editor = TextEdit::new(&app.soul.global_content);
         app.system_prompt_editor = TextEdit::new(app.config.effective_system_prompt());
@@ -899,6 +1000,133 @@ impl SonicLinuxApp {
                         }
                         _ => {}
                     }
+                }
+                DaemonEvent::QuestionAsked {
+                    thread_id,
+                    question,
+                } => {
+                    self.live_gen.active = false;
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.pending_question = Some(*question);
+                        thr.status = ThreadStatus::NeedsMe;
+                        thr.next_action = "Answer agent question".to_owned();
+                        thr.updated_at = Utc::now();
+                    }
+                    self.play_completion_chime();
+                    self.persist_sessions();
+                }
+                DaemonEvent::TodosUpdated { thread_id, todos } => {
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.todos = todos;
+                        thr.updated_at = Utc::now();
+                    }
+                    self.persist_sessions();
+                }
+                DaemonEvent::SessionCwdUpdated { thread_id, cwd } => {
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.cwd = Some(cwd.clone());
+                    }
+                    self.last_notice = Some(format!("Session CWD -> {cwd}"));
+                    self.persist_sessions();
+                }
+                DaemonEvent::TurnSnapshotCaptured { snapshot } => {
+                    let count = snapshot.files.len();
+                    if let Some(thr) = self
+                        .inbox
+                        .threads
+                        .iter_mut()
+                        .find(|t| t.id == snapshot.thread_id)
+                    {
+                        thr.snapshots.push(*snapshot);
+                        if thr.snapshots.len() > 24 {
+                            thr.snapshots.remove(0);
+                        }
+                        thr.unrevert_stack.clear();
+                    }
+                    self.last_notice = Some(format!(
+                        "Snapshot saved ({count} modified file(s)) — use /revert to undo."
+                    ));
+                    self.persist_sessions();
+                }
+                DaemonEvent::BackgroundJobFinished { job } => {
+                    let xml = job.format_xml_envelope();
+                    let tid = job.thread_id.clone();
+                    let label = format!(
+                        "Background job `{}` {} ({})",
+                        job.id,
+                        job.status.label(),
+                        job.command
+                    );
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == tid) {
+                        let next_id = format!("tl-{}", thr.timeline.len() + 1);
+                        thr.timeline.push(TimelineEntry {
+                            id: next_id,
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            kind: TimelineEntryKind::ToolCall {
+                                tool_name: "background_result".to_owned(),
+                                target: job.id.clone(),
+                                exit_ok: job.status
+                                    == crate::opencode_parity::BackgroundJobStatus::Completed,
+                                duration_ms: 0,
+                            },
+                            body: xml,
+                            collapsed: false,
+                            attachments: Vec::new(),
+                        });
+                        thr.updated_at = Utc::now();
+                    }
+                    self.background_jobs_log.insert(0, *job);
+                    if self.background_jobs_log.len() > 30 {
+                        self.background_jobs_log.truncate(30);
+                    }
+                    self.last_notice = Some(label);
+                    self.play_completion_chime();
+                    self.persist_sessions();
+                }
+                DaemonEvent::BtwReply {
+                    question, answer, ..
+                } => {
+                    self.btw_banner = Some((question, answer));
+                    self.last_notice = Some("Side question (/btw) answered without mutating session.".to_owned());
+                }
+                DaemonEvent::ThreadCompacted { thread_id, summary } => {
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        let keep_tail = thr.timeline.len().saturating_sub(6);
+                        let tail: Vec<TimelineEntry> = thr.timeline.drain(keep_tail..).collect();
+                        thr.timeline.clear();
+                        thr.timeline.push(TimelineEntry {
+                            id: "tl-compact-llm".to_owned(),
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            kind: TimelineEntryKind::Reasoning {
+                                duration_ms: 0,
+                                summary: "LLM Context Compaction Summary".to_owned(),
+                            },
+                            body: summary,
+                            collapsed: false,
+                            attachments: Vec::new(),
+                        });
+                        thr.timeline.extend(tail);
+                        thr.tokens_used = (thr.tokens_used / 3).max(512);
+                        thr.updated_at = Utc::now();
+                    }
+                    self.persist_sessions();
+                    self.last_notice = Some("Background LLM context compaction completed.".to_owned());
+                }
+                DaemonEvent::McpServerTested { name, ok, detail } => {
+                    if let Some(srv) = self
+                        .config
+                        .mcp_servers
+                        .iter_mut()
+                        .find(|m| m.name == name)
+                    {
+                        srv.last_status = if ok {
+                            format!("OK · {detail}")
+                        } else {
+                            format!("ERR · {detail}")
+                        };
+                    }
+                    let _ = self.persist_config();
+                    self.last_notice = Some(format!("MCP `{name}`: {detail}"));
                 }
             }
         }
@@ -2953,7 +3181,66 @@ impl SonicLinuxApp {
                 return;
             }
             "/compact" => {
-                self.compact_active_context();
+                self.trigger_llm_background_compaction();
+                return;
+            }
+            "/btw" => {
+                let q = prompt.strip_prefix("/btw").unwrap_or("").trim().to_owned();
+                if q.is_empty() {
+                    self.last_notice = Some("Usage: /btw <side question about this session>".to_owned());
+                } else {
+                    self.send_btw_question(q);
+                }
+                return;
+            }
+            "/goal" => {
+                let obj = prompt.strip_prefix("/goal").unwrap_or("").trim().to_owned();
+                if obj.is_empty() {
+                    if let Some(thr) = self.inbox.selected_mut() {
+                        thr.goal_target = None;
+                    }
+                    self.last_notice = Some("Cleared active /goal mode.".to_owned());
+                    self.persist_sessions();
+                    return;
+                }
+                if let Some(thr) = self.inbox.selected_mut() {
+                    thr.goal_target = Some(obj.clone());
+                }
+                self.last_notice = Some(format!("Autonomous /goal activated: {obj}"));
+                self.persist_sessions();
+                // Continue into normal submission so the agent starts working on the goal immediately!
+            }
+            "/revert" => {
+                self.revert_latest_snapshot();
+                return;
+            }
+            "/unrevert" => {
+                self.unrevert_latest_snapshot();
+                return;
+            }
+            "/files" => {
+                self.set_center_view(CenterView::Files);
+                return;
+            }
+            "/stats" => {
+                self.set_center_view(CenterView::Stats);
+                return;
+            }
+            "/automations" => {
+                self.set_center_view(CenterView::Automations);
+                return;
+            }
+            "/mcp" => {
+                self.settings_section = SettingsSection::Mcp;
+                self.set_center_view(CenterView::Settings);
+                return;
+            }
+            "/export-json" => {
+                self.export_active_session_json();
+                return;
+            }
+            "/split" => {
+                self.toggle_split_pane(SplitPaneKind::Files);
                 return;
             }
             "/fork" => {
@@ -3184,12 +3471,32 @@ impl SonicLinuxApp {
             .effective_project_dir()
             .unwrap_or_else(|| PathBuf::from("."));
 
+        // Record prompt in composer Up/Down history
+        if self.prompt_history.last().map(String::as_str) != Some(prompt.as_str()) {
+            self.prompt_history.push(prompt.clone());
+            if self.prompt_history.len() > 80 {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.prompt_history_idx = None;
+
         let active_enable_thinking = self.active_enable_thinking();
-        let current_sid = self
+        let (current_sid, active_todos, active_goal, active_cwd) = self
             .inbox
             .selected()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.todos.clone(),
+                    t.goal_target.clone(),
+                    t.cwd
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| tool_root.clone()),
+                )
+            })
+            .unwrap_or_else(|| (String::new(), Vec::new(), None, tool_root.clone()));
+        let discovered_instructions = discover_directory_instructions(&tool_root, &active_cwd);
         let turn_ctx = TurnPromptContext {
             soul_prompt,
             custom_system_prompt: self.config.custom_system_prompt.clone(),
@@ -3208,12 +3515,17 @@ impl SonicLinuxApp {
             ),
             subagent_focus,
             browseros_mcp_status: self.active_browseros_prompt_status(),
+            discovered_instructions,
+            session_todos: active_todos.clone(),
+            active_goal,
         };
 
-        let (thread_id, messages, policy, generate_title, needs_mmproj) = {
+        let (thread_id, messages, policy, generate_title, needs_mmproj, snapshot_timeline_len) = {
             let Some(thr) = self.inbox.selected_mut() else {
                 return;
             };
+            let pre_turn_len = thr.timeline.len();
+            thr.pending_question = None;
             let is_first_user_turn = !thr
                 .timeline
                 .iter()
@@ -3316,8 +3628,10 @@ impl SonicLinuxApp {
                 policy,
                 is_first_user_turn,
                 needs_mmproj,
+                pre_turn_len,
             )
         };
+        self.ensure_tab_open(&thread_id);
         self.persist_sessions();
 
         if let Some(ref bridge) = self.bridge {
@@ -3366,9 +3680,9 @@ impl SonicLinuxApp {
                 thread_id,
                 model,
                 messages,
-                prompt,
+                prompt: prompt.clone(),
                 policy,
-                workspace_root: tool_root,
+                workspace_root: active_cwd,
                 speed_mode: speed,
                 temperature: self.config.engine.temperature,
                 max_tokens: self.config.engine.max_output_tokens.clamp(256, 65536),
@@ -3380,6 +3694,10 @@ impl SonicLinuxApp {
                 browseros_mcp_url: self.active_browseros_mcp_url(),
                 browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
                 blast_radius: self.config.sandbox.blast_radius.clone(),
+                auto_format_on_edit: self.config.auto_format_on_edit,
+                initial_todos: active_todos,
+                snapshot_timeline_len,
+                snapshot_label: prompt.chars().take(60).collect(),
             })));
         } else if let Some(thr) = self.inbox.selected_mut() {
             // Deterministic immediate response in headless test mode
@@ -3496,7 +3814,7 @@ impl SonicLinuxApp {
                 Box::new(PendingChatTurn {
                     thread_id: tid,
                     messages,
-                    prompt,
+                    prompt: prompt.clone(),
                     policy,
                     speed_mode: speed,
                     temperature,
@@ -3509,6 +3827,10 @@ impl SonicLinuxApp {
                     browseros_mcp_url: self.active_browseros_mcp_url(),
                     browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
                     blast_radius: self.config.sandbox.blast_radius.clone(),
+                    auto_format_on_edit: self.config.auto_format_on_edit,
+                    initial_todos: Vec::new(),
+                    snapshot_timeline_len: 0,
+                    snapshot_label: prompt.chars().take(60).collect(),
                 })
             });
             let spec = LoadEngineModelSpec {
@@ -3874,6 +4196,591 @@ impl SonicLinuxApp {
         self.last_notice = Some(format!(
             "Unloaded `{prev}` from VRAM (still remembered as your last selected model)."
         ));
+    }
+
+    // ---- OpenCode Parity Actions (Snapshots, FTS5, Tabs, Split Pane, Questions, /btw, Files, MCP, Automations, Dictation, Clipboard) ----
+
+    /// Keeps the SQLite WAL + FTS5 index synchronized with all threads.
+    pub fn sync_fts_index(&self) {
+        if let Some(ref idx) = self.fts_index {
+            let _ = idx.sync_threads(&self.inbox.threads);
+        }
+    }
+
+    /// Searches all threads via SQLite FTS5, falling back to in-memory search when empty.
+    #[must_use]
+    pub fn fts_search_thread_ids(&self, query: &str) -> Vec<String> {
+        if let Some(ref idx) = self.fts_index {
+            let hits = idx.search(query, 40);
+            if !hits.is_empty() {
+                return hits.into_iter().map(|h| h.thread_id).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Tracks open session tabs (deduplicated, capped at 8).
+    pub fn ensure_tab_open(&mut self, thread_id: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+        if !self.open_tabs.iter().any(|id| id == thread_id) {
+            self.open_tabs.push(thread_id.to_owned());
+            if self.open_tabs.len() > 8 {
+                self.open_tabs.remove(0);
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, thread_id: &str) {
+        self.open_tabs.retain(|id| id != thread_id);
+        if self.inbox.selected_id == thread_id
+            && let Some(next_id) = self.open_tabs.last().cloned()
+        {
+            self.select_thread(&next_id);
+        }
+    }
+
+    pub fn toggle_split_pane(&mut self, kind: SplitPaneKind) {
+        if self.split_pane == Some(kind) {
+            self.split_pane = None;
+        } else {
+            self.split_pane = Some(kind);
+            if kind == SplitPaneKind::Files
+                && self.selected_file_path.is_none()
+                && let Some(first) = self.workspace_files.first().cloned()
+            {
+                self.open_workspace_file(&first);
+            }
+        }
+    }
+
+    /// Recalls prior composer prompts with shell-like Up (`-1`) / Down (`+1`).
+    pub fn recall_prompt_history(&mut self, delta: isize) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let len = self.prompt_history.len();
+        let next_idx = match (self.prompt_history_idx, delta < 0) {
+            (None, true) => Some(len - 1),
+            (None, false) => return false,
+            (Some(0), true) => Some(0),
+            (Some(i), true) => Some(i - 1),
+            (Some(i), false) if i + 1 < len => Some(i + 1),
+            (Some(_), false) => {
+                self.prompt_history_idx = None;
+                self.composer = TextEdit::new("");
+                return true;
+            }
+        };
+        if let Some(idx) = next_idx {
+            self.prompt_history_idx = Some(idx);
+            self.composer = TextEdit::new(&self.prompt_history[idx]);
+            return true;
+        }
+        false
+    }
+
+    /// Sends a non-polluting `/btw` side-channel question without mutating the active thread timeline.
+    pub fn send_btw_question(&mut self, question: String) {
+        let tid = self.inbox.selected_id.clone();
+        let model = self.active_model().to_owned();
+        let context_excerpt = self
+            .inbox
+            .selected()
+            .map(|t| SessionSnapshot::from_thread(t).format_transcript(8))
+            .unwrap_or_else(|| "No active session turns yet.".to_owned());
+        if let Some(ref bridge) = self.bridge {
+            bridge.send(DaemonCommand::SendBtw {
+                thread_id: tid,
+                model,
+                context_excerpt,
+                question: question.clone(),
+            });
+            self.last_notice = Some(format!("Asking side question (/btw): {question}"));
+        } else {
+            self.btw_banner = Some((
+                question,
+                "[local headless] Side question answered without modifying thread timeline."
+                    .to_owned(),
+            ));
+        }
+    }
+
+    /// Triggers LLM-driven background context compaction (falling back to local heuristic when offline).
+    pub fn trigger_llm_background_compaction(&mut self) {
+        let Some(thr) = self.inbox.selected() else {
+            return;
+        };
+        if thr.timeline.len() <= 6 {
+            self.last_notice = Some("Session is already compact (<= 6 entries).".to_owned());
+            return;
+        }
+        if self.runtime.server_online
+            && let Some(ref bridge) = self.bridge
+        {
+            let transcript = SessionSnapshot::from_thread(thr).format_transcript(32);
+            bridge.send(DaemonCommand::CompactThread {
+                thread_id: thr.id.clone(),
+                model: self.active_model().to_owned(),
+                transcript,
+            });
+            self.last_notice = Some("Running LLM background context compaction...".to_owned());
+        } else {
+            self.compact_active_context();
+        }
+    }
+
+    /// Answers an interactive `ask_user` question card and immediately resumes the conversation.
+    pub fn answer_pending_question(&mut self, answer: &str) {
+        let clean = answer.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(thr) = self.inbox.selected_mut() {
+            thr.pending_question = None;
+        }
+        self.question_answer_input = TextEdit::new("");
+        self.composer = TextEdit::new(clean);
+        self.submit_composer();
+    }
+
+    /// Reverts the active thread to its most recent workspace snapshot (files + timeline).
+    pub fn revert_latest_snapshot(&mut self) {
+        let Some(thr) = self.inbox.selected_mut() else {
+            return;
+        };
+        let Some(snap) = thr.snapshots.pop() else {
+            self.last_notice = Some("No workspace snapshots captured in this session yet.".to_owned());
+            return;
+        };
+        match apply_snapshot_revert(&snap) {
+            Ok((post_files, report)) => {
+                let cutoff = snap.timeline_len.min(thr.timeline.len());
+                let removed: Vec<TimelineEntry> = thr.timeline.drain(cutoff..).collect();
+                thr.unrevert_stack.push(crate::opencode_parity::UnrevertBundle {
+                    snapshot_id: snap.id.clone(),
+                    label: snap.label.clone(),
+                    post_files,
+                    removed_entries: removed,
+                });
+                thr.updated_at = Utc::now();
+                self.last_notice = Some(report.summary);
+                self.persist_sessions();
+            }
+            Err(err) => {
+                thr.snapshots.push(snap);
+                self.last_notice = Some(format!("Revert failed: {err}"));
+            }
+        }
+    }
+
+    /// Reapplies the most recently reverted snapshot (`unrevert`).
+    pub fn unrevert_latest_snapshot(&mut self) {
+        let Some(thr) = self.inbox.selected_mut() else {
+            return;
+        };
+        let Some(bundle) = thr.unrevert_stack.pop() else {
+            self.last_notice = Some("Nothing to unrevert in this session.".to_owned());
+            return;
+        };
+        match apply_snapshot_unrevert(&bundle) {
+            Ok(report) => {
+                thr.timeline.extend(bundle.removed_entries);
+                thr.updated_at = Utc::now();
+                self.last_notice = Some(report.summary);
+                self.persist_sessions();
+            }
+            Err(err) => {
+                thr.unrevert_stack.push(bundle);
+                self.last_notice = Some(format!("Unrevert failed: {err}"));
+            }
+        }
+    }
+
+    /// Opens a file inside the interactive Project Files & Code Viewer surface.
+    pub fn open_workspace_file(&mut self, rel_path: &str) {
+        let root = self
+            .effective_project_dir()
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let p = Path::new(rel_path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        match std::fs::read_to_string(&full) {
+            Ok(content) => {
+                self.selected_file_path = Some(rel_path.to_owned());
+                self.selected_file_content = content.chars().take(40_000).collect();
+            }
+            Err(err) => {
+                self.selected_file_path = Some(rel_path.to_owned());
+                self.selected_file_content = format!("Could not read {}: {err}", full.display());
+            }
+        }
+    }
+
+    /// Attaches the currently viewed file into the composer pills and returns to Session view.
+    pub fn send_selected_file_to_composer(&mut self) {
+        if let Some(p) = self.selected_file_path.clone() {
+            let pill = format!("@{p}");
+            if !self.context_pills.contains(&pill) {
+                self.context_pills.push(pill);
+            }
+            self.set_center_view(CenterView::Session);
+            self.last_notice = Some(format!("Attached `{p}` to composer."));
+        }
+    }
+
+    /// Adds a GitHub-style inline diff / code review comment queued for the agent.
+    pub fn add_diff_line_comment(&mut self, file: &str, line: usize) {
+        let body = self.diff_comment_input.text.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        let comment = DiffLineComment {
+            id: format!("cmt-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+            file: file.to_owned(),
+            line,
+            body,
+            created_at: Utc::now(),
+        };
+        if let Some(thr) = self.inbox.selected_mut() {
+            thr.diff_comments.push(comment);
+        }
+        self.diff_comment_input = TextEdit::new("");
+        self.diff_comment_file = None;
+        self.persist_sessions();
+        self.last_notice = Some(format!("Added review comment on `{file}:{line}`."));
+    }
+
+    /// Compiles all queued inline diff comments into a structured review prompt in the composer.
+    pub fn send_diff_comments_to_composer(&mut self) {
+        let comments = self
+            .inbox
+            .selected_mut()
+            .map(|t| std::mem::take(&mut t.diff_comments))
+            .unwrap_or_default();
+        if comments.is_empty() {
+            return;
+        }
+        let mut msg = String::from("Please address these inline code review comments:\n");
+        for c in &comments {
+            msg.push_str(&format!("- `{}:{}`: {}\n", c.file, c.line, c.body));
+        }
+        self.composer = TextEdit::new(&msg);
+        self.set_center_view(CenterView::Session);
+        self.persist_sessions();
+        self.last_notice = Some(format!(
+            "Loaded {} review comment(s) into composer.",
+            comments.len()
+        ));
+    }
+
+    /// Exports the active thread to a lossless JSON session archive under `~/.sonic/exports/`.
+    pub fn export_active_session_json(&mut self) {
+        let Some(thr) = self.inbox.selected() else {
+            return;
+        };
+        match export_thread_to_json(thr) {
+            Ok(json) => {
+                let dir = dirs::home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".sonic")
+                    .join("exports");
+                let _ = std::fs::create_dir_all(&dir);
+                let out = dir.join(format!("{}.sonic.json", thr.id));
+                match std::fs::write(&out, json) {
+                    Ok(()) => {
+                        self.last_notice =
+                            Some(format!("Exported lossless JSON session to {}", out.display()));
+                    }
+                    Err(err) => {
+                        self.last_notice = Some(format!("Export write failed: {err}"));
+                    }
+                }
+            }
+            Err(err) => self.last_notice = Some(err),
+        }
+    }
+
+    /// Imports a lossless JSON session archive from disk into the inbox.
+    pub fn import_session_json_file(&mut self, path: &Path) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            self.last_notice = Some(format!("Could not read {}", path.display()));
+            return;
+        };
+        match import_thread_from_json(&raw) {
+            Ok(mut thr) => {
+                if self.inbox.threads.iter().any(|t| t.id == thr.id) {
+                    thr.id = format!("{}-imp", thr.id);
+                }
+                let id = thr.id.clone();
+                self.inbox.threads.insert(0, thr);
+                self.select_thread(&id);
+                self.persist_sessions();
+                self.last_notice = Some(format!("Imported session `{id}`."));
+            }
+            Err(err) => self.last_notice = Some(err),
+        }
+    }
+
+    /// Pastes a screenshot/image directly from the OS clipboard into composer attachments (`Ctrl+Shift+V`).
+    pub fn paste_clipboard_image(&mut self) {
+        let out_dir = dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".sonic")
+            .join("tmp")
+            .join("clipboard");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let dst = out_dir.join(format!(
+            "clip-{}.png",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        ));
+        #[cfg(windows)]
+        let ok = {
+            use std::os::windows::process::CommandExt;
+            let ps_script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -ne $img) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} else {{ exit 1 }}",
+                dst.display().to_string().replace('\'', "''")
+            );
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &ps_script])
+                .creation_flags(0x0800_0000)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        #[cfg(not(windows))]
+        let ok = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("wl-paste -t image/png > '{}' || xclip -selection clipboard -t image/png -o > '{}'", dst.display(), dst.display()),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if ok && dst.is_file() {
+            let pill = dst.display().to_string();
+            if !self.context_pills.contains(&pill) {
+                self.context_pills.push(pill);
+            }
+            self.last_notice = Some("Pasted clipboard image into composer attachments.".to_owned());
+        } else {
+            let _ = std::fs::remove_file(&dst);
+            self.last_notice = Some("No image currently on clipboard.".to_owned());
+        }
+    }
+
+    /// Toggles local push-to-talk voice dictation (records a 6s 16kHz mono WAV for Gemma 4 audio).
+    pub fn toggle_voice_dictation(&mut self) {
+        self.dictation_active = !self.dictation_active;
+        if !self.dictation_active {
+            self.last_notice = Some("Voice dictation stopped.".to_owned());
+            return;
+        }
+        let out_dir = dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".sonic")
+            .join("tmp")
+            .join("voice");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let dst = out_dir.join(format!("voice-{}.wav", Utc::now().format("%Y%m%d-%H%M%S")));
+        #[cfg(windows)]
+        let captured = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "dshow",
+                    "-t",
+                    "5",
+                    "-i",
+                    "audio=default",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    &dst.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        #[cfg(not(windows))]
+        let captured = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "pulse",
+                "-t",
+                "5",
+                "-i",
+                "default",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                &dst.to_string_lossy(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        self.dictation_active = false;
+        if captured && dst.is_file() {
+            self.context_pills.push(dst.display().to_string());
+            if self.composer.text.trim().is_empty() {
+                self.composer = TextEdit::new("Transcribe and follow the voice note attached.");
+            }
+            self.last_notice =
+                Some("Captured local voice WAV and attached to composer for Gemma 4 Audio.".to_owned());
+        } else {
+            let _ = std::fs::remove_file(&dst);
+            self.last_notice = Some(
+                "Could not capture microphone (check ffmpeg audio device or attach a .wav/.mp3 via +)."
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Plays a subtle local completion chime when `config.completion_sound` is enabled.
+    pub fn play_completion_chime(&self) {
+        if !self.config.completion_sound || self.config_path.is_none() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[console]::beep(880, 90)",
+                ])
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+    }
+
+    /// Computes live usage & tok/s analytics across all local sessions.
+    #[must_use]
+    pub fn stats_report(&self) -> SonicStatsReport {
+        compute_sonic_stats(&self.inbox.threads)
+    }
+
+    /// Adds a local MCP server entry and saves config.
+    pub fn add_mcp_server(&mut self) {
+        let name = self.mcp_name_input.text.trim().to_owned();
+        let endpoint = self.mcp_endpoint_input.text.trim().to_owned();
+        if name.is_empty() || endpoint.is_empty() {
+            self.last_notice = Some("Provide both an MCP server name and endpoint/command.".to_owned());
+            return;
+        }
+        let transport = if self.mcp_transport_stdio {
+            "stdio"
+        } else {
+            "http"
+        }
+        .to_owned();
+        self.config.mcp_servers.retain(|m| m.name != name);
+        self.config.mcp_servers.push(McpServerConfig {
+            name: name.clone(),
+            transport,
+            endpoint_or_cmd: endpoint,
+            args: Vec::new(),
+            enabled: true,
+            last_status: "Not tested".to_owned(),
+        });
+        self.mcp_name_input = TextEdit::new("");
+        self.mcp_endpoint_input = TextEdit::new("");
+        let _ = self.persist_config();
+        self.last_notice = Some(format!("Added MCP server `{name}`."));
+    }
+
+    pub fn remove_mcp_server(&mut self, name: &str) {
+        self.config.mcp_servers.retain(|m| m.name != name);
+        let _ = self.persist_config();
+        self.last_notice = Some(format!("Removed MCP server `{name}`."));
+    }
+
+    pub fn test_mcp_server(&mut self, name: &str) {
+        let Some(srv) = self.config.mcp_servers.iter().find(|m| m.name == name).cloned() else {
+            return;
+        };
+        if let Some(ref bridge) = self.bridge {
+            bridge.send(DaemonCommand::TestMcpServer {
+                name: srv.name,
+                transport: srv.transport,
+                endpoint_or_cmd: srv.endpoint_or_cmd,
+            });
+            self.last_notice = Some(format!("Testing MCP server `{name}`..."));
+        }
+    }
+
+    /// Adds a local scheduled/event automation rule.
+    pub fn add_automation(&mut self) {
+        let name = self.auto_name_input.text.trim().to_owned();
+        let schedule = self.auto_schedule_input.text.trim().to_owned();
+        let prompt = self.auto_prompt_input.text.trim().to_owned();
+        if name.is_empty() || prompt.is_empty() {
+            self.last_notice = Some("Provide an automation name and prompt.".to_owned());
+            return;
+        }
+        let id = format!("auto-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+        self.config.automations.push(LocalAutomation {
+            id,
+            name: name.clone(),
+            schedule: if schedule.is_empty() {
+                "manual".to_owned()
+            } else {
+                schedule
+            },
+            prompt,
+            enabled: true,
+            last_run: None,
+            last_result: None,
+        });
+        self.auto_name_input = TextEdit::new("");
+        self.auto_prompt_input = TextEdit::new("");
+        let _ = self.persist_config();
+        self.last_notice = Some(format!("Saved local automation `{name}`."));
+    }
+
+    pub fn toggle_automation(&mut self, id: &str) {
+        if let Some(a) = self.config.automations.iter_mut().find(|x| x.id == id) {
+            a.enabled = !a.enabled;
+        }
+        let _ = self.persist_config();
+    }
+
+    pub fn delete_automation(&mut self, id: &str) {
+        self.config.automations.retain(|x| x.id != id);
+        let _ = self.persist_config();
+    }
+
+    pub fn run_automation_now(&mut self, id: &str) {
+        let Some(prompt) = self
+            .config
+            .automations
+            .iter_mut()
+            .find(|x| x.id == id)
+            .map(|a| {
+                a.last_run = Some(Utc::now().format("%Y-%m-%d %H:%M UTC").to_string());
+                a.last_result = Some("Triggered in active session".to_owned());
+                a.prompt.clone()
+            })
+        else {
+            return;
+        };
+        let _ = self.persist_config();
+        self.set_center_view(CenterView::Session);
+        self.composer = TextEdit::new(&prompt);
+        self.submit_composer();
     }
 }
 

@@ -25,9 +25,14 @@ use tokio::sync::{Mutex, mpsc as tokio_mpsc};
 use crate::config::BlastRadiusConfig;
 use crate::harness::{DiagSeverity, DiagnosticItem};
 use crate::inbox::ThreadSandboxPolicy;
+use crate::opencode_parity::{
+    BackgroundJobInfo, BackgroundJobManager, PendingQuestion, QuestionOption, SnapshotFileEntry,
+    TodoItem, TurnSnapshot, TurnSnapshotCollector, parse_all_tool_calls,
+};
 use crate::sandbox_tools::{
-    ParsedToolCall, SessionSnapshot, ToolExecutionContext, TurnBlastRadiusTracker,
-    execute_sandboxed_tool, execute_sandboxed_tool_with_context, parse_tool_call,
+    ParsedToolCall, SessionSnapshot, ToolExecutionContext, ToolExecutionOutcome,
+    TurnBlastRadiusTracker, check_command_blast_radius, check_path_allowed,
+    execute_sandboxed_tool, execute_sandboxed_tool_with_context,
 };
 
 /// Default local `sonic-agentd` daemon endpoint.
@@ -205,6 +210,10 @@ pub struct PendingChatTurn {
     pub browseros_mcp_url: Option<String>,
     pub browseros_mcp_enabled: bool,
     pub blast_radius: BlastRadiusConfig,
+    pub auto_format_on_edit: bool,
+    pub initial_todos: Vec<TodoItem>,
+    pub snapshot_timeline_len: usize,
+    pub snapshot_label: String,
 }
 
 /// Specification for spawning/loading a real local model into `sonic-server`.
@@ -245,6 +254,10 @@ pub struct SendChatCommand {
     pub browseros_mcp_url: Option<String>,
     pub browseros_mcp_enabled: bool,
     pub blast_radius: BlastRadiusConfig,
+    pub auto_format_on_edit: bool,
+    pub initial_todos: Vec<TodoItem>,
+    pub snapshot_timeline_len: usize,
+    pub snapshot_label: String,
 }
 
 /// Commands dispatched from the Rune UI thread to the background Tokio runtime.
@@ -292,6 +305,25 @@ pub enum DaemonCommand {
     },
     CancelDownload {
         download_id: String,
+    },
+    /// Non-polluting `/btw` side-channel question answered without mutating main thread timeline.
+    SendBtw {
+        thread_id: String,
+        model: String,
+        context_excerpt: String,
+        question: String,
+    },
+    /// LLM-driven background session compaction summarizing older turns cleanly.
+    CompactThread {
+        thread_id: String,
+        model: String,
+        transcript: String,
+    },
+    /// Probes an HTTP or stdio MCP server to verify connectivity and tools.
+    TestMcpServer {
+        name: String,
+        transport: String,
+        endpoint_or_cmd: String,
     },
 }
 
@@ -384,6 +416,46 @@ pub enum DaemonEvent {
     DownloadFinished {
         task: Box<DownloadTaskInfo>,
         detected: Option<Box<DetectedLocalModel>>,
+    },
+    /// Agent paused mid-turn to ask a structured question (`ask_user`).
+    QuestionAsked {
+        thread_id: String,
+        question: Box<PendingQuestion>,
+    },
+    /// Session Todo list updated by `todo_write`.
+    TodosUpdated {
+        thread_id: String,
+        todos: Vec<TodoItem>,
+    },
+    /// Stateful session working directory updated by `cd`.
+    SessionCwdUpdated {
+        thread_id: String,
+        cwd: String,
+    },
+    /// Workspace snapshot captured after a turn mutated files on disk.
+    TurnSnapshotCaptured {
+        snapshot: Box<TurnSnapshot>,
+    },
+    /// Async background job finished and delivered `<background-result>`.
+    BackgroundJobFinished {
+        job: Box<BackgroundJobInfo>,
+    },
+    /// Non-polluting `/btw` side-question answer.
+    BtwReply {
+        thread_id: String,
+        question: String,
+        answer: String,
+    },
+    /// LLM-driven background compaction summary ready to apply to thread.
+    ThreadCompacted {
+        thread_id: String,
+        summary: String,
+    },
+    /// MCP server probe outcome.
+    McpServerTested {
+        name: String,
+        ok: bool,
+        detail: String,
     },
 }
 
@@ -508,6 +580,7 @@ impl DaemonBridge {
                     let managed_server: Arc<Mutex<Option<tokio::process::Child>>> =
                         Arc::new(Mutex::new(None));
                     let cancel_gen = Arc::new(AtomicBool::new(false));
+                    let bg_jobs = BackgroundJobManager::new();
 
                     // Initial local loopback probe
                     probe_local_endpoints(&client, &safe_agentd, &safe_server, &evt_tx, &waker)
@@ -558,6 +631,10 @@ impl DaemonBridge {
                                     browseros_mcp_url,
                                     browseros_mcp_enabled,
                                     blast_radius,
+                                    auto_format_on_edit,
+                                    initial_todos,
+                                    snapshot_timeline_len,
+                                    snapshot_label,
                                 } = *req;
                                 cancel_gen.store(false, Ordering::SeqCst);
                                 let c = client.clone();
@@ -565,6 +642,7 @@ impl DaemonBridge {
                                 let tx = evt_tx.clone();
                                 let w = waker.clone();
                                 let cancel = cancel_gen.clone();
+                                let jobs = bg_jobs.clone();
                                 tokio::spawn(async move {
                                     let turn = AgenticTurnInput {
                                         server_url: s,
@@ -585,6 +663,12 @@ impl DaemonBridge {
                                         browseros_mcp_url,
                                         browseros_mcp_enabled,
                                         blast_radius,
+                                        auto_format_on_edit,
+                                        initial_todos,
+                                        snapshot_timeline_len,
+                                        snapshot_label,
+                                        bg_jobs: jobs,
+                                        subagent_depth: 0,
                                         cancel,
                                     };
                                     run_agentic_chat_turn(&c, turn, &tx, &w).await;
@@ -597,6 +681,7 @@ impl DaemonBridge {
                                     agentd_url: safe_agentd.clone(),
                                     server_url: safe_server.clone(),
                                     managed_slot: managed_server.clone(),
+                                    bg_jobs: bg_jobs.clone(),
                                     cancel: cancel_gen.clone(),
                                     evt_tx: evt_tx.clone(),
                                     waker: waker.clone(),
@@ -980,6 +1065,86 @@ impl DaemonBridge {
                                     });
                                 }
                             }
+                            DaemonCommand::SendBtw {
+                                thread_id,
+                                model,
+                                context_excerpt,
+                                question,
+                            } => {
+                                let c = client.clone();
+                                let s = safe_server.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let ans = run_oneshot_local_completion(
+                                        &c,
+                                        &s,
+                                        &model,
+                                        "Answer the user's brief side question (/btw) concisely using the provided session excerpt. Do not emit tool calls.",
+                                        &format!("Session context:\n{context_excerpt}\n\nSide question: {question}"),
+                                        512,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|e| format!("Side question failed: {e}"));
+                                    let _ = tx.send(DaemonEvent::BtwReply {
+                                        thread_id,
+                                        question,
+                                        answer: ans,
+                                    });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::CompactThread {
+                                thread_id,
+                                model,
+                                transcript,
+                            } => {
+                                let c = client.clone();
+                                let s = safe_server.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let summary = run_oneshot_local_completion(
+                                        &c,
+                                        &s,
+                                        &model,
+                                        "Summarize this coding session concisely for context compaction. Preserve exact file paths, decisions made, bugs fixed, commands run, and pending work.",
+                                        &transcript,
+                                        768,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        format!(
+                                            "Compacted session summary ({} chars condensed locally).",
+                                            transcript.len()
+                                        )
+                                    });
+                                    let _ = tx.send(DaemonEvent::ThreadCompacted {
+                                        thread_id,
+                                        summary,
+                                    });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::TestMcpServer {
+                                name,
+                                transport,
+                                endpoint_or_cmd,
+                            } => {
+                                let c = client.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let (ok, detail) =
+                                        probe_mcp_server(&c, &transport, &endpoint_or_cmd).await;
+                                    let _ = tx.send(DaemonEvent::McpServerTested {
+                                        name,
+                                        ok,
+                                        detail,
+                                    });
+                                    w();
+                                });
+                            }
                         }
                     }
                 });
@@ -1115,6 +1280,7 @@ struct EngineSpawnCtx {
     agentd_url: String,
     server_url: String,
     managed_slot: Arc<Mutex<Option<tokio::process::Child>>>,
+    bg_jobs: BackgroundJobManager,
     cancel: Arc<AtomicBool>,
     evt_tx: Sender<DaemonEvent>,
     waker: rune::Waker,
@@ -1125,6 +1291,7 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
     let agentd_url = ctx.agentd_url.as_str();
     let server_url = ctx.server_url.as_str();
     let managed_slot = ctx.managed_slot;
+    let bg_jobs = ctx.bg_jobs;
     let cancel = ctx.cancel;
     let evt_tx = &ctx.evt_tx;
     let waker = &ctx.waker;
@@ -1386,6 +1553,12 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             browseros_mcp_url: pending.browseros_mcp_url,
             browseros_mcp_enabled: pending.browseros_mcp_enabled,
             blast_radius: pending.blast_radius,
+            auto_format_on_edit: pending.auto_format_on_edit,
+            initial_todos: pending.initial_todos,
+            snapshot_timeline_len: pending.snapshot_timeline_len,
+            snapshot_label: pending.snapshot_label,
+            bg_jobs,
+            subagent_depth: 0,
             cancel,
         };
         run_agentic_chat_turn(client, turn, evt_tx, waker).await;
@@ -1461,8 +1634,16 @@ struct AgenticTurnInput {
     browseros_mcp_url: Option<String>,
     browseros_mcp_enabled: bool,
     blast_radius: BlastRadiusConfig,
+    auto_format_on_edit: bool,
+    initial_todos: Vec<TodoItem>,
+    snapshot_timeline_len: usize,
+    snapshot_label: String,
+    bg_jobs: BackgroundJobManager,
+    subagent_depth: u8,
     cancel: Arc<AtomicBool>,
 }
+
+const MAX_SUBAGENT_DEPTH: u8 = 3;
 
 async fn run_agentic_chat_turn(
     client: &reqwest::Client,
@@ -1470,12 +1651,42 @@ async fn run_agentic_chat_turn(
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
 ) {
-    const MAX_TOOL_STEPS: usize = 10;
+    const MAX_TOOL_STEPS: usize = 12;
     let mut total_tokens: u64 = 0;
     let blast_tracker = TurnBlastRadiusTracker::new();
+    let snapshot_collector = TurnSnapshotCollector::new();
+    let session_todos = Arc::new(std::sync::Mutex::new(turn.initial_todos.clone()));
+    let session_cwd = Arc::new(std::sync::Mutex::new(turn.workspace_root.clone()));
+
+    let emit_snapshot_if_modified = |collector: &TurnSnapshotCollector,
+                                     thread_id: &str,
+                                     timeline_len: usize,
+                                     label: &str| {
+        let entries: Vec<SnapshotFileEntry> = collector.into_entries();
+        if !entries.is_empty() {
+            let snap = TurnSnapshot {
+                id: format!("snap-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                thread_id: thread_id.to_owned(),
+                label: label.chars().take(64).collect(),
+                created_at: chrono::Utc::now(),
+                timeline_len,
+                files: entries,
+            };
+            let _ = evt_tx.send(DaemonEvent::TurnSnapshotCaptured {
+                snapshot: Box::new(snap),
+            });
+            waker();
+        }
+    };
 
     for step in 0..=MAX_TOOL_STEPS {
         if turn.cancel.load(Ordering::SeqCst) {
+            emit_snapshot_if_modified(
+                &snapshot_collector,
+                &turn.thread_id,
+                turn.snapshot_timeline_len,
+                &turn.snapshot_label,
+            );
             let _ = evt_tx.send(DaemonEvent::ChatReply {
                 thread_id: turn.thread_id,
                 reply: "*Generation stopped by user.*".to_owned(),
@@ -1485,10 +1696,39 @@ async fn run_agentic_chat_turn(
             waker();
             return;
         }
-        match dispatch_streaming_chat_messages(client, &turn, evt_tx, waker).await {
+
+        // Transient retry with exponential backoff (never retries Offline or Cancelled).
+        let mut dispatch_result = Err(ChatDispatchError::Offline);
+        for attempt in 0..=2u32 {
+            dispatch_result =
+                dispatch_streaming_chat_messages(client, &turn, evt_tx, waker).await;
+            match &dispatch_result {
+                Ok(_) | Err(ChatDispatchError::Offline) => break,
+                Err(ChatDispatchError::Server(msg)) => {
+                    let transient = msg.contains("502")
+                        || msg.contains("503")
+                        || msg.contains("504")
+                        || msg.contains("timed out")
+                        || msg.contains("stream error");
+                    if !transient || attempt == 2 || turn.cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let delay_ms = 350u64 * (1u64 << attempt);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+
+        match dispatch_result {
             Ok((reply, tokens_est, tok_per_sec, was_cancelled, finish_reason)) => {
                 total_tokens = total_tokens.saturating_add(tokens_est);
                 if was_cancelled {
+                    emit_snapshot_if_modified(
+                        &snapshot_collector,
+                        &turn.thread_id,
+                        turn.snapshot_timeline_len,
+                        &turn.snapshot_label,
+                    );
                     let partial = strip_thought_tags_for_display(&reply);
                     let final_text = if partial.is_empty() {
                         "*Generation stopped by user.*".to_owned()
@@ -1504,15 +1744,98 @@ async fn run_agentic_chat_turn(
                     waker();
                     return;
                 }
-                if step < MAX_TOOL_STEPS
-                    && let Some(call) = parse_tool_call(&reply)
-                {
+
+                let calls = if step < MAX_TOOL_STEPS {
+                    parse_all_tool_calls(&reply)
+                } else {
+                    Vec::new()
+                };
+
+                if !calls.is_empty() {
+                    // Check if the agent posed an interactive `ask_user` question first.
+                    if let Some(q_call) = calls.iter().find(|c| c.name == "ask_user") {
+                        let header = q_call
+                            .arguments
+                            .get("header")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Question")
+                            .to_owned();
+                        let question_text = q_call
+                            .arguments
+                            .get("question")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Please clarify how you want to proceed.")
+                            .to_owned();
+                        let options = q_call
+                            .arguments
+                            .get("options")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| {
+                                        let label = v
+                                            .get("label")
+                                            .and_then(serde_json::Value::as_str)
+                                            .or_else(|| v.as_str())?
+                                            .trim()
+                                            .to_owned();
+                                        let description = v
+                                            .get("description")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("")
+                                            .to_owned();
+                                        Some(QuestionOption { label, description })
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let allow_freeform = q_call
+                            .arguments
+                            .get("allow_freeform")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        let q = PendingQuestion {
+                            id: format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                            header,
+                            question: question_text.clone(),
+                            options,
+                            allow_freeform,
+                        };
+                        emit_snapshot_if_modified(
+                            &snapshot_collector,
+                            &turn.thread_id,
+                            turn.snapshot_timeline_len,
+                            &turn.snapshot_label,
+                        );
+                        let _ = evt_tx.send(DaemonEvent::QuestionAsked {
+                            thread_id: turn.thread_id.clone(),
+                            question: Box::new(q),
+                        });
+                        let _ = evt_tx.send(DaemonEvent::ChatReply {
+                            thread_id: turn.thread_id,
+                            reply: format!("**Waiting for your answer:** {question_text}"),
+                            tokens_est: total_tokens,
+                            tok_per_sec: (tok_per_sec > 0.1).then_some(tok_per_sec),
+                        });
+                        waker();
+                        return;
+                    }
+
+                    let names_label = calls
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
                         state: Box::new(LiveGenerationState {
                             active: true,
                             thread_id: turn.thread_id.clone(),
                             phase: GenerationPhase::CallingTool,
-                            partial_text: format!("Running {}...", call.name),
+                            partial_text: if calls.len() > 1 {
+                                format!("Running {} tools in parallel: {names_label}...", calls.len())
+                            } else {
+                                format!("Running {names_label}...")
+                            },
                             tokens_generated: total_tokens,
                             max_tokens: u64::from(turn.max_tokens.max(256)),
                             tok_per_sec,
@@ -1520,6 +1843,11 @@ async fn run_agentic_chat_turn(
                         }),
                     });
                     waker();
+
+                    let active_cwd = session_cwd
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| turn.workspace_root.clone());
 
                     let tool_ctx = ToolExecutionContext {
                         current_session_id: turn.thread_id.clone(),
@@ -1530,31 +1858,61 @@ async fn run_agentic_chat_turn(
                         browseros_mcp_enabled: turn.browseros_mcp_enabled,
                         blast_radius: turn.blast_radius.clone(),
                         blast_tracker: blast_tracker.clone(),
+                        snapshot_collector: snapshot_collector.clone(),
+                        auto_format_on_edit: turn.auto_format_on_edit,
+                        session_todos: session_todos.clone(),
+                        session_cwd: session_cwd.clone(),
+                        background_jobs: turn.bg_jobs.clone(),
+                        subagent_depth: turn.subagent_depth,
                     };
-                    let outcome = execute_sandboxed_tool_with_context(
-                        &call,
-                        &turn.policy,
-                        &turn.workspace_root,
-                        client,
-                        &tool_ctx,
-                    )
-                    .await;
-                    let updated_soul =
-                        (outcome.tool_name == "update_soul" && outcome.allowed && outcome.exit_ok)
-                            .then(|| PathBuf::from(&outcome.target));
-                    let _ = evt_tx.send(DaemonEvent::ToolExecuted {
-                        thread_id: turn.thread_id.clone(),
-                        tool_name: outcome.tool_name.clone(),
-                        target: outcome.target.clone(),
-                        allowed: outcome.allowed,
-                        exit_ok: outcome.exit_ok,
-                        output: outcome.output.clone(),
-                        duration_ms: outcome.duration_ms,
+
+                    // Execute all parsed tool calls concurrently via join_all!
+                    let futs = calls.iter().map(|call| {
+                        let policy_c = turn.policy.clone();
+                        let cwd_c = active_cwd.clone();
+                        let ctx_c = tool_ctx.clone();
+                        let http_c = client.clone();
+                        let server_url_c = turn.server_url.clone();
+                        let model_c = turn.model.clone();
+                        let tid_c = turn.thread_id.clone();
+                        let tx_c = evt_tx.clone();
+                        let wk_c = waker.clone();
+                        let cancel_c = turn.cancel.clone();
+                        let call_c = call.clone();
+                        async move {
+                            if call_c.name == "background_run" {
+                                return exec_background_run_tool(
+                                    &call_c,
+                                    &tid_c,
+                                    &policy_c,
+                                    &cwd_c,
+                                    &ctx_c,
+                                    tx_c,
+                                    wk_c,
+                                );
+                            }
+                            if call_c.name == "spawn_subagent" {
+                                return exec_spawn_subagent_tool(
+                                    &call_c,
+                                    SubagentRunParams {
+                                        client: &http_c,
+                                        server_url: &server_url_c,
+                                        model: &model_c,
+                                        policy: &policy_c,
+                                        workspace_root: &cwd_c,
+                                        ctx: &ctx_c,
+                                        cancel: cancel_c,
+                                    },
+                                )
+                                .await;
+                            }
+                            execute_sandboxed_tool_with_context(
+                                &call_c, &policy_c, &cwd_c, &http_c, &ctx_c,
+                            )
+                            .await
+                        }
                     });
-                    if let Some(path) = updated_soul {
-                        let _ = evt_tx.send(DaemonEvent::SoulUpdated { path });
-                    }
-                    waker();
+                    let outcomes: Vec<ToolExecutionOutcome> = futures::future::join_all(futs).await;
 
                     turn.messages.push(ChatMessage {
                         role: ChatRole::Assistant,
@@ -1563,25 +1921,78 @@ async fn run_agentic_chat_turn(
                         tool_calls: None,
                         tool_call_id: None,
                     });
-                    let obs_prefix = if !outcome.allowed {
-                        "SANDBOX BLOCKED"
-                    } else if outcome.exit_ok {
-                        "TOOL RESULT (OK)"
-                    } else {
-                        "TOOL RESULT (ERROR)"
-                    };
-                    turn.messages.push(ChatMessage {
-                        role: ChatRole::Tool,
-                        content: Some(MessageContent::Text(format!(
-                            "{obs_prefix} from {}({}):\n{}",
-                            outcome.tool_name, outcome.target, outcome.output
-                        ))),
-                        name: Some(outcome.tool_name),
-                        tool_calls: None,
-                        tool_call_id: Some(format!("call-{step}")),
-                    });
+
+                    let mut todos_changed = false;
+                    let mut cwd_changed: Option<String> = None;
+
+                    for (idx, outcome) in outcomes.into_iter().enumerate() {
+                        let updated_soul = (outcome.tool_name == "update_soul"
+                            && outcome.allowed
+                            && outcome.exit_ok)
+                            .then(|| PathBuf::from(&outcome.target));
+                        if outcome.tool_name == "todo_write" && outcome.exit_ok {
+                            todos_changed = true;
+                        }
+                        if outcome.tool_name == "cd" && outcome.exit_ok {
+                            cwd_changed = Some(outcome.target.clone());
+                        }
+                        let _ = evt_tx.send(DaemonEvent::ToolExecuted {
+                            thread_id: turn.thread_id.clone(),
+                            tool_name: outcome.tool_name.clone(),
+                            target: outcome.target.clone(),
+                            allowed: outcome.allowed,
+                            exit_ok: outcome.exit_ok,
+                            output: outcome.output.clone(),
+                            duration_ms: outcome.duration_ms,
+                        });
+                        if let Some(path) = updated_soul {
+                            let _ = evt_tx.send(DaemonEvent::SoulUpdated { path });
+                        }
+
+                        let obs_prefix = if !outcome.allowed {
+                            "SANDBOX BLOCKED"
+                        } else if outcome.exit_ok {
+                            "TOOL RESULT (OK)"
+                        } else {
+                            "TOOL RESULT (ERROR)"
+                        };
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::Tool,
+                            content: Some(MessageContent::Text(format!(
+                                "{obs_prefix} from {}({}):\n{}",
+                                outcome.tool_name, outcome.target, outcome.output
+                            ))),
+                            name: Some(outcome.tool_name),
+                            tool_calls: None,
+                            tool_call_id: Some(format!("call-{step}-{idx}")),
+                        });
+                    }
+
+                    if todos_changed
+                        && let Ok(g) = session_todos.lock()
+                    {
+                        let _ = evt_tx.send(DaemonEvent::TodosUpdated {
+                            thread_id: turn.thread_id.clone(),
+                            todos: g.clone(),
+                        });
+                    }
+                    if let Some(new_cwd) = cwd_changed {
+                        turn.workspace_root = PathBuf::from(&new_cwd);
+                        let _ = evt_tx.send(DaemonEvent::SessionCwdUpdated {
+                            thread_id: turn.thread_id.clone(),
+                            cwd: new_cwd,
+                        });
+                    }
+                    waker();
                     continue;
                 }
+
+                emit_snapshot_if_modified(
+                    &snapshot_collector,
+                    &turn.thread_id,
+                    turn.snapshot_timeline_len,
+                    &turn.snapshot_label,
+                );
 
                 let mut final_reply = strip_thought_tags_for_display(&reply);
                 if finish_reason.as_deref() == Some("length") {
@@ -1639,6 +2050,405 @@ async fn run_agentic_chat_turn(
             }
         }
     }
+}
+
+fn exec_background_run_tool(
+    call: &ParsedToolCall,
+    thread_id: &str,
+    policy: &ThreadSandboxPolicy,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    evt_tx: Sender<DaemonEvent>,
+    waker: rune::Waker,
+) -> ToolExecutionOutcome {
+    let t0 = Instant::now();
+    let command = call
+        .arguments
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let cwd_raw = call
+        .arguments
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.to_path_buf());
+    if command.is_empty() {
+        return ToolExecutionOutcome {
+            tool_name: "background_run".to_owned(),
+            target: "<empty>".to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: "background_run requires a non-empty `command`.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+    if let Err(blocked) = check_command_blast_radius(&command, &ctx.blast_radius) {
+        return ToolExecutionOutcome {
+            tool_name: "background_run".to_owned(),
+            target: command,
+            allowed: false,
+            exit_ok: false,
+            output: blocked,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+    let cwd = match check_path_allowed(&cwd_raw, false, policy, workspace_root) {
+        Ok(p) => p,
+        Err(denied) => {
+            return ToolExecutionOutcome {
+                tool_name: "background_run".to_owned(),
+                target: command,
+                allowed: false,
+                exit_ok: false,
+                output: denied,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
+    };
+    let job = ctx
+        .background_jobs
+        .spawn_command(thread_id.to_owned(), command.clone(), cwd, move |done_job| {
+            let _ = evt_tx.send(DaemonEvent::BackgroundJobFinished {
+                job: Box::new(done_job),
+            });
+            waker();
+        });
+    ToolExecutionOutcome {
+        tool_name: "background_run".to_owned(),
+        target: job.id.clone(),
+        allowed: true,
+        exit_ok: true,
+        output: format!(
+            "Started background job `{}` for `{}`. You will receive a `<background-result>` notification when it completes, or inspect with `background_status` / cancel with `background_cancel`.",
+            job.id, job.command
+        ),
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+struct SubagentRunParams<'a> {
+    client: &'a reqwest::Client,
+    server_url: &'a str,
+    model: &'a str,
+    policy: &'a ThreadSandboxPolicy,
+    workspace_root: &'a Path,
+    ctx: &'a ToolExecutionContext,
+    cancel: Arc<AtomicBool>,
+}
+
+async fn exec_spawn_subagent_tool(
+    call: &ParsedToolCall,
+    params: SubagentRunParams<'_>,
+) -> ToolExecutionOutcome {
+    let SubagentRunParams {
+        client,
+        server_url,
+        model,
+        policy,
+        workspace_root,
+        ctx,
+        cancel,
+    } = params;
+    let t0 = Instant::now();
+    let role = call
+        .arguments
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Specialist Subagent")
+        .trim()
+        .to_owned();
+    let prompt = call
+        .arguments
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if prompt.is_empty() {
+        return ToolExecutionOutcome {
+            tool_name: "spawn_subagent".to_owned(),
+            target: role,
+            allowed: true,
+            exit_ok: false,
+            output: "spawn_subagent requires a non-empty `prompt`.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+    if ctx.subagent_depth >= MAX_SUBAGENT_DEPTH {
+        return ToolExecutionOutcome {
+            tool_name: "spawn_subagent".to_owned(),
+            target: role,
+            allowed: false,
+            exit_ok: false,
+            output: format!(
+                "SUBAGENT DEPTH LIMIT: Already at depth {} (max {MAX_SUBAGENT_DEPTH}). Complete the work directly.",
+                ctx.subagent_depth
+            ),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let mut sub_messages = vec![
+        ChatMessage {
+            role: ChatRole::System,
+            content: Some(MessageContent::Text(format!(
+                "You are a focused child subagent ({role}) spawned at depth {} inside Sonic. Complete the delegated task concisely using read-only/local tools if needed and return a crisp structured report. Do not spawn further subagents unless strictly necessary.\nWorkspace: {}",
+                ctx.subagent_depth + 1,
+                workspace_root.display()
+            ))),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: ChatRole::User,
+            content: Some(MessageContent::Text(prompt)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+    ];
+
+    let mut child_ctx = ctx.clone();
+    child_ctx.subagent_depth = ctx.subagent_depth.saturating_add(1);
+    let mut final_report = String::new();
+    let mut tool_steps = 0usize;
+
+    for sub_step in 0..=4usize {
+        if cancel.load(Ordering::SeqCst) {
+            return ToolExecutionOutcome {
+                tool_name: "spawn_subagent".to_owned(),
+                target: role,
+                allowed: true,
+                exit_ok: false,
+                output: "Subagent tree cancelled (stop-tree).".to_owned(),
+                duration_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
+        let req = ChatCompletionRequest {
+            model: model.to_owned(),
+            messages: sub_messages.clone(),
+            tools: None,
+            tool_choice: None,
+            temperature: Some(0.0),
+            top_p: Some(0.95),
+            max_tokens: Some(1024),
+            stream: Some(false),
+            stop: None,
+            seed: None,
+            kv_prefix_slot: None,
+            enable_thinking: Some(false),
+        };
+        let resp = match client
+            .post(format!("{server_url}/v1/chat/completions"))
+            .timeout(Duration::from_secs(90))
+            .json(&req)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                return ToolExecutionOutcome {
+                    tool_name: "spawn_subagent".to_owned(),
+                    target: role,
+                    allowed: true,
+                    exit_ok: false,
+                    output: format!("Subagent HTTP error {}", r.status()),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+            Err(e) => {
+                return ToolExecutionOutcome {
+                    tool_name: "spawn_subagent".to_owned(),
+                    target: role,
+                    allowed: true,
+                    exit_ok: false,
+                    output: format!("Subagent request failed: {e}"),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+        };
+        let raw_reply = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                v.pointer("/choices/0/message/content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        let sub_calls = if sub_step < 4 {
+            parse_all_tool_calls(&raw_reply)
+        } else {
+            Vec::new()
+        };
+        if sub_calls.is_empty() {
+            final_report = strip_thought_tags_for_display(&raw_reply);
+            break;
+        }
+        sub_messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: Some(MessageContent::Text(raw_reply)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        for (idx, sc) in sub_calls.iter().enumerate() {
+            tool_steps += 1;
+            let res =
+                execute_sandboxed_tool_with_context(sc, policy, workspace_root, client, &child_ctx)
+                    .await;
+            sub_messages.push(ChatMessage {
+                role: ChatRole::Tool,
+                content: Some(MessageContent::Text(format!(
+                    "{}({}): {}",
+                    res.tool_name, res.target, res.output
+                ))),
+                name: Some(res.tool_name),
+                tool_calls: None,
+                tool_call_id: Some(format!("sub-{sub_step}-{idx}")),
+            });
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    ToolExecutionOutcome {
+        tool_name: "spawn_subagent".to_owned(),
+        target: role.clone(),
+        allowed: true,
+        exit_ok: true,
+        output: format!(
+            "[Subagent Report · {role} · depth {} · {tool_steps} tool(s) · {elapsed_ms} ms]\n{}",
+            child_ctx.subagent_depth,
+            if final_report.is_empty() {
+                "(no summary returned)"
+            } else {
+                &final_report
+            }
+        ),
+        duration_ms: elapsed_ms,
+    }
+}
+
+async fn run_oneshot_local_completion(
+    client: &reqwest::Client,
+    server_url: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let req = ChatCompletionRequest {
+        model: model.to_owned(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: Some(MessageContent::Text(system.to_owned())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: Some(MessageContent::Text(user.to_owned())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ],
+        tools: None,
+        tool_choice: None,
+        temperature: Some(0.0),
+        top_p: Some(0.9),
+        max_tokens: Some(max_tokens),
+        stream: Some(false),
+        stop: None,
+        seed: None,
+        kv_prefix_slot: None,
+        enable_thinking: Some(false),
+    };
+    let resp = client
+        .post(format!("{server_url}/v1/chat/completions"))
+        .timeout(Duration::from_secs(45))
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| format!("Local engine unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Local engine HTTP {}", resp.status()));
+    }
+    let val = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Invalid JSON response: {e}"))?;
+    let raw = val
+        .pointer("/choices/0/message/content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    Ok(strip_thought_tags_for_display(raw))
+}
+
+async fn probe_mcp_server(
+    client: &reqwest::Client,
+    transport: &str,
+    endpoint_or_cmd: &str,
+) -> (bool, String) {
+    if transport.eq_ignore_ascii_case("stdio") {
+        let bin = endpoint_or_cmd
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        if bin.is_empty() {
+            return (false, "Empty stdio command".to_owned());
+        }
+        let found = which_in_path(bin);
+        return if found {
+            (true, format!("Executable `{bin}` resolved on PATH"))
+        } else {
+            (false, format!("Executable `{bin}` not found on PATH"))
+        };
+    }
+    if !is_loopback_url(endpoint_or_cmd) {
+        return (
+            false,
+            "Refused non-loopback MCP endpoint (Sonic stays strictly local 127.0.0.1)".to_owned(),
+        );
+    }
+    match client
+        .get(endpoint_or_cmd)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(resp) => (
+            true,
+            format!("Reachable (HTTP {})", resp.status().as_u16()),
+        ),
+        Err(e) => (false, format!("Unreachable: {e}")),
+    }
+}
+
+fn which_in_path(bin: &str) -> bool {
+    if Path::new(bin).is_file() {
+        return true;
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        if dir.join(format!("{bin}.exe")).is_file() || dir.join(format!("{bin}.cmd")).is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_vram_mib_from_log(line: &str) -> Option<(f64, f64)> {

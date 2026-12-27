@@ -1382,6 +1382,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             SettingsSection::SystemPrompt => &icons::CODE,
             SettingsSection::Sandbox => &icons::SHIELD,
             SettingsSection::Projects => &icons::FOLDER,
+            SettingsSection::Mcp => &icons::SERVER,
             SettingsSection::Appearance => &icons::APPEARANCE,
         }
     };
@@ -1490,6 +1491,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         SettingsSection::SystemPrompt => render_settings_system_prompt(s, t),
         SettingsSection::Sandbox => render_settings_sandbox(s, t),
         SettingsSection::Projects => render_settings_projects(s, t),
+        SettingsSection::Mcp => render_settings_projects(s, t),
         SettingsSection::Appearance => render_settings_appearance(s, t),
     };
 

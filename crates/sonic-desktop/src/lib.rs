@@ -10,6 +10,7 @@ pub mod config;
 pub mod daemon_client;
 pub mod harness;
 pub mod inbox;
+pub mod opencode_parity;
 pub mod sandbox_tools;
 pub mod soul;
 pub mod state;
@@ -856,8 +857,8 @@ mod tests {
     fn headless_check_smoke_path_passes_without_display() {
         let report = run_headless_check().expect("headless check must pass");
         assert_eq!(report.status, "ok");
-        assert_eq!(report.themes_verified, 3);
-        assert_eq!(report.views_verified, 10);
+        assert_eq!(report.themes_verified, ThemeMode::ALL.len());
+        assert_eq!(report.views_verified, CenterView::ALL.len());
         assert_eq!(report.drawer_tabs_verified, 7);
         assert_eq!(report.swarm_roles, 15);
         assert_eq!(report.lsp_servers, 18);

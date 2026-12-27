@@ -7,6 +7,9 @@ use std::path::Path;
 use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
+use crate::opencode_parity::{
+    DiffLineComment, PendingQuestion, SessionArtifact, TodoItem, TurnSnapshot, UnrevertBundle,
+};
 use crate::theme::Tone;
 
 /// Auto-settle inactivity threshold (3 days = 72 hours).
@@ -710,6 +713,30 @@ pub struct InboxThread {
     pub timeline: Vec<TimelineEntry>,
     #[serde(default)]
     pub bookmarked_entries: Vec<String>,
+    /// Stateful working directory updated by the `cd` tool for this session.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Live structured task checklist mutated by `todo_write` / `todo_read`.
+    #[serde(default)]
+    pub todos: Vec<TodoItem>,
+    /// Interactive multiple-choice / freeform question posed mid-turn by `ask_user`.
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
+    /// Per-turn workspace snapshots enabling one-click Revert / Unrevert.
+    #[serde(default)]
+    pub snapshots: Vec<TurnSnapshot>,
+    /// Stack of reverted snapshots allowing lossless Unrevert.
+    #[serde(default)]
+    pub unrevert_stack: Vec<UnrevertBundle>,
+    /// GitHub-style inline diff / code review comments queued for the agent.
+    #[serde(default)]
+    pub diff_comments: Vec<DiffLineComment>,
+    /// Typed artifacts generated during this session.
+    #[serde(default)]
+    pub artifacts: Vec<SessionArtifact>,
+    /// Active autonomous `/goal` objective when running in Goal verification mode.
+    #[serde(default)]
+    pub goal_target: Option<String>,
 }
 
 impl InboxThread {
@@ -932,6 +959,14 @@ impl InboxState {
                 settled_reason: None,
                 snoozed_until: None,
                 bookmarked_entries: Vec::new(),
+                cwd: None,
+                todos: Vec::new(),
+                pending_question: None,
+                snapshots: Vec::new(),
+                unrevert_stack: Vec::new(),
+                diff_comments: Vec::new(),
+                artifacts: Vec::new(),
+                goal_target: None,
                 timeline: vec![
                     TimelineEntry {
                         id: "tl-1".to_owned(),
@@ -1039,6 +1074,14 @@ impl InboxState {
                 settled_reason: None,
                 snoozed_until: None,
                 bookmarked_entries: Vec::new(),
+                cwd: None,
+                todos: Vec::new(),
+                pending_question: None,
+                snapshots: Vec::new(),
+                unrevert_stack: Vec::new(),
+                diff_comments: Vec::new(),
+                artifacts: Vec::new(),
+                goal_target: None,
                 timeline: vec![
                     TimelineEntry {
                         id: "tl-s1".to_owned(),
@@ -1093,6 +1136,14 @@ impl InboxState {
                 settled_reason: None,
                 snoozed_until: None,
                 bookmarked_entries: Vec::new(),
+                cwd: None,
+                todos: Vec::new(),
+                pending_question: None,
+                snapshots: Vec::new(),
+                unrevert_stack: Vec::new(),
+                diff_comments: Vec::new(),
+                artifacts: Vec::new(),
+                goal_target: None,
                 timeline: vec![
                     TimelineEntry {
                         id: "tl-m1".to_owned(),
@@ -1139,6 +1190,14 @@ impl InboxState {
                 settled_reason: None,
                 snoozed_until: None,
                 bookmarked_entries: Vec::new(),
+                cwd: None,
+                todos: Vec::new(),
+                pending_question: None,
+                snapshots: Vec::new(),
+                unrevert_stack: Vec::new(),
+                diff_comments: Vec::new(),
+                artifacts: Vec::new(),
+                goal_target: None,
                 timeline: vec![TimelineEntry {
                     id: "tl-n1".to_owned(),
                     timestamp: "04:10".to_owned(),
@@ -1180,6 +1239,14 @@ impl InboxState {
                 settled_reason: None,
                 snoozed_until: None,
                 bookmarked_entries: Vec::new(),
+                cwd: None,
+                todos: Vec::new(),
+                pending_question: None,
+                snapshots: Vec::new(),
+                unrevert_stack: Vec::new(),
+                diff_comments: Vec::new(),
+                artifacts: Vec::new(),
+                goal_target: None,
                 timeline: vec![TimelineEntry {
                     id: "tl-p1".to_owned(),
                     timestamp: "Yesterday".to_owned(),
@@ -1221,6 +1288,14 @@ impl InboxState {
                 settled_reason: None,
                 snoozed_until: None,
                 bookmarked_entries: Vec::new(),
+                cwd: None,
+                todos: Vec::new(),
+                pending_question: None,
+                snapshots: Vec::new(),
+                unrevert_stack: Vec::new(),
+                diff_comments: Vec::new(),
+                artifacts: Vec::new(),
+                goal_target: None,
                 timeline: vec![TimelineEntry {
                     id: "tl-o1".to_owned(),
                     timestamp: "5d ago".to_owned(),
@@ -1647,6 +1722,14 @@ impl InboxState {
             snoozed_until: None,
             timeline: Vec::new(),
             bookmarked_entries: Vec::new(),
+            cwd: None,
+            todos: Vec::new(),
+            pending_question: None,
+            snapshots: Vec::new(),
+            unrevert_stack: Vec::new(),
+            diff_comments: Vec::new(),
+            artifacts: Vec::new(),
+            goal_target: None,
         };
         self.threads.insert(0, thread);
         self.selected_id = id.clone();

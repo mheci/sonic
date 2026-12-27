@@ -24,6 +24,11 @@ use crate::inbox::{
     AttachmentKind, FilesystemAccessPreset, InboxState, InboxThread, ThreadNetworkPolicy,
     ThreadSandboxPolicy, TimelineEntry, TimelineEntryKind, TurnAttachment,
 };
+use crate::opencode_parity::{
+    ArtifactKind, BackgroundJobManager, TodoItem, TodoPriority, TodoStatus, TurnSnapshotCollector,
+    apply_unified_patch, auto_format_file, discover_directory_instructions, list_session_artifacts,
+    parse_all_tool_calls, run_codemode_script, run_sandboxed_web_search, save_session_artifact,
+};
 use crate::soul::{SoulDocument, default_global_soul_path};
 
 /// Official OpenCode default coding-agent system prompt (`anomalyco/opencode`,
@@ -277,8 +282,8 @@ pub struct ToolExecutionOutcome {
 }
 
 /// Runtime context supplied to sandboxed tools for cross-session inspection, `SOUL.md`,
-/// BrowserOS MCP, and per-turn blast-radius enforcement.
-#[derive(Debug, Clone)]
+/// BrowserOS MCP, per-turn blast-radius enforcement, workspace snapshots, todos, and background jobs.
+#[derive(Clone)]
 pub struct ToolExecutionContext {
     pub current_session_id: String,
     pub sessions_snapshot: Vec<SessionSnapshot>,
@@ -288,6 +293,22 @@ pub struct ToolExecutionContext {
     pub browseros_mcp_enabled: bool,
     pub blast_radius: BlastRadiusConfig,
     pub blast_tracker: TurnBlastRadiusTracker,
+    pub snapshot_collector: TurnSnapshotCollector,
+    pub auto_format_on_edit: bool,
+    pub session_todos: Arc<Mutex<Vec<TodoItem>>>,
+    pub session_cwd: Arc<Mutex<PathBuf>>,
+    pub background_jobs: BackgroundJobManager,
+    pub subagent_depth: u8,
+}
+
+impl std::fmt::Debug for ToolExecutionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolExecutionContext")
+            .field("current_session_id", &self.current_session_id)
+            .field("auto_format_on_edit", &self.auto_format_on_edit)
+            .field("subagent_depth", &self.subagent_depth)
+            .finish()
+    }
 }
 
 impl Default for ToolExecutionContext {
@@ -301,6 +322,12 @@ impl Default for ToolExecutionContext {
             browseros_mcp_enabled: true,
             blast_radius: BlastRadiusConfig::default(),
             blast_tracker: TurnBlastRadiusTracker::new(),
+            snapshot_collector: TurnSnapshotCollector::new(),
+            auto_format_on_edit: false,
+            session_todos: Arc::new(Mutex::new(Vec::new())),
+            session_cwd: Arc::new(Mutex::new(PathBuf::from("."))),
+            background_jobs: BackgroundJobManager::new(),
+            subagent_depth: 0,
         }
     }
 }
@@ -323,6 +350,9 @@ pub struct TurnPromptContext {
     pub mode_label: String,
     pub subagent_focus: Option<String>,
     pub browseros_mcp_status: Option<String>,
+    pub discovered_instructions: Vec<(String, String)>,
+    pub session_todos: Vec<TodoItem>,
+    pub active_goal: Option<String>,
 }
 
 /// Inspects a local file (image, video, audio, text/code, or binary) and prepares a
@@ -777,6 +807,39 @@ pub fn build_thread_chat_messages_with_context(
         sys.push_str(&format!("\nDetected web browser / MCP: {bos_status}"));
     }
 
+    if let Some(ref goal) = ctx.active_goal
+        && !goal.trim().is_empty()
+    {
+        sys.push_str(&format!(
+            "\n\n# Active Autonomous Goal Mode\nObjective: {}\nKeep iterating with tools and verification checks until the goal is demonstrably verified. Do not stop early.",
+            goal.trim()
+        ));
+    }
+
+    let inst_list = if ctx.discovered_instructions.is_empty() {
+        discover_directory_instructions(workspace_root, workspace_root)
+    } else {
+        ctx.discovered_instructions.clone()
+    };
+    if !inst_list.is_empty() {
+        sys.push_str("\n\n# Discovered Repository & Directory Instructions (AGENTS.md / CLAUDE.md)\n");
+        for (path, body) in inst_list.iter().take(6) {
+            sys.push_str(&format!("\n## {path}\n{body}\n"));
+        }
+    }
+
+    if !ctx.session_todos.is_empty() {
+        sys.push_str("\n\n# Current Session Todo Checklist (update with `todo_write`)\n");
+        for item in &ctx.session_todos {
+            sys.push_str(&format!(
+                "- [{}] ({}) {}\n",
+                item.status.label(),
+                item.id,
+                item.content
+            ));
+        }
+    }
+
     if !ctx.other_sessions.is_empty() {
         sys.push_str(
             "\n\n# Other Local Sessions (use `list_sessions`, `read_session`, or `search_sessions` to inspect or cite them)\n",
@@ -1032,7 +1095,7 @@ pub fn build_system_prompt_with_template(
          - Secret files (.env, SSH/AWS keys): {}\n\
          - Blast-radius limits: max {} files/turn, max {} KiB/write, max {} deleted lines/edit, destructive shell guard={}, file delete={}, .git & OS system dirs protected={}, backup-before-overwrite={}\n\n\
          You HAVE real local tools enforced by this thread's sandbox and blast-radius protections. When the user asks to inspect/edit files, search code, check network reachability, fetch a URL, run checks, or automate a browser, ALWAYS call the appropriate tool instead of claiming you lack access.\n\
-         To call a tool, output ONLY a single block in this exact format:\n\
+         To call one or more tools, output `<tool_call>` block(s) in this exact format (multiple independent `<tool_call>` blocks run in parallel!):\n\
          <tool_call>{{\"name\": \"TOOL_NAME\", \"arguments\": {{...}}}}</tool_call>\n\n\
          Available tools:\n\
          1. list_dir: {{\"path\": \".\"}} — lists files and folders inside an allowed directory.\n\
@@ -1040,19 +1103,27 @@ pub fn build_system_prompt_with_template(
          3. grep_files: {{\"pattern\": \"...\", \"path\": \".\", \"glob\": \"*.rs\", \"regex\": true, \"case_sensitive\": false}} — fast regex/text code search with file:line matches.\n\
          4. search_files: {{\"query\": \"...\", \"path\": \".\"}} — quick case-insensitive substring search across allowed folders.\n\
          5. read_file: {{\"path\": \"...\", \"start_line\": 1, \"end_line\": 200}} / read_file_range: {{\"path\": \"...\", \"start_line\": 1, \"end_line\": 120}} — reads a file (optionally line-ranged with line numbers).\n\
-         6. write_file: {{\"path\": \"...\", \"content\": \"...\"}} — writes a file inside a read+write folder (enforces blast-radius caps & automatic backup).\n\
+         6. write_file: {{\"path\": \"...\", \"content\": \"...\"}} — writes a file inside a read+write folder (enforces blast-radius caps, snapshots & auto-format).\n\
          7. edit_file: {{\"path\": \"...\", \"old_text\": \"...\", \"new_text\": \"...\"}} — surgical single find/replace edit.\n\
          8. multi_edit: {{\"path\": \"...\", \"edits\": [{{\"old_text\": \"...\", \"new_text\": \"...\"}}]}} — atomic all-or-nothing multi-hunk edit.\n\
-         9. delete_file: {{\"path\": \"...\"}} — deletes a file only when `allow_file_delete` is enabled in Safety & Limits (always backs up first).\n\
-         10. git_status: {{}} / git_diff: {{}} / git_log: {{\"count\": 10}} / git_branch: {{}} — inspects git working tree, diffs, commit history, and branches.\n\
-         11. run_checks: {{\"path\": \".\"}} — auto-detects and runs safe local compiler/test checks (Cargo, Bun/npm, pytest/ruff).\n\
-         12. run_command: {{\"command\": \"...\", \"cwd\": \".\"}} — runs a local shell command subject to folder, internet, and destructive-command blast-radius guards.\n\
-         13. network_check: {{\"host\": \"1.1.1.1\", \"port\": 443}} / http_get: {{\"url\": \"https://example.com\"}} — checks reachability or fetches URLs under this thread's internet rule.\n\
-         14. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\
-         15. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
-         16. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\
-         17. browser_status: {{}} / browseros_run: {{\"code\": \"await page.goto('https://...'); return await page.ariaSnapshot()\"}} — inspects detected web browsers and runs Playwright scripts via BrowserOS MCP (browseros-neo).\n\
-         18. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
+         9. apply_patch: {{\"patch\": \"*** Begin Patch\\n*** Update File: ...\\n*** End Patch\"}} — atomic multi-file patch (Add/Update/Move/Delete files in one call).\n\
+         10. delete_file: {{\"path\": \"...\"}} — deletes a file only when `allow_file_delete` is enabled in Safety & Limits (always backs up first).\n\
+         11. cd: {{\"path\": \"crates/foo\"}} — changes this session's active working directory and loads subdirectory AGENTS.md / CLAUDE.md instructions.\n\
+         12. todo_write: {{\"todos\": [{{\"id\": \"1\", \"content\": \"...\", \"status\": \"in_progress\", \"priority\": \"high\"}}]}} / todo_read: {{}} — manages the live session checklist.\n\
+         13. ask_user: {{\"header\": \"Choice\", \"question\": \"...\", \"options\": [{{\"label\": \"Option A\", \"description\": \"...\"}}]}} — pauses turn to ask the user a structured question.\n\
+         14. git_status: {{}} / git_diff: {{}} / git_log: {{\"count\": 10}} / git_branch: {{}} — inspects git working tree, diffs, commit history, and branches.\n\
+         15. run_checks: {{\"path\": \".\"}} — auto-detects and runs safe local compiler/test checks (Cargo, Bun/npm, pytest/ruff).\n\
+         16. run_command: {{\"command\": \"...\", \"cwd\": \".\"}} — runs a local shell command subject to folder, internet, and destructive-command blast-radius guards.\n\
+         17. background_run: {{\"command\": \"...\", \"cwd\": \".\"}} / background_status: {{\"id\": \"...\"}} / background_cancel: {{\"id\": \"...\"}} — runs async background jobs delivering `<background-result>` updates.\n\
+         18. codemode_exec: {{\"runtime\": \"rhai\"|\"bun\", \"code\": \"...\"}} — runs a sandboxed local Rhai or Bun automation script.\n\
+         19. spawn_subagent: {{\"role\": \"Codebase Researcher\", \"prompt\": \"...\"}} — launches an isolated child local agent turn (up to depth 3) and returns its structured report.\n\
+         20. create_artifact: {{\"title\": \"...\", \"kind\": \"markdown\"|\"code\"|\"diagram\"|\"json\"|\"diff\"|\"html\", \"content\": \"...\"}} / list_artifacts: {{}} / read_artifact: {{\"path\": \"...\"}} — stores & reads persistent session artifacts.\n\
+         21. network_check: {{\"host\": \"1.1.1.1\", \"port\": 443}} / http_get: {{\"url\": \"https://example.com\"}} / web_search: {{\"query\": \"...\", \"max_results\": 5}} — network reachability, fetch, and ranked web search under this thread's internet rule.\n\
+         22. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\
+         23. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
+         24. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\
+         25. browser_status: {{}} / browseros_run: {{\"code\": \"await page.goto('https://...'); return await page.ariaSnapshot()\"}} — inspects detected web browsers and runs Playwright scripts via BrowserOS MCP (browseros-neo).\n\
+         26. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED or BLAST RADIUS BLOCKED, explain clearly which guardrail triggered so the user can review or adjust it in the header pill or Settings -> Safety & Limits.",
         if policy.block_secrets {
             "blocked"
@@ -1094,130 +1165,11 @@ pub fn build_system_prompt_with_template(
     }
 }
 
-/// Extracts the first tool call from an assistant response, supporting:
-/// 1. `<tool_call>{"name": ..., "arguments": ...}</tool_call>`
-/// 2. Gemma 4 native `<|call>call:tool_name{key:"val"}<call|>`
-/// 3. Fenced ```` ```tool_call ```` JSON block
+/// Extracts the first tool call from an assistant response with automatic JSON repair.
+/// Use `opencode_parity::parse_all_tool_calls` to execute multiple tool calls in parallel.
 #[must_use]
 pub fn parse_tool_call(response: &str) -> Option<ParsedToolCall> {
-    // 1. `<tool_call>...</tool_call>`
-    if let Some(start) = response.find("<tool_call>") {
-        let after = &response[start + "<tool_call>".len()..];
-        let end_rel = after.find("</tool_call>").unwrap_or(after.len());
-        let inner = after[..end_rel].trim();
-        if let Some(parsed) = parse_json_tool_payload(
-            inner,
-            &response[start..start + "<tool_call>".len() + end_rel],
-        ) {
-            return Some(parsed);
-        }
-    }
-
-    // 2. Gemma 4 native `<|call>call:name{...}<call|>`
-    if let Some(start) = response.find("<|call>") {
-        let after = &response[start + "<|call>".len()..];
-        let end_rel = after.find("<call|>").unwrap_or(after.len());
-        let inner = after[..end_rel].trim();
-        let body = inner.strip_prefix("call:").unwrap_or(inner).trim();
-        if let Some(brace_idx) = body.find('{') {
-            let name = body[..brace_idx].trim().to_owned();
-            let raw_args = body[brace_idx..].trim();
-            if !name.is_empty() {
-                let args = parse_relaxed_gemma_args(raw_args);
-                return Some(ParsedToolCall {
-                    name,
-                    arguments: args,
-                    raw_block: inner.to_owned(),
-                });
-            }
-        }
-    }
-
-    // 3. Fenced ```tool_call ... ```
-    if let Some(start) = response.find("```tool_call") {
-        let after = &response[start + "```tool_call".len()..];
-        if let Some(end_rel) = after.find("```") {
-            let inner = after[..end_rel].trim();
-            if let Some(parsed) = parse_json_tool_payload(inner, inner) {
-                return Some(parsed);
-            }
-        }
-    }
-
-    None
-}
-
-fn parse_json_tool_payload(inner: &str, raw: &str) -> Option<ParsedToolCall> {
-    let val: Value = serde_json::from_str(inner).ok()?;
-    let name = val
-        .get("name")
-        .or_else(|| val.get("tool"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_owned();
-    if name.is_empty() {
-        return None;
-    }
-    let arguments = val
-        .get("arguments")
-        .or_else(|| val.get("args"))
-        .or_else(|| val.get("parameters"))
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    Some(ParsedToolCall {
-        name,
-        arguments,
-        raw_block: raw.to_owned(),
-    })
-}
-
-/// Parses Gemma 4's relaxed object literal (`{host:<|"|>1.1.1.1<|"|>,port:443}` or `{host:"1.1.1.1"}`).
-fn parse_relaxed_gemma_args(raw: &str) -> Value {
-    let normalized = raw.replace("<|\"|>", "\"");
-    if let Ok(v) = serde_json::from_str::<Value>(&normalized) {
-        return v;
-    }
-    // Quote unquoted keys like `{host:"1.1.1.1", port:443}`
-    let trimmed = normalized
-        .trim()
-        .trim_start_matches('{')
-        .trim_end_matches('}');
-    let mut map = serde_json::Map::new();
-    for pair in split_top_level_commas(trimmed) {
-        if let Some((k, v)) = pair.split_once(':') {
-            let key = k.trim().trim_matches('"').trim_matches('\'').to_owned();
-            let v_trim = v.trim();
-            let parsed_v = if let Ok(json_v) = serde_json::from_str::<Value>(v_trim) {
-                json_v
-            } else {
-                Value::String(v_trim.trim_matches('"').trim_matches('\'').to_owned())
-            };
-            if !key.is_empty() {
-                map.insert(key, parsed_v);
-            }
-        }
-    }
-    Value::Object(map)
-}
-
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_quotes = false;
-    let mut prev_escape = false;
-    for (idx, ch) in s.char_indices() {
-        if ch == '"' && !prev_escape {
-            in_quotes = !in_quotes;
-        } else if ch == ',' && !in_quotes {
-            parts.push(&s[start..idx]);
-            start = idx + 1;
-        }
-        prev_escape = ch == '\\' && !prev_escape;
-    }
-    if start <= s.len() {
-        parts.push(&s[start..]);
-    }
-    parts
+    parse_all_tool_calls(response).into_iter().next()
 }
 
 /// Checks whether a target host is permitted under the thread's `ThreadNetworkPolicy`.
@@ -1632,6 +1584,17 @@ pub async fn execute_sandboxed_tool_with_context(
         }
         "run_checks" => return exec_run_checks(call, policy, workspace_root, t0).await,
         "system_info" => return exec_system_info(policy, workspace_root, ctx, t0),
+        "apply_patch" => return exec_apply_patch(call, policy, workspace_root, ctx, t0),
+        "todo_write" => return exec_todo_write(call, ctx, t0),
+        "todo_read" => return exec_todo_read(ctx, t0),
+        "web_search" => return exec_web_search(call, policy, http, t0).await,
+        "cd" => return exec_cd(call, policy, workspace_root, ctx, t0),
+        "create_artifact" => return exec_create_artifact(call, ctx, t0),
+        "list_artifacts" => return exec_list_artifacts(ctx, t0),
+        "read_artifact" => return exec_read_artifact(call, t0),
+        "codemode_exec" => return exec_codemode_exec(call, workspace_root, t0),
+        "background_status" => return exec_background_status(call, ctx, t0),
+        "background_cancel" => return exec_background_cancel(call, ctx, t0),
         _ => {}
     }
     match call.name.as_str() {
@@ -1851,12 +1814,20 @@ pub async fn execute_sandboxed_tool_with_context(
                             duration_ms: t0.elapsed().as_millis() as u64,
                         };
                     }
+                    ctx.snapshot_collector.record_pre_mutation(&path);
                     let backup = backup_file_before_mutation(&path, ctx);
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
                     match std::fs::write(&path, content.as_bytes()) {
                         Ok(()) => {
+                            let fmt_note = if ctx.auto_format_on_edit {
+                                auto_format_file(&path)
+                                    .map(|f| format!(" [formatted: {f}]"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             let backup_note = backup
                                 .map(|b| format!(" (backup: {})", b.display()))
                                 .unwrap_or_default();
@@ -1866,7 +1837,7 @@ pub async fn execute_sandboxed_tool_with_context(
                                 allowed: true,
                                 exit_ok: true,
                                 output: format!(
-                                    "Wrote {} bytes to {}{backup_note}",
+                                    "Wrote {} bytes to {}{backup_note}{fmt_note}",
                                     content.len(),
                                     path.display()
                                 ),
@@ -2078,19 +2049,29 @@ pub async fn execute_sandboxed_tool_with_context(
                                     duration_ms: t0.elapsed().as_millis() as u64,
                                 };
                             }
+                            ctx.snapshot_collector.record_pre_mutation(&path);
                             let _ = backup_file_before_mutation(&path, ctx);
                             match std::fs::write(&path, updated.as_bytes()) {
-                                Ok(()) => ToolExecutionOutcome {
-                                    tool_name: "edit_file".to_owned(),
-                                    target: path.display().to_string(),
-                                    allowed: true,
-                                    exit_ok: true,
-                                    output: format!(
-                                        "Applied surgical replacement in {}",
-                                        path.display()
-                                    ),
-                                    duration_ms: t0.elapsed().as_millis() as u64,
-                                },
+                                Ok(()) => {
+                                    let fmt_note = if ctx.auto_format_on_edit {
+                                        auto_format_file(&path)
+                                            .map(|f| format!(" [formatted: {f}]"))
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    ToolExecutionOutcome {
+                                        tool_name: "edit_file".to_owned(),
+                                        target: path.display().to_string(),
+                                        allowed: true,
+                                        exit_ok: true,
+                                        output: format!(
+                                            "Applied surgical replacement in {}{fmt_note}",
+                                            path.display()
+                                        ),
+                                        duration_ms: t0.elapsed().as_millis() as u64,
+                                    }
+                                }
                                 Err(e) => ToolExecutionOutcome {
                                     tool_name: "edit_file".to_owned(),
                                     target: path.display().to_string(),
@@ -3309,9 +3290,17 @@ fn exec_multi_edit(
         };
     }
 
+    ctx.snapshot_collector.record_pre_mutation(&path);
     let backup = backup_file_before_mutation(&path, ctx);
     match std::fs::write(&path, updated.as_bytes()) {
         Ok(()) => {
+            let fmt_note = if ctx.auto_format_on_edit {
+                auto_format_file(&path)
+                    .map(|f| format!(" [formatted: {f}]"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let backup_note = backup
                 .map(|b| format!(" (backup: {})", b.display()))
                 .unwrap_or_default();
@@ -3321,7 +3310,7 @@ fn exec_multi_edit(
                 allowed: true,
                 exit_ok: true,
                 output: format!(
-                    "Applied {} atomic edits to {}{backup_note}",
+                    "Applied {} atomic edits to {}{backup_note}{fmt_note}",
                     edits.len(),
                     path.display()
                 ),
@@ -3407,6 +3396,7 @@ fn exec_delete_file(
         };
     }
 
+    ctx.snapshot_collector.record_pre_mutation(&path);
     let backup = backup_file_before_mutation(&path, ctx);
     match std::fs::remove_file(&path) {
         Ok(()) => {
@@ -3628,6 +3618,485 @@ fn exec_system_info(
         exit_ok: true,
         output,
         duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn exec_apply_patch(
+    call: &ParsedToolCall,
+    policy: &ThreadSandboxPolicy,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let patch = call
+        .arguments
+        .get("patch")
+        .or_else(|| call.arguments.get("diff"))
+        .or_else(|| call.arguments.get("input"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match apply_unified_patch(patch, policy, workspace_root, ctx, ctx.auto_format_on_edit) {
+        Ok(msg) => ToolExecutionOutcome {
+            tool_name: "apply_patch".to_owned(),
+            target: workspace_root.display().to_string(),
+            allowed: true,
+            exit_ok: true,
+            output: msg,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => {
+            let blocked = err.contains("SANDBOX BLOCKED") || err.contains("BLAST RADIUS BLOCKED");
+            ToolExecutionOutcome {
+                tool_name: "apply_patch".to_owned(),
+                target: workspace_root.display().to_string(),
+                allowed: !blocked,
+                exit_ok: false,
+                output: err,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            }
+        }
+    }
+}
+
+fn exec_todo_write(
+    call: &ParsedToolCall,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let Some(arr) = call.arguments.get("todos").and_then(Value::as_array) else {
+        return ToolExecutionOutcome {
+            tool_name: "todo_write".to_owned(),
+            target: "todos".to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: "Missing `todos` array argument.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    };
+    let mut parsed = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let content = item
+            .get("content")
+            .or_else(|| item.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if content.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("todo-{}", idx + 1));
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "in_progress" | "in-progress" | "active" => TodoStatus::InProgress,
+            "completed" | "done" => TodoStatus::Completed,
+            "cancelled" | "canceled" => TodoStatus::Cancelled,
+            _ => TodoStatus::Pending,
+        };
+        let priority = match item
+            .get("priority")
+            .and_then(Value::as_str)
+            .unwrap_or("medium")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "high" => TodoPriority::High,
+            "low" => TodoPriority::Low,
+            _ => TodoPriority::Medium,
+        };
+        parsed.push(TodoItem {
+            id,
+            content,
+            status,
+            priority,
+        });
+    }
+    let count = parsed.len();
+    if let Ok(mut g) = ctx.session_todos.lock() {
+        *g = parsed;
+    }
+    ToolExecutionOutcome {
+        tool_name: "todo_write".to_owned(),
+        target: format!("{count} items"),
+        allowed: true,
+        exit_ok: true,
+        output: format!("Updated session todo checklist ({count} items)."),
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn exec_todo_read(ctx: &ToolExecutionContext, t0: Instant) -> ToolExecutionOutcome {
+    let items = ctx
+        .session_todos
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let output = if items.is_empty() {
+        "Session todo list is empty.".to_owned()
+    } else {
+        items
+            .iter()
+            .map(|t| format!("- [{}] ({}) {}", t.status.label(), t.id, t.content))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    ToolExecutionOutcome {
+        tool_name: "todo_read".to_owned(),
+        target: format!("{} items", items.len()),
+        allowed: true,
+        exit_ok: true,
+        output,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+async fn exec_web_search(
+    call: &ParsedToolCall,
+    policy: &ThreadSandboxPolicy,
+    http: &reqwest::Client,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let query = call
+        .arguments
+        .get("query")
+        .or_else(|| call.arguments.get("q"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let max_results = call
+        .arguments
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .unwrap_or(5) as usize;
+    match run_sandboxed_web_search(&query, max_results, policy, http).await {
+        Ok(res) => ToolExecutionOutcome {
+            tool_name: "web_search".to_owned(),
+            target: query,
+            allowed: true,
+            exit_ok: true,
+            output: res,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => {
+            let blocked = err.contains("SANDBOX BLOCKED");
+            ToolExecutionOutcome {
+                tool_name: "web_search".to_owned(),
+                target: query,
+                allowed: !blocked,
+                exit_ok: false,
+                output: err,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            }
+        }
+    }
+}
+
+fn exec_cd(
+    call: &ParsedToolCall,
+    policy: &ThreadSandboxPolicy,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let raw = call
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or(".")
+        .trim()
+        .to_owned();
+    let base = ctx
+        .session_cwd
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .filter(|p| !p.as_os_str().is_empty() && p != Path::new("."))
+        .unwrap_or_else(|| workspace_root.to_path_buf());
+    match check_path_allowed(Path::new(&raw), false, policy, &base) {
+        Err(denied) => ToolExecutionOutcome {
+            tool_name: "cd".to_owned(),
+            target: raw,
+            allowed: false,
+            exit_ok: false,
+            output: denied,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Ok(dir) => {
+            if !dir.is_dir() {
+                return ToolExecutionOutcome {
+                    tool_name: "cd".to_owned(),
+                    target: dir.display().to_string(),
+                    allowed: true,
+                    exit_ok: false,
+                    output: format!("Not a directory: {}", dir.display()),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+            if let Ok(mut g) = ctx.session_cwd.lock() {
+                *g = dir.clone();
+            }
+            let instructions = discover_directory_instructions(workspace_root, &dir);
+            let mut out = format!("Changed session working directory to {}", dir.display());
+            if !instructions.is_empty() {
+                out.push_str("\n\nDiscovered directory instructions:\n");
+                for (p, body) in instructions.iter().take(3) {
+                    out.push_str(&format!("\n### {p}\n{body}\n"));
+                }
+            }
+            ToolExecutionOutcome {
+                tool_name: "cd".to_owned(),
+                target: dir.display().to_string(),
+                allowed: true,
+                exit_ok: true,
+                output: out,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            }
+        }
+    }
+}
+
+fn exec_create_artifact(
+    call: &ParsedToolCall,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let title = call
+        .arguments
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled Artifact");
+    let kind_str = call
+        .arguments
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("markdown");
+    let content = call
+        .arguments
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kind = ArtifactKind::from_str_loose(kind_str);
+    match save_session_artifact(&ctx.current_session_id, title, kind, content) {
+        Ok(art) => ToolExecutionOutcome {
+            tool_name: "create_artifact".to_owned(),
+            target: art.path.clone(),
+            allowed: true,
+            exit_ok: true,
+            output: format!(
+                "Created artifact `{}` ({}, {} bytes) at {}",
+                art.title,
+                art.kind.label(),
+                art.size_bytes,
+                art.path
+            ),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => ToolExecutionOutcome {
+            tool_name: "create_artifact".to_owned(),
+            target: title.to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: err,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+fn exec_list_artifacts(ctx: &ToolExecutionContext, t0: Instant) -> ToolExecutionOutcome {
+    let list = list_session_artifacts(&ctx.current_session_id);
+    let output = if list.is_empty() {
+        "No artifacts saved for this session yet.".to_owned()
+    } else {
+        list.iter()
+            .map(|a| {
+                format!(
+                    "- [{}] {} ({} bytes) -> {}",
+                    a.kind.label(),
+                    a.title,
+                    a.size_bytes,
+                    a.path
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    ToolExecutionOutcome {
+        tool_name: "list_artifacts".to_owned(),
+        target: ctx.current_session_id.clone(),
+        allowed: true,
+        exit_ok: true,
+        output,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn exec_read_artifact(call: &ParsedToolCall, t0: Instant) -> ToolExecutionOutcome {
+    let raw = call
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let root = dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".sonic")
+        .join("artifacts");
+    let target = PathBuf::from(raw);
+    let canon = std::fs::canonicalize(&target).unwrap_or(target);
+    let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
+    if !canon.starts_with(&root_canon) {
+        return ToolExecutionOutcome {
+            tool_name: "read_artifact".to_owned(),
+            target: raw.to_owned(),
+            allowed: false,
+            exit_ok: false,
+            output: "SANDBOX BLOCKED: `read_artifact` only reads files inside ~/.sonic/artifacts/."
+                .to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+    match std::fs::read_to_string(&canon) {
+        Ok(content) => ToolExecutionOutcome {
+            tool_name: "read_artifact".to_owned(),
+            target: canon.display().to_string(),
+            allowed: true,
+            exit_ok: true,
+            output: content.chars().take(12_000).collect(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => ToolExecutionOutcome {
+            tool_name: "read_artifact".to_owned(),
+            target: canon.display().to_string(),
+            allowed: true,
+            exit_ok: false,
+            output: format!("Failed reading artifact: {err}"),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+fn exec_codemode_exec(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let runtime = call
+        .arguments
+        .get("runtime")
+        .and_then(Value::as_str)
+        .unwrap_or("rhai");
+    let code = call
+        .arguments
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match run_codemode_script(runtime, code, workspace_root) {
+        Ok(out) => ToolExecutionOutcome {
+            tool_name: "codemode_exec".to_owned(),
+            target: runtime.to_owned(),
+            allowed: true,
+            exit_ok: true,
+            output: out,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => ToolExecutionOutcome {
+            tool_name: "codemode_exec".to_owned(),
+            target: runtime.to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: err,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+fn exec_background_status(
+    call: &ParsedToolCall,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let id = call
+        .arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() {
+        let jobs = ctx.background_jobs.list();
+        let out = if jobs.is_empty() {
+            "No background jobs running or recorded.".to_owned()
+        } else {
+            jobs.iter()
+                .map(|j| format!("- `{}` [{}] `{}`", j.id, j.status.label(), j.command))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        return ToolExecutionOutcome {
+            tool_name: "background_status".to_owned(),
+            target: "all".to_owned(),
+            allowed: true,
+            exit_ok: true,
+            output: out,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+    match ctx.background_jobs.get(id) {
+        Some(job) => ToolExecutionOutcome {
+            tool_name: "background_status".to_owned(),
+            target: id.to_owned(),
+            allowed: true,
+            exit_ok: true,
+            output: job.format_xml_envelope(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        None => ToolExecutionOutcome {
+            tool_name: "background_status".to_owned(),
+            target: id.to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: format!("Background job `{id}` not found."),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+fn exec_background_cancel(
+    call: &ParsedToolCall,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let id = call
+        .arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match ctx.background_jobs.cancel(id) {
+        Ok(msg) => ToolExecutionOutcome {
+            tool_name: "background_cancel".to_owned(),
+            target: id.to_owned(),
+            allowed: true,
+            exit_ok: true,
+            output: msg,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => ToolExecutionOutcome {
+            tool_name: "background_cancel".to_owned(),
+            target: id.to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: err,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
     }
 }
 

@@ -72,7 +72,7 @@ pub mod icons {
     };
 }
 
-/// Built-in visual theme modes for `sonic-desktop`.
+/// Built-in visual theme modes for `sonic-desktop` (8 curated themes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemeMode {
     /// Default: layered obsidian workstation + restrained Sonic electric cyan.
@@ -81,10 +81,29 @@ pub enum ThemeMode {
     Light,
     /// Pure black high-contrast theme with 1.5px focus hairlines.
     HighContrast,
+    /// Catppuccin Mocha dark pastel coding theme.
+    CatppuccinMocha,
+    /// Tokyo Night deep indigo coding theme.
+    TokyoNight,
+    /// Nord arctic slate-blue theme.
+    Nord,
+    /// Gruvbox Dark warm retro coding theme.
+    GruvboxDark,
+    /// Solarized Light precision warm-cream daylight theme.
+    SolarizedLight,
 }
 
 impl ThemeMode {
-    pub const ALL: [Self; 3] = [Self::OpenCodeObsidian, Self::Light, Self::HighContrast];
+    pub const ALL: [Self; 8] = [
+        Self::OpenCodeObsidian,
+        Self::Light,
+        Self::HighContrast,
+        Self::CatppuccinMocha,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::GruvboxDark,
+        Self::SolarizedLight,
+    ];
 
     #[must_use]
     pub const fn id(self) -> &'static str {
@@ -92,6 +111,11 @@ impl ThemeMode {
             Self::OpenCodeObsidian => "opencode-obsidian",
             Self::Light => "sonic-light",
             Self::HighContrast => "sonic-high-contrast",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::TokyoNight => "tokyo-night",
+            Self::Nord => "nord",
+            Self::GruvboxDark => "gruvbox-dark",
+            Self::SolarizedLight => "solarized-light",
         }
     }
 
@@ -101,6 +125,11 @@ impl ThemeMode {
             Self::OpenCodeObsidian => "Obsidian",
             Self::Light => "Light",
             Self::HighContrast => "High Contrast",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Nord => "Nord",
+            Self::GruvboxDark => "Gruvbox Dark",
+            Self::SolarizedLight => "Solarized Light",
         }
     }
 
@@ -110,14 +139,24 @@ impl ThemeMode {
             Self::OpenCodeObsidian => "Layered charcoal surfaces with restrained cyan focus",
             Self::Light => "Clean daylight paper canvas with WCAG AA contrast",
             Self::HighContrast => "Pure black surfaces and high-visibility borders",
+            Self::CatppuccinMocha => "Warm deep mocha with soothing sapphire and mauve accents",
+            Self::TokyoNight => "Deep Tokyo indigo with crisp electric blue highlights",
+            Self::Nord => "Arctic polar slate with frost cyan clarity",
+            Self::GruvboxDark => "Warm retro espresso with golden amber accents",
+            Self::SolarizedLight => "Balanced warm solarized parchment for bright rooms",
         }
     }
 
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::OpenCodeObsidian => Self::Light,
-            Self::Light => Self::HighContrast,
+            Self::OpenCodeObsidian => Self::CatppuccinMocha,
+            Self::CatppuccinMocha => Self::TokyoNight,
+            Self::TokyoNight => Self::Nord,
+            Self::Nord => Self::GruvboxDark,
+            Self::GruvboxDark => Self::Light,
+            Self::Light => Self::SolarizedLight,
+            Self::SolarizedLight => Self::HighContrast,
             Self::HighContrast => Self::OpenCodeObsidian,
         }
     }
@@ -345,6 +384,101 @@ impl SonicTokens {
                 diff_add_bg: "#083320".to_owned(),
                 diff_del_bg: "#420B12".to_owned(),
             },
+            ThemeMode::CatppuccinMocha => HexPalette {
+                canvas: "#1E1E2E".to_owned(),
+                sidebar: "#181825".to_owned(),
+                card: "#24273A".to_owned(),
+                hover: "#313244".to_owned(),
+                hairline: "#45475A".to_owned(),
+                text: "#CDD6F4".to_owned(),
+                text_muted: "#A6ADC8".to_owned(),
+                accent: "#89B4FA".to_owned(),
+                deep_blue: "#1E2540".to_owned(),
+                brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
+                success: "#A6E3A1".to_owned(),
+                warning: "#F9E2AF".to_owned(),
+                danger: "#F38BA8".to_owned(),
+                info: "#89DCEB".to_owned(),
+                code_bg: "#11111B".to_owned(),
+                diff_add_bg: "#1B332A".to_owned(),
+                diff_del_bg: "#3A1E29".to_owned(),
+            },
+            ThemeMode::TokyoNight => HexPalette {
+                canvas: "#1A1B26".to_owned(),
+                sidebar: "#16161E".to_owned(),
+                card: "#1F2335".to_owned(),
+                hover: "#292E42".to_owned(),
+                hairline: "#3B4261".to_owned(),
+                text: "#C0CAF5".to_owned(),
+                text_muted: "#9AA5CE".to_owned(),
+                accent: "#7AA2F7".to_owned(),
+                deep_blue: "#1D2644".to_owned(),
+                brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
+                success: "#9ECE6A".to_owned(),
+                warning: "#E0AF68".to_owned(),
+                danger: "#F7768E".to_owned(),
+                info: "#7DCFFF".to_owned(),
+                code_bg: "#13141C".to_owned(),
+                diff_add_bg: "#1D3025".to_owned(),
+                diff_del_bg: "#361C26".to_owned(),
+            },
+            ThemeMode::Nord => HexPalette {
+                canvas: "#2E3440".to_owned(),
+                sidebar: "#272C36".to_owned(),
+                card: "#3B4252".to_owned(),
+                hover: "#434C5E".to_owned(),
+                hairline: "#4C566A".to_owned(),
+                text: "#ECEFF4".to_owned(),
+                text_muted: "#D8DEE9".to_owned(),
+                accent: "#88C0D0".to_owned(),
+                deep_blue: "#2E3D4F".to_owned(),
+                brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
+                success: "#A3BE8C".to_owned(),
+                warning: "#EBCB8B".to_owned(),
+                danger: "#BF616A".to_owned(),
+                info: "#81A1C1".to_owned(),
+                code_bg: "#242933".to_owned(),
+                diff_add_bg: "#2C3E35".to_owned(),
+                diff_del_bg: "#442C32".to_owned(),
+            },
+            ThemeMode::GruvboxDark => HexPalette {
+                canvas: "#282828".to_owned(),
+                sidebar: "#1D2021".to_owned(),
+                card: "#32302F".to_owned(),
+                hover: "#3C3836".to_owned(),
+                hairline: "#504945".to_owned(),
+                text: "#EBDBB2".to_owned(),
+                text_muted: "#BDAE93".to_owned(),
+                accent: "#FABD2F".to_owned(),
+                deep_blue: "#3C3019".to_owned(),
+                brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
+                success: "#B8BB26".to_owned(),
+                warning: "#FE8019".to_owned(),
+                danger: "#FB4934".to_owned(),
+                info: "#83A598".to_owned(),
+                code_bg: "#1D2021".to_owned(),
+                diff_add_bg: "#2D331E".to_owned(),
+                diff_del_bg: "#40211F".to_owned(),
+            },
+            ThemeMode::SolarizedLight => HexPalette {
+                canvas: "#FDF6E3".to_owned(),
+                sidebar: "#EEE8D5".to_owned(),
+                card: "#FFFBF0".to_owned(),
+                hover: "#E6DFCB".to_owned(),
+                hairline: "#D3CBB8".to_owned(),
+                text: "#073642".to_owned(),
+                text_muted: "#586E75".to_owned(),
+                accent: "#268BD2".to_owned(),
+                deep_blue: "#DFECF5".to_owned(),
+                brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
+                success: "#2AA198".to_owned(),
+                warning: "#B58900".to_owned(),
+                danger: "#DC322F".to_owned(),
+                info: "#6C71C4".to_owned(),
+                code_bg: "#F5EEDB".to_owned(),
+                diff_add_bg: "#E3F2E8".to_owned(),
+                diff_del_bg: "#FBE5E3".to_owned(),
+            },
         };
         Self::from_hex(mode, hex)
     }
@@ -369,52 +503,48 @@ impl SonicTokens {
         let diff_add_bg = parse_color(&hex.diff_add_bg, Color::srgb(0x0E241C));
         let diff_del_bg = parse_color(&hex.diff_del_bg, Color::srgb(0x2A1418));
 
-        let is_light = matches!(mode, ThemeMode::Light);
+        let is_light = matches!(mode, ThemeMode::Light | ThemeMode::SolarizedLight);
         let is_hc = matches!(mode, ThemeMode::HighContrast);
         let is_dark = !is_light;
 
-        let frame = if is_light {
+        let frame = if matches!(mode, ThemeMode::SolarizedLight) {
+            Color::srgb(0xE8E1CE)
+        } else if is_light {
             Color::srgb(0xECEFF5)
         } else if is_hc {
             Color::srgb(0x000000)
         } else {
-            Color::srgb(0x07080B)
+            sidebar
         };
         let panel = if is_light {
-            Color::srgb(0xFFFFFF)
+            card
         } else if is_hc {
             Color::srgb(0x000000)
         } else {
-            Color::srgb(0x0B0C10)
+            canvas
         };
         let panel_subtle = if is_light {
-            Color::srgb(0xF3F5F9)
+            sidebar
         } else if is_hc {
             Color::srgb(0x0A0E16)
         } else {
-            Color::srgb(0x14171F)
+            card
         };
         let composer_bg = if is_light {
-            Color::srgb(0xFFFFFF)
+            card
         } else if is_hc {
             Color::srgb(0x0D121C)
         } else {
-            Color::srgb(0x181B24)
+            card
         };
         let surface_active = if is_light {
-            Color::srgb(0xE1E7F2)
+            hover
         } else if is_hc {
             Color::srgb(0x142740)
         } else {
-            Color::srgb(0x222736)
+            hover
         };
-        let border_subtle = if is_light {
-            Color::srgb(0xCFD6E4)
-        } else if is_hc {
-            hairline
-        } else {
-            Color::srgb(0x282D3B)
-        };
+        let border_subtle = hairline;
         let border_strong = if is_light {
             Color::srgb(0xAEB8CB)
         } else if is_hc {
