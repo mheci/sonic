@@ -46,6 +46,8 @@ struct GenerateRequest {
     int max_tokens = 256;
     kernels::SampleParams sampling;
     bool use_mtp = false;
+    bool use_spec_tree = false;   // 16-node Spine+Sibling Tree Verification (1 root + 8 spine + 7 top-2 siblings)
+    bool use_spec_hybrid = false; // O(1) Suffix-Automaton / Prompt-Lookup + MTP fallback (100% lossless!)
     int mtp_draft_tokens = 4;
     bool enable_thinking = false;
     bool reset_kv = true;
@@ -114,6 +116,13 @@ public:
                             double& out_pp_tps,
                             double& out_tg_tps,
                             double& out_mtp_accept);
+
+    // Continuous Batched Multi-Agent Decode benchmark (B = 1..16 independent KV sequences, verifying seq 0 exact parity!)
+    Status benchmark_batched_decode(int batch_size,
+                                    int n_steps,
+                                    double& out_agg_tps,
+                                    double& out_per_seq_tps,
+                                    bool& out_seq0_exact);
 
     Status save_kv_prefix(const std::string& path);
     Status load_kv_prefix(const std::string& path);

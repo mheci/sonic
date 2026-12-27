@@ -180,13 +180,23 @@ void Gemma4Model::destroy_cuda_graph() {
         cudaGraphDestroy(decode_graph_);
         decode_graph_ = nullptr;
     }
-    if (verify_graph_exec_) {
-        cudaGraphExecDestroy(verify_graph_exec_);
-        verify_graph_exec_ = nullptr;
-    }
-    if (verify_graph_) {
-        cudaGraphDestroy(verify_graph_);
-        verify_graph_ = nullptr;
+    for (int m = 0; m <= 16; ++m) {
+        if (verify_graph_execs_[m]) {
+            cudaGraphExecDestroy(verify_graph_execs_[m]);
+            verify_graph_execs_[m] = nullptr;
+        }
+        if (verify_graphs_[m]) {
+            cudaGraphDestroy(verify_graphs_[m]);
+            verify_graphs_[m] = nullptr;
+        }
+        if (batch_graph_execs_[m]) {
+            cudaGraphExecDestroy(batch_graph_execs_[m]);
+            batch_graph_execs_[m] = nullptr;
+        }
+        if (batch_graphs_[m]) {
+            cudaGraphDestroy(batch_graphs_[m]);
+            batch_graphs_[m] = nullptr;
+        }
     }
     if (tail_graph_exec_) {
         cudaGraphExecDestroy(tail_graph_exec_);
@@ -196,7 +206,6 @@ void Gemma4Model::destroy_cuda_graph() {
         cudaGraphDestroy(tail_graph_);
         tail_graph_ = nullptr;
     }
-    verify_graph_m_ = 0;
     graph_kv_ptr_ = nullptr;
 }
 
@@ -213,6 +222,11 @@ void Gemma4Model::unload() {
     w_ple_proj_norm_ = nullptr;
     d_tok_ids_.free();
     d_positions_.free();
+    d_kv_base_pos_.free();
+    d_tree_mask_.free();
+    d_batch_kv_starts_.free();
+    d_batch_kv_slots_.free();
+    d_batch_kv_lens_.free();
     d_hidden_.free();
     d_norm_.free();
     d_q_.free();
@@ -446,6 +460,11 @@ void Gemma4Model::ensure_scratch(int max_tokens, int max_out) {
 
     d_tok_ids_.allocate(M * sizeof(int32_t));
     d_positions_.allocate(M * sizeof(int32_t));
+    d_kv_base_pos_.allocate(sizeof(int32_t));
+    d_tree_mask_.allocate(16 * sizeof(uint32_t));
+    d_batch_kv_starts_.allocate(16 * sizeof(int32_t));
+    d_batch_kv_slots_.allocate(16 * sizeof(int32_t));
+    d_batch_kv_lens_.allocate(16 * sizeof(int32_t));
     d_hidden_.allocate(M * cfg_.n_embd * sizeof(float));
     d_norm_.allocate(M * cfg_.n_embd * sizeof(float));
     d_q_.allocate(M * max_q_dim * sizeof(float));
@@ -786,7 +805,7 @@ void Gemma4Model::run_single_decode_body(PagedKVCache& kv, cudaStream_t stream) 
     }
 }
 
-void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream) {
+void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t stream, bool is_batched_decode) {
     kernels::MatmulWorkspace ws{};
     ws.q8_1_scratch = d_q8_x_.as<kernels::BlockQ8_1>();
     ws.q8_1_scratch_blocks = d_q8_x_.size() / sizeof(kernels::BlockQ8_1);
@@ -842,12 +861,11 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
 
         dispatch_matmul_q8_or_f16(lw.wq, lw.wq->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
                                   d_q_.as<float>(), M, q_dim, cfg_.n_embd, ws, stream);
-        kernels::rms_norm(d_q_.as<float>(),
-                          static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
-                          d_q_.as<float>(), M * cfg_.n_heads, hd, cfg_.rms_eps, 1.0f, stream);
-        kernels::rope_inplace(d_q_.as<float>(), d_positions_.as<int32_t>(),
-                              is_swa ? nullptr : rope_freqs_ptr,
-                              M, cfg_.n_heads, hd, rdim, fbase, true, 0, stream);
+        kernels::rms_norm_rope_inplace(d_q_.as<float>(),
+                                       static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                                       d_positions_.as<int32_t>(),
+                                       is_swa ? nullptr : rope_freqs_ptr,
+                                       M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
 
         if (owns_kv) {
             dispatch_matmul_q8_or_f16(lw.wk, lw.wk->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
@@ -860,22 +878,33 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                                                  static_cast<size_t>(M) * kv_dim * sizeof(float),
                                                  cudaMemcpyDeviceToDevice, stream));
             }
-            kernels::rms_norm(d_k_.as<float>(),
-                              static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
-                              d_k_.as<float>(), M * cfg_.n_kv_heads, hd, cfg_.rms_eps, 1.0f, stream);
+            kernels::rms_norm_rope_inplace(d_k_.as<float>(),
+                                           static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                                           d_positions_.as<int32_t>(),
+                                           is_swa ? nullptr : rope_freqs_ptr,
+                                           M, cfg_.n_kv_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
             kernels::rms_norm(d_v_.as<float>(), nullptr,
                               d_v_.as<float>(), M * cfg_.n_kv_heads, hd, cfg_.rms_eps, 1.0f, stream);
-            kernels::rope_inplace(d_k_.as<float>(), d_positions_.as<int32_t>(),
-                                  is_swa ? nullptr : rope_freqs_ptr,
-                                  M, cfg_.n_kv_heads, hd, rdim, fbase, true, 0, stream);
 
-            kv.append_kv_gpu_pos(il, d_k_.as<float>(), d_v_.as<float>(),
-                                 d_positions_.as<int32_t>(), M, stream);
+            if (is_batched_decode) {
+                kv.append_kv_batched_gpu(il, d_k_.as<float>(), d_v_.as<float>(),
+                                         d_batch_kv_slots_.as<int32_t>(), M, stream);
+            } else {
+                kv.append_kv_gpu_pos(il, d_k_.as<float>(), d_v_.as<float>(),
+                                     d_kv_base_pos_.as<int32_t>(), M, stream);
+            }
         }
 
-        kernels::flash_attention_prefill(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
-                                         0, M, cfg_.n_heads, cfg_.attn_scale, stream,
-                                         nullptr, d_positions_.as<int32_t>());
+        if (is_batched_decode) {
+            kernels::flash_decoding_batched(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
+                                            d_batch_kv_starts_.as<int32_t>(),
+                                            d_batch_kv_lens_.as<int32_t>(),
+                                            M, cfg_.n_heads, cfg_.attn_scale, stream);
+        } else {
+            kernels::flash_attention_prefill(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
+                                             0, M, cfg_.n_heads, cfg_.attn_scale, stream,
+                                             nullptr, d_kv_base_pos_.as<int32_t>(), d_tree_mask_.as<uint32_t>());
+        }
 
         dispatch_matmul_f32_small(lw.wo, lw.wo->gpu_ptr, d_attn_out_.as<float>(), q8, d_f16_x_scratch_.data(),
                                   d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, ws, stream);
@@ -1110,42 +1139,87 @@ Status Gemma4Model::forward(const ForwardRequest& req,
         return Status::Ok();
     }
 
-    // Fast path 2: Multi-token MTP verify / batched decode (M = 2..16, return_all_logits) via CUDA Graph!
-    const bool can_use_verify_graph = (M >= 2 && M <= 16 && req.return_all_logits &&
-                                       req.tokens != nullptr && req.d_raw_embeddings == nullptr &&
-                                       all_compute_on_vram_ && !req.return_embeddings);
-    if (can_use_verify_graph) {
-        std::vector<int32_t> h_pos(M);
-        for (int i = 0; i < M; ++i) h_pos[i] = req.start_pos + i;
-        kv.set_seq_len(req.start_pos + M, stream);
-
+    // Fast path 2: Continuous Batched Multi-Sequence Decode (B = 2..16 independent sequences) via CUDA Graph!
+    if (req.is_batched_decode && M >= 2 && M <= 16 && req.tokens &&
+        req.batch_positions && req.batch_kv_starts && req.batch_kv_lens && all_compute_on_vram_) {
+        int32_t h_slots[16];
+        for (int b = 0; b < M; ++b) {
+            h_slots[b] = req.batch_kv_starts[b] + req.batch_positions[b];
+        }
         SONIC_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_.data(), req.tokens,
                                          static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_positions_.data(), h_pos.data(),
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_positions_.data(), req.batch_positions,
+                                         static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_starts_.data(), req.batch_kv_starts,
+                                         static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_slots_.data(), h_slots,
+                                         static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_batch_kv_lens_.data(), req.batch_kv_lens,
                                          static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
         if (cfg_.n_embd_per_layer > 0 && w_ple_tok_embd_) {
             Status gs = mem_->gather_raw_rows_to_gpu(w_ple_tok_embd_, req.tokens, M, d_ple_raw_.data(), stream);
             if (!gs) return gs;
         }
+        if (graph_kv_ptr_ != &kv) destroy_cuda_graph();
+        if (!batch_graph_execs_[M]) {
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            SONIC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            run_verify_batch_body(kv, M, stream, true);
+            SONIC_CUDA_CHECK(cudaStreamEndCapture(stream, &batch_graphs_[M]));
+            SONIC_CUDA_CHECK(cudaGraphInstantiate(&batch_graph_execs_[M], batch_graphs_[M], nullptr, nullptr, 0));
+            graph_kv_ptr_ = &kv;
+        }
+        SONIC_CUDA_CHECK(cudaGraphLaunch(batch_graph_execs_[M], stream));
+        ++cuda_graph_hits_;
+        out.d_logits = d_logits_.as<float>();
+        out.d_h_nextn = d_h_nextn_.as<float>();
+        out.n_out = M;
+        return Status::Ok();
+    }
 
-        if (graph_kv_ptr_ != &kv || verify_graph_m_ != M) {
-            if (verify_graph_exec_) { cudaGraphExecDestroy(verify_graph_exec_); verify_graph_exec_ = nullptr; }
-            if (verify_graph_) { cudaGraphDestroy(verify_graph_); verify_graph_ = nullptr; }
-            verify_graph_m_ = 0;
+    // Fast path 3: Multi-token Linear & Tree Speculation Verification (M = 2..16) via Cached CUDA Graphs!
+    const bool can_use_verify_graph = (M >= 2 && M <= 16 && req.return_all_logits &&
+                                       req.tokens != nullptr && req.d_raw_embeddings == nullptr &&
+                                       all_compute_on_vram_ && !req.return_embeddings);
+    if (can_use_verify_graph) {
+        int32_t h_pos[16];
+        uint32_t h_mask[16];
+        const int32_t base_pos = req.start_pos;
+        for (int i = 0; i < M; ++i) {
+            h_pos[i]  = req.tree_depths ? (base_pos + req.tree_depths[i]) : (base_pos + i);
+            h_mask[i] = req.tree_masks  ? req.tree_masks[i] : ((1u << (i + 1)) - 1u);
+        }
+        kv.set_seq_len(req.start_pos + M, stream);
+
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_.data(), req.tokens,
+                                         static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_positions_.data(), h_pos,
+                                         static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_kv_base_pos_.data(), &base_pos, sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream));
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_.data(), h_mask,
+                                         static_cast<size_t>(M) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+
+        if (cfg_.n_embd_per_layer > 0 && w_ple_tok_embd_) {
+            Status gs = mem_->gather_raw_rows_to_gpu(w_ple_tok_embd_, req.tokens, M, d_ple_raw_.data(), stream);
+            if (!gs) return gs;
         }
 
-        if (!verify_graph_exec_) {
+        if (graph_kv_ptr_ != &kv) {
+            destroy_cuda_graph();
+        }
+
+        if (!verify_graph_execs_[M]) {
             SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
             SONIC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             run_verify_batch_body(kv, M, stream);
-            SONIC_CUDA_CHECK(cudaStreamEndCapture(stream, &verify_graph_));
-            SONIC_CUDA_CHECK(cudaGraphInstantiate(&verify_graph_exec_, verify_graph_, nullptr, nullptr, 0));
+            SONIC_CUDA_CHECK(cudaStreamEndCapture(stream, &verify_graphs_[M]));
+            SONIC_CUDA_CHECK(cudaGraphInstantiate(&verify_graph_execs_[M], verify_graphs_[M], nullptr, nullptr, 0));
             graph_kv_ptr_ = &kv;
-            verify_graph_m_ = M;
         }
 
-        SONIC_CUDA_CHECK(cudaGraphLaunch(verify_graph_exec_, stream));
+        SONIC_CUDA_CHECK(cudaGraphLaunch(verify_graph_execs_[M], stream));
         ++cuda_graph_hits_;
 
         out.d_logits = d_logits_.as<float>();

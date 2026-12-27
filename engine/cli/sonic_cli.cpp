@@ -48,6 +48,8 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-k") gen_req.mtp_draft_tokens = std::stoi(next());
+        else if (a == "--spec-tree") gen_req.use_spec_tree = true;
+        else if (a == "--spec-hybrid") gen_req.use_spec_hybrid = true;
         else if (a == "--prompt" || a == "-p") user_prompt = next();
         else if (a == "--system") system_prompt = next();
         else if (a == "--image") {

@@ -177,6 +177,23 @@ void matmul_q4_g32_q8_1_m1_softcap(const void* W_qs, const void* W_scales_f16,
                                    const BlockQ8_1* X_q8, float* Y,
                                    int N, int K, float softcap, cudaStream_t stream);
 
+// Ultra-fast L2-pinned Assistant MTP kernels (FP8 row-wise GEMV for any K%16==0 + Fused INT4 Top-2 LM Head!)
+void matmul_fp8_rowwise_m1_anyk(const void* W_fp8, const float* W_scales,
+                                const float* X, float* Y,
+                                int N, int K, cudaStream_t stream);
+void matmul_fp8_rowwise_gate_up_geglu_m1(const void* W_gate_fp8, const float* S_gate,
+                                         const void* W_up_fp8, const float* S_up,
+                                         const float* X, float* Y,
+                                         int N, int K, cudaStream_t stream);
+void quantize_bf16_to_q4_g32(const void* src_bf16, void* dst_qs, void* dst_scales_f16,
+                             int N, int K, cudaStream_t stream);
+void matmul_q4_g32_lm_top2_m1(const void* W_qs, const void* W_scales_f16,
+                              const float* X_f32, int N, int K,
+                              void* d_scratch,
+                              int32_t* d_top1_a, int32_t* d_top1_b,
+                              int32_t* d_top2_out, float* d_margin_out,
+                              cudaStream_t stream);
+
 void matmul_repacked_q4_k_q8_1(const void* W_repacked,
                                const BlockQ8_1* X_q8,
                                void* Y_out,
@@ -410,7 +427,8 @@ void flash_attention_prefill(const float* Q,        // [n_tokens, n_q_heads, hea
                              float attn_scale,
                              cudaStream_t stream,
                              const MatmulWorkspace* ws = nullptr,
-                             const int32_t* d_start_pos = nullptr);
+                             const int32_t* d_start_pos = nullptr,
+                             const uint32_t* d_tree_mask = nullptr);
 
 // Split-KV FlashDecoding for single-token decode (CUDA Graph compatible — reads *d_seq_len on GPU!)
 // `split_scratch`: device float buffer of size >= n_q_heads * 8 * (head_dim + 2)
@@ -423,6 +441,18 @@ void flash_decoding_step(const float* Q,            // [1, n_q_heads, head_dim]
                          int n_q_heads,
                          float attn_scale,
                          cudaStream_t stream);
+
+// Batched multi-sequence Paged FlashDecoding (B = 1..16 independent sequences, CUDA Graph compatible!)
+void flash_decoding_batched(const float* Q,         // [B, n_q_heads, head_dim]
+                            const PagedKVCache& kv,
+                            int layer,
+                            float* O,               // [B, n_q_heads, head_dim]
+                            const int32_t* d_kv_starts,
+                            const int32_t* d_kv_lens,
+                            int batch_size,
+                            int n_q_heads,
+                            float attn_scale,
+                            cudaStream_t stream);
 
 // GPU Sampling (Greedy argmax or Temperature + Top-K + Top-P + Min-P)
 struct SampleParams {

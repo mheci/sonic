@@ -414,6 +414,120 @@ int main(int argc, char** argv) {
                     report["mtp_coding_tok_per_s"] = g2.decode_tok_per_sec;
                     report["mtp_coding_acceptance_rate"] = g2.mtp_acceptance_rate;
                 }
+
+                // Deep Linear MTP K=8 (L2-pinned FP8 4L assistant + 37.7 MB Q4_G32 LM head!)
+                {
+                    sonic::GenerateRequest r8 = r1;
+                    r8.mtp_draft_tokens = 8;
+                    sonic::GenerateRequest w8 = r8; w8.max_tokens = 16; sonic::GenerateResult wg;
+                    engine.generate(w8, wg);
+                    sonic::GenerateResult g8;
+                    if (engine.generate(r8, g8)) {
+                        std::printf("MTP (K=8, reasoning): %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step\n",
+                                    g8.decode_tok_per_sec, g8.mtp_acceptance_rate * 100.0, g8.mtp_speedup);
+                        report["mtp_k8_reasoning_tok_per_s"] = g8.decode_tok_per_sec;
+                    }
+                    sonic::GenerateRequest r8c = r2;
+                    r8c.mtp_draft_tokens = 8;
+                    sonic::GenerateResult g8c;
+                    if (engine.generate(r8c, g8c)) {
+                        std::printf("MTP (K=8, coding):    %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step\n",
+                                    g8c.decode_tok_per_sec, g8c.mtp_acceptance_rate * 100.0, g8c.mtp_speedup);
+                        report["mtp_k8_coding_tok_per_s"] = g8c.decode_tok_per_sec;
+                    }
+                }
+
+                // 16-Node Spine+Sibling Tree Speculation (1 root + 8 spine + 7 top-2 siblings in ONE M=16 pass!)
+                {
+                    sonic::GenerateRequest rt = r1;
+                    rt.use_spec_tree = true;
+                    sonic::GenerateRequest wt = rt; wt.max_tokens = 16; sonic::GenerateResult wg;
+                    engine.generate(wt, wg);
+                    sonic::GenerateResult gt;
+                    if (engine.generate(rt, gt)) {
+                        std::printf("MTP-Tree (M=16, reasoning): %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step | exact=%s\n",
+                                    gt.decode_tok_per_sec, gt.mtp_acceptance_rate * 100.0, gt.mtp_speedup,
+                                    (gt.text == g1.text) ? "YES" : "NO");
+                        report["mtp_tree_reasoning_tok_per_s"] = gt.decode_tok_per_sec;
+                    }
+                    sonic::GenerateRequest rtc = r2;
+                    rtc.use_spec_tree = true;
+                    sonic::GenerateResult gtc;
+                    if (engine.generate(rtc, gtc)) {
+                        std::printf("MTP-Tree (M=16, coding):    %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step | exact=%s\n",
+                                    gtc.decode_tok_per_sec, gtc.mtp_acceptance_rate * 100.0, gtc.mtp_speedup,
+                                    (gtc.text == g2.text) ? "YES" : "NO");
+                        report["mtp_tree_coding_tok_per_s"] = gtc.decode_tok_per_sec;
+                    }
+                }
+
+                // Lossless Hybrid Suffix-Automaton + MTP-Tree across realistic agent workloads!
+                {
+                    auto run_hybrid_case = [&](const char* label, const char* key, const std::string& prompt, int max_tok) {
+                        sonic::GenerateRequest req_ref;
+                        req_ref.messages = {{"user", prompt}};
+                        req_ref.max_tokens = max_tok;
+                        req_ref.sampling.temperature = 0.0f;
+                        req_ref.reset_kv = true;
+                        sonic::GenerateResult res_ref;
+                        engine.generate(req_ref, res_ref);
+
+                        sonic::GenerateRequest req_hyb = req_ref;
+                        req_hyb.use_mtp = true;
+                        req_hyb.use_spec_tree = true;
+                        req_hyb.use_spec_hybrid = true;
+                        sonic::GenerateResult res_hyb;
+                        if (engine.generate(req_hyb, res_hyb)) {
+                            std::printf("Hybrid Suffix+Tree (%-11s): %.2f tok/s | avg=%.2f tok/step | exact=%s\n",
+                                        label, res_hyb.decode_tok_per_sec, res_hyb.mtp_speedup,
+                                        (res_hyb.text == res_ref.text) ? "YES" : "NO");
+                            report[key] = res_hyb.decode_tok_per_sec;
+                        }
+                    };
+                    run_hybrid_case("code-edit", "hybrid_code_edit_tok_per_s",
+                        "Refactor the following C++20 struct so `resize` returns `bool` instead of `void` "
+                        "and checks `new_cap <= max_cap`, keeping all other comments, names, and methods verbatim:\n"
+                        "```cpp\n"
+                        "struct RingBuffer {\n"
+                        "    std::vector<uint8_t> data;\n"
+                        "    size_t head = 0;\n"
+                        "    size_t tail = 0;\n"
+                        "    size_t max_cap = 65536;\n"
+                        "    // Reset read and write cursors without freeing memory\n"
+                        "    void clear() { head = 0; tail = 0; }\n"
+                        "    // Resize backing storage to new_cap bytes\n"
+                        "    void resize(size_t new_cap) { data.resize(new_cap); clear(); }\n"
+                        "    // Return current byte capacity\n"
+                        "    size_t capacity() const { return data.size(); }\n"
+                        "};\n"
+                        "```", 200);
+                    run_hybrid_case("json-schema", "hybrid_json_tok_per_s",
+                        "Convert these 4 service entries into a compact JSON array preserving every field name and value verbatim:\n"
+                        "1. name=sonic-engine, port=11434, tier=GPU_RAM_NVME, status=healthy, kv_dtype=FP8_E4M3\n"
+                        "2. name=sonic-daemon, port=11435, tier=GPU_RAM, status=healthy, kv_dtype=F16\n"
+                        "3. name=sonic-studio, port=11436, tier=GPU_ONLY, status=healthy, kv_dtype=F16\n"
+                        "4. name=sonic-worker, port=11437, tier=GPU_RAM_NVME, status=healthy, kv_dtype=FP8_E4M3", 200);
+                    run_hybrid_case("long-summ", "hybrid_summary_tok_per_s",
+                        "Summarize the following technical release notes into 4 concise bullet points reusing exact component names and metrics:\n"
+                        "- Sonic Engine v2 introduces load-time repacked SuperTileQ4K and SuperTileQ6K Tensor Core layouts on NVIDIA sm_89 Ada Lovelace GPUs, eliminating intermediate FP16 dequantization scratch buffers during batched verification and continuous batching.\n"
+                        "- Native sm_89 FP8_E4M3 cublasLtMatmul prefill with dynamic per-tensor scaling and fused GeGLU-to-FP8 kernels accelerates 512-token and 2048-token prompt ingestion beyond 6,900 tok/s while preserving 100% lossless greedy parity on short prompts.\n"
+                        "- The 4-layer gemma4-assistant MTP drafter is quantized into a 10.9 MiB contiguous FP8 pool pinned inside Ada's 24 MiB L2 cache paired with a 37.7 MiB Group-32 INT4 fused Top-2 LM head, enabling 16-node confidence-targeted tree verification and lossless O(1) suffix-lookup hybrid speculation.\n"
+                        "- Continuous batched multi-agent decode supports up to 16 independent paged KV sequences concurrently inside a single CUDA Graph for parallel agent worktrees.", 160);
+                }
+            }
+        }
+
+        // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16 independent KV sequences!)
+        if (!quick) {
+            std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16) ---\n");
+            for (int bs : {1, 4, 8, 16}) {
+                double agg = 0.0, per_seq = 0.0;
+                bool exact = false;
+                if (engine.benchmark_batched_decode(bs, 64, agg, per_seq, exact)) {
+                    std::printf("Batched Multi-Agent (B=%2d, 64 steps): %6.2f agg tok/s (%5.2f tok/s/seq) | seq0_exact=%s\n",
+                                bs, agg, per_seq, exact ? "YES" : "NO");
+                    report[std::string("batch_") + std::to_string(bs) + "_agg_tok_per_s"] = agg;
+                }
             }
         }
 
