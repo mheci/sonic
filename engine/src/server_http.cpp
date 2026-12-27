@@ -40,40 +40,31 @@ void configure_client_socket(socket_t s) {
 }
 
 void append_json_escaped(std::string& out, std::string_view s) {
-    out.push_back('"');
-    const char* data = s.data();
-    size_t i = 0;
-    const size_t n = s.size();
-    while (i < n) {
-        size_t start = i;
-        while (i < n) {
-            const unsigned char c = static_cast<unsigned char>(data[i]);
-            if (c == '"' || c == '\\' || c < 0x20) break;
-            ++i;
-        }
-        if (i > start) {
-            out.append(data + start, i - start);
-        }
-        if (i < n) {
-            const unsigned char c = static_cast<unsigned char>(data[i++]);
-            switch (c) {
-                case '"':  out.append("\\\"", 2); break;
-                case '\\': out.append("\\\\", 2); break;
-                case '\b': out.append("\\b", 2);  break;
-                case '\f': out.append("\\f", 2);  break;
-                case '\n': out.append("\\n", 2);  break;
-                case '\r': out.append("\\r", 2);  break;
-                case '\t': out.append("\\t", 2);  break;
-                default: {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out.append(buf, 6);
-                    break;
-                }
-            }
-        }
+    json::detail::escape_string_into(s, out);
+}
+
+struct HttpSpecDefaults {
+    std::atomic<bool> use_mtp{true};
+    std::atomic<bool> use_spec_tree{true};
+    std::atomic<bool> use_spec_hybrid{true};
+};
+
+HttpSpecDefaults& http_spec_defaults() {
+    static HttpSpecDefaults d;
+    return d;
+}
+
+void apply_spec_defaults(const json::Value& j, bool mtp_avail, GenerateRequest& greq) {
+    const auto& sdef = http_spec_defaults();
+    const bool def_mtp = mtp_avail && sdef.use_mtp.load(std::memory_order_relaxed);
+    greq.use_mtp = j.contains("use_mtp") ? j.at("use_mtp").as_bool(def_mtp) : def_mtp;
+    const bool def_tree = greq.use_mtp && sdef.use_spec_tree.load(std::memory_order_relaxed);
+    greq.use_spec_tree = j.contains("use_spec_tree") ? j.at("use_spec_tree").as_bool(def_tree) : def_tree;
+    const bool def_hybrid = greq.use_mtp && sdef.use_spec_hybrid.load(std::memory_order_relaxed);
+    greq.use_spec_hybrid = j.contains("use_spec_hybrid") ? j.at("use_spec_hybrid").as_bool(def_hybrid) : def_hybrid;
+    if (j.contains("mtp_draft_tokens")) {
+        greq.mtp_draft_tokens = static_cast<int>(j.at("mtp_draft_tokens").as_i64(4));
     }
-    out.push_back('"');
 }
 
 bool send_all(socket_t s, const char* data, size_t len) {
@@ -105,6 +96,15 @@ void send_json_response(socket_t s, int code, const char* status_text, const std
     msg.append("\r\nConnection: close\r\n\r\n");
     msg.append(body);
     send_all(s, msg.data(), msg.size());
+}
+
+void send_json_error(socket_t s, int code, const char* status_text, std::string_view err) {
+    std::string body;
+    body.reserve(err.size() + 16);
+    body.append("{\"error\":");
+    append_json_escaped(body, err);
+    body.push_back('}');
+    send_json_response(s, code, status_text, body);
 }
 
 void send_sse_headers(socket_t s) {
@@ -196,6 +196,13 @@ void parse_openai_messages(const json::Value& msgs, GenerateRequest& greq) {
 }
 
 } // namespace
+
+void set_http_spec_defaults(bool use_mtp, bool use_spec_tree, bool use_spec_hybrid) {
+    auto& d = http_spec_defaults();
+    d.use_mtp.store(use_mtp, std::memory_order_relaxed);
+    d.use_spec_tree.store(use_spec_tree, std::memory_order_relaxed);
+    d.use_spec_hybrid.store(use_spec_hybrid, std::memory_order_relaxed);
+}
 
 HttpServer::HttpServer(SonicEngine& engine) : engine_(engine) {}
 
@@ -372,7 +379,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             r["message"] = st.message;
             send_json_response(s, st.ok ? 200 : 400, st.ok ? "OK" : "Bad Request", r.dump());
         } catch (const std::exception& e) {
-            send_json_response(s, 400, "Bad Request", std::string("{\"error\":\"") + e.what() + "\"}");
+            send_json_error(s, 400, "Bad Request", e.what());
         }
         close_sock(s);
         return;
@@ -395,7 +402,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             r["message"] = st.message;
             send_json_response(s, st.ok ? 200 : 500, st.ok ? "OK" : "Internal Server Error", r.dump());
         } catch (const std::exception& e) {
-            send_json_response(s, 400, "Bad Request", std::string("{\"error\":\"") + e.what() + "\"}");
+            send_json_error(s, 400, "Bad Request", e.what());
         }
         close_sock(s);
         return;
@@ -423,7 +430,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             r["mtp_acceptance_rate"] = acc;
             send_json_response(s, st.ok ? 200 : 500, st.ok ? "OK" : "Error", r.dump());
         } catch (const std::exception& e) {
-            send_json_response(s, 400, "Bad Request", std::string("{\"error\":\"") + e.what() + "\"}");
+            send_json_error(s, 400, "Bad Request", e.what());
         }
         close_sock(s);
         return;
@@ -454,7 +461,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 send_json_response(s, 200, "OK", resp.dump());
             }
         } catch (const std::exception& e) {
-            send_json_response(s, 400, "Bad Request", std::string("{\"error\":\"") + e.what() + "\"}");
+            send_json_error(s, 400, "Bad Request", e.what());
         }
         close_sock(s);
         return;
@@ -471,7 +478,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             greq.sampling.temperature = static_cast<float>(j.at("temperature").as_double(0.7));
             greq.sampling.top_p = static_cast<float>(j.at("top_p").as_double(0.95));
             greq.sampling.top_k = static_cast<int>(j.at("top_k").as_i64(64));
-            greq.use_mtp = j.at("use_mtp").as_bool(engine_.mtp().is_loaded());
+            apply_spec_defaults(j, engine_.mtp().is_loaded(), greq);
             const bool stream = j.at("stream").as_bool(false);
             const std::string model_id = engine_.is_loaded() ? engine_.model_config().model_name : "sonic";
 
@@ -502,7 +509,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 GenerateResult gres;
                 Status st = engine_.generate(greq, gres);
                 if (!st) {
-                    send_json_response(s, 500, "Error", std::string("{\"error\":\"") + st.message + "\"}");
+                    send_json_error(s, 500, "Error", st.message);
                 } else {
                     json::Value msg = json::Value::object();
                     msg["role"] = "assistant";
@@ -527,7 +534,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 }
             }
         } catch (const std::exception& e) {
-            send_json_response(s, 400, "Bad Request", std::string("{\"error\":\"") + e.what() + "\"}");
+            send_json_error(s, 400, "Bad Request", e.what());
         }
         close_sock(s);
         return;
@@ -545,6 +552,9 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             if (j.contains("tools")) greq.tools_json = j.at("tools").dump();
             greq.max_tokens = static_cast<int>(j.at("max_tokens").as_i64(512));
             greq.sampling.temperature = static_cast<float>(j.at("temperature").as_double(0.7));
+            greq.sampling.top_p = static_cast<float>(j.at("top_p").as_double(0.95));
+            greq.sampling.top_k = static_cast<int>(j.at("top_k").as_i64(64));
+            apply_spec_defaults(j, engine_.mtp().is_loaded(), greq);
             const bool stream = j.at("stream").as_bool(false);
             const std::string model_id = engine_.is_loaded() ? engine_.model_config().model_name : "sonic";
 
@@ -569,7 +579,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 GenerateResult gres;
                 Status st = engine_.generate(greq, gres);
                 if (!st) {
-                    send_json_response(s, 500, "Error", std::string("{\"error\":\"") + st.message + "\"}");
+                    send_json_error(s, 500, "Error", st.message);
                 } else {
                     json::Value blk = json::Value::object();
                     blk["type"] = "text";
@@ -591,7 +601,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 }
             }
         } catch (const std::exception& e) {
-            send_json_response(s, 400, "Bad Request", std::string("{\"error\":\"") + e.what() + "\"}");
+            send_json_error(s, 400, "Bad Request", e.what());
         }
         close_sock(s);
         return;
