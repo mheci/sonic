@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a defect in Sonic CLI, daemon, sandbox, WinUI 3, Linux Rune, or CUDA engine
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities (sandbox escapes, secret leaks), please use **GitHub Security Advisories** instead of a public issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Windows 11 Desktop (SonicStudio.WinUI)
+        - Linux Desktop (sonic-linux / Rune)
+        - Rust Core / Agent / Skills (sonic-agent / sonic-agentd)
+        - Built-in LSP / Checkers (sonic-lsp / sonic-checkers)
+        - Per-Session Sandbox (sonic-sandbox)
+        - CLI (sonic)
+        - CUDA Engine (engine / sonic-server)
+        - Packaging / Installer (MSIX / MSI / deb / rpm / Nix)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Debian Stable
+        - Fedora Stable
+        - NixOS
+        - Other Linux
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sonic Version
+      placeholder: "e.g. v0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior versus expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch Sonic with ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / `sonic doctor --json` Output
+      description: Redact any private hostnames or tokens before pasting.
+      render: shell

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="Sonic Logo (Dark Theme)">
+  <defs>
+    <linearGradient id="dark-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0E2240"/>
+      <stop offset="100%" stop-color="#07101E"/>
+    </linearGradient>
+    <linearGradient id="dark-cyan" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#66EAFF"/>
+      <stop offset="50%" stop-color="#00D4FF"/>
+      <stop offset="100%" stop-color="#0088CC"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="640" height="160" rx="16" fill="#0B0F17"/>
+  <!-- Mark -->
+  <g transform="translate(24, 20) scale(0.234375)">
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#dark-bg)" stroke="#1E3A5F" stroke-width="8"/>
+    <rect x="86" y="150" width="76" height="20" rx="10" fill="#00D4FF" fill-opacity="0.45"/>
+    <rect x="64" y="246" width="98" height="20" rx="10" fill="#00D4FF" fill-opacity="0.72"/>
+    <rect x="98" y="342" width="64" height="20" rx="10" fill="#00D4FF" fill-opacity="0.45"/>
+    <path d="M 392 132 H 236 C 186 132 166 164 166 196 C 166 232 192 254 242 256 L 306 258 C 352 260 378 282 378 320 C 378 358 348 384 298 384 H 136" fill="none" stroke="url(#dark-cyan)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="394" cy="132" r="14" fill="#E6FBFF"/>
+  </g>
+  <!-- Wordmark -->
+  <text x="172" y="102" font-family="'Segoe UI Variable', 'Inter', system-ui, sans-serif" font-size="72" font-weight="700" letter-spacing="10" fill="#F0F6FC">SONIC</text>
+  <rect x="174" y="118" width="124" height="4" rx="2" fill="#00D4FF"/>
+</svg>
