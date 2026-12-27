@@ -43,7 +43,8 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 load_opts.mtp_path = argv[++i];
             } else {
-                load_opts.auto_discover_companions = true;
+                // Only auto-discover MTP companion (don't waste 1 GB VRAM on mmproj unless --image/--audio!)
+                load_opts.mtp_path = "AUTO";
             }
         }
         else if (a == "--mtp-k") gen_req.mtp_draft_tokens = std::stoi(next());

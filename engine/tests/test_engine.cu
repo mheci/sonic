@@ -175,22 +175,26 @@ void test_safetensors_parser() {
 }
 
 void test_quant_q4k_q6k_gemv() {
-    std::printf("[TEST] Q4_K & Q6_K dequant and GEMV vs FP32 reference...\n");
-    constexpr int N = 16;
+    std::printf("[TEST] Q4_K & Q6_K dequant, DP4A GEMV, and sm_89 INT8 TC MMQ vs FP32 reference...\n");
+    constexpr int N = 72;  // Non-multiple of 64 to test tile boundary clipping too!
     constexpr int K = 512; // 2 super-blocks per row
-    constexpr int M = 3;
+    constexpr int M_MAX = 70; // Tests M=1 (DP4A), M=5 (MMQ m8), and M=70 (MMQ 64x64 prefill)!
 
     std::mt19937 rng(12345);
     std::uniform_int_distribution<int> byte_dist(0, 255);
     std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
 
-    std::vector<float> h_x(M * K);
+    std::vector<float> h_x(M_MAX * K);
     for (float& v : h_x) v = x_dist(rng);
 
-    sonic::CudaBuffer d_x(M * K * sizeof(float));
-    SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), M * K * sizeof(float), cudaMemcpyHostToDevice));
-    sonic::CudaBuffer d_y(M * N * sizeof(float));
-    sonic::kernels::MatmulWorkspace ws{};
+    sonic::CudaBuffer d_x(M_MAX * K * sizeof(float));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), M_MAX * K * sizeof(float), cudaMemcpyHostToDevice));
+    sonic::CudaBuffer d_y(M_MAX * N * sizeof(float));
+    sonic::CudaBuffer d_q8(M_MAX * (K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+    sonic::kernels::MatmulWorkspace ws_fp32{};
+    sonic::kernels::MatmulWorkspace ws_dp4a{};
+    ws_dp4a.q8_1_scratch = d_q8.as<sonic::kernels::BlockQ8_1>();
+    ws_dp4a.q8_1_scratch_blocks = M_MAX * (K / 32);
 
     // --- Q4_K ---
     {
@@ -212,22 +216,46 @@ void test_quant_q4k_q6k_gemv() {
         sonic::CudaBuffer d_w(h_w.size());
         SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
 
-        for (int test_m : {1, M}) {
-            sonic::kernels::matmul(d_w.data(), sonic::DType::Q4_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws, nullptr);
-            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        for (int test_m : {1, 5, M_MAX}) {
+            // Exact FP32 GEMV check (for M <= 5)
+            if (test_m <= 5) {
+                sonic::kernels::matmul(d_w.data(), sonic::DType::Q4_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws_fp32, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(test_m * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                float max_err = 0.0f;
+                for (int m = 0; m < test_m; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                        max_err = std::max(max_err, static_cast<float>(std::fabs(h_y[m * N + r] - ref)));
+                    }
+                }
+                EXPECT_NEAR(max_err, 0.0f, 1e-3, "Q4_K FP32 GEMV max error vs FP32 reference");
+            }
 
+            // DP4A / INT8 TC MMQ check (relative error < 0.6%)
+            sonic::kernels::matmul(d_w.data(), sonic::DType::Q4_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws_dp4a, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
             std::vector<float> h_y(test_m * N);
             SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
-
-            float max_err = 0.0f;
+            float dp4a_rel = 0.0f;
+            double max_mag = 1.0;
             for (int m = 0; m < test_m; ++m) {
                 for (int r = 0; r < N; ++r) {
                     double ref = 0.0;
                     for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
-                    max_err = std::max(max_err, static_cast<float>(std::fabs(h_y[m * N + r] - ref)));
+                    max_mag = std::max(max_mag, std::fabs(ref));
                 }
             }
-            EXPECT_NEAR(max_err, 0.0f, 1e-3, "Q4_K GEMV max error vs FP32 reference");
+            for (int m = 0; m < test_m; ++m) {
+                for (int r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                    dp4a_rel = std::max(dp4a_rel, static_cast<float>(std::fabs(h_y[m * N + r] - ref) / max_mag));
+                }
+            }
+            EXPECT_NEAR(dp4a_rel, 0.0f, 0.006, "Q4_K INT8 TC MMQ/DP4A relative error");
         }
     }
 
@@ -249,22 +277,44 @@ void test_quant_q4k_q6k_gemv() {
         sonic::CudaBuffer d_w(h_w.size());
         SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
 
-        for (int test_m : {1, M}) {
-            sonic::kernels::matmul(d_w.data(), sonic::DType::Q6_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws, nullptr);
-            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        for (int test_m : {1, 5, M_MAX}) {
+            if (test_m <= 5) {
+                sonic::kernels::matmul(d_w.data(), sonic::DType::Q6_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws_fp32, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(test_m * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                float max_err = 0.0f;
+                for (int m = 0; m < test_m; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                        max_err = std::max(max_err, static_cast<float>(std::fabs(h_y[m * N + r] - ref)));
+                    }
+                }
+                EXPECT_NEAR(max_err, 0.0f, 1e-3, "Q6_K FP32 GEMV max error vs FP32 reference");
+            }
 
+            sonic::kernels::matmul(d_w.data(), sonic::DType::Q6_K, d_x.as<float>(), d_y.as<float>(), test_m, N, K, ws_dp4a, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
             std::vector<float> h_y(test_m * N);
             SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
-
-            float max_err = 0.0f;
+            float dp4a_rel = 0.0f;
+            double max_mag = 1.0;
             for (int m = 0; m < test_m; ++m) {
                 for (int r = 0; r < N; ++r) {
                     double ref = 0.0;
                     for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
-                    max_err = std::max(max_err, static_cast<float>(std::fabs(h_y[m * N + r] - ref)));
+                    max_mag = std::max(max_mag, std::fabs(ref));
                 }
             }
-            EXPECT_NEAR(max_err, 0.0f, 1e-3, "Q6_K GEMV max error vs FP32 reference");
+            for (int m = 0; m < test_m; ++m) {
+                for (int r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                    dp4a_rel = std::max(dp4a_rel, static_cast<float>(std::fabs(h_y[m * N + r] - ref) / max_mag));
+                }
+            }
+            EXPECT_NEAR(dp4a_rel, 0.0f, 0.006, "Q6_K INT8 TC MMQ/DP4A relative error");
         }
     }
 }

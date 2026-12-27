@@ -85,6 +85,9 @@ private:
 
     CudaBuffer w_tok_embd_;
     DType w_tok_embd_dt_ = DType::BF16;
+    CudaBuffer w_tok_embd_fp8_;
+    CudaBuffer w_tok_embd_fp8_scales_;
+    bool use_fp8_lm_head_ = false;
     CudaBuffer w_output_norm_;
     CudaBuffer w_rope_freqs_;
     CudaBuffer w_pre_proj_;
@@ -93,9 +96,11 @@ private:
     DType w_post_proj_dt_ = DType::BF16;
     std::vector<LayerWeights> layers_;
 
-    // Scratch buffers for recurrent single-step drafting
+    // Scratch buffers for zero-sync CUDA Graph recurrent drafting
     CudaBuffer d_tok_id_;
     CudaBuffer d_pos_;
+    CudaBuffer d_kv_pos_;
+    CudaBuffer d_draft_out_;  // [max_draft] int32_t on GPU
     CudaBuffer d_x_target_;   // [2560]
     CudaBuffer d_h_state_;    // [2560]
     CudaBuffer d_xh_;         // [5120]
@@ -107,7 +112,20 @@ private:
     CudaBuffer d_ffn_gate_;   // [2048]
     CudaBuffer d_ffn_up_;     // [2048]
     CudaBuffer d_logits_;     // [262144]
+    CudaBuffer d_split_kv_;   // [n_heads * 8 * (max_hd + 2)]
     CudaBuffer d_argmax_scratch_;
+
+    void destroy_draft_graph();
+    void run_draft_steps_body(const ManagedTensor* target_tok_embd,
+                              const PagedKVCache& target_kv,
+                              int n_draft,
+                              cudaStream_t stream);
+
+    cudaGraph_t draft_graph_ = nullptr;
+    cudaGraphExec_t draft_graph_exec_ = nullptr;
+    const PagedKVCache* graph_kv_ptr_ = nullptr;
+    const void* graph_target_embd_ptr_ = nullptr;
+    int graph_n_draft_ = 0;
 
     uint64_t total_drafted_ = 0;
     uint64_t total_accepted_ = 0;

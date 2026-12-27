@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sonic {
@@ -83,6 +84,9 @@ private:
     CublasHandle cublas_;
     CudaBuffer f16_w_scratch_;
     CudaBuffer f16_x_scratch_;
+    PinnedBuffer host_stage_;
+    std::unordered_map<std::string, CudaBuffer> gpu_cache_;
+    bool cache_on_gpu_ = false;
 
     bool has_vision_ = false;
     bool has_audio_ = false;

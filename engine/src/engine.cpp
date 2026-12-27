@@ -62,17 +62,21 @@ Status SonicEngine::load(const LoadOptions& opts) {
 
     const bool is_gguf = fs::is_regular_file(mp, ec) && mp.extension() == ".gguf";
 
-    // Auto-discover sibling mmproj and mtp GGUFs if requested
-    if (opts_.auto_discover_companions) {
+    // Auto-discover sibling mmproj and/or mtp GGUFs when requested
+    if (opts_.auto_discover_companions || opts_.mtp_path == "AUTO" || opts_.mmproj_path == "AUTO") {
         fs::path dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
+        const bool want_mm = opts_.auto_discover_companions || (opts_.mmproj_path == "AUTO");
+        const bool want_mtp = opts_.auto_discover_companions || (opts_.mtp_path == "AUTO");
+        if (opts_.mtp_path == "AUTO") opts_.mtp_path.clear();
+        if (opts_.mmproj_path == "AUTO") opts_.mmproj_path.clear();
         if (fs::exists(dir, ec)) {
             for (const auto& e : fs::directory_iterator(dir, ec)) {
                 if (!e.is_regular_file() || e.path().extension() != ".gguf") continue;
                 const std::string fn = e.path().filename().string();
-                if (opts_.mmproj_path.empty() && fn.find("mmproj") != std::string::npos) {
+                if (want_mm && opts_.mmproj_path.empty() && fn.find("mmproj") != std::string::npos) {
                     opts_.mmproj_path = e.path().string();
                 }
-                if (opts_.mtp_path.empty() && fn.find("mtp") != std::string::npos) {
+                if (want_mtp && opts_.mtp_path.empty() && fn.find("mtp") != std::string::npos) {
                     opts_.mtp_path = e.path().string();
                 }
             }
@@ -184,7 +188,7 @@ Status SonicEngine::prefill_prompt_with_multimodal(
         }
 
         const int total = static_cast<int>(prompt_tokens.size());
-        constexpr int CHUNK = 512;
+        constexpr int CHUNK = 1024;
         for (int off = start_pos; off < total; off += CHUNK) {
             const int n = std::min(CHUNK, total - off);
             ForwardRequest req;
@@ -192,6 +196,7 @@ Status SonicEngine::prefill_prompt_with_multimodal(
             req.n_tokens = n;
             req.start_pos = off;
             req.return_all_logits = false;
+            req.skip_logits = (off + n < total);
             Status st = model_->forward(req, kv_, compute_stream_.get(), out_fwd);
             if (!st) return st;
         }
@@ -391,9 +396,8 @@ Status SonicEngine::generate(const GenerateRequest& req,
             cur_pos + req.mtp_draft_tokens + 2 < kv_.config().max_context &&
             static_cast<int>(out.generated_tokens.size()) + 1 < req.max_tokens) {
 
-            // Step A: Draft K candidate tokens using 4-layer shared-KV Gemma 4 Assistant
-            const int K = std::min(req.mtp_draft_tokens,
-                                   req.max_tokens - static_cast<int>(out.generated_tokens.size()));
+            // Step A: Always draft fixed K = req.mtp_draft_tokens so draft & verify CUDA Graphs never recapture!
+            const int K = req.mtp_draft_tokens;
             std::vector<int32_t> draft_toks;
             Status dst = mtp_.draft_tokens(model_->token_embd_tensor(), next_tok,
                                            fwd.d_h_nextn, kv_, cur_pos, K,
@@ -428,14 +432,28 @@ Status SonicEngine::generate(const GenerateRequest& req,
             st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
             if (!st) break;
 
-            // Step C: Verify each draft token against target logits
+            // Step C: Verify each draft token against target logits (single batched GPU argmax when greedy!)
             int n_accepted = 0;
             int32_t bonus_tok = 0;
+            const bool greedy_verify = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
+            std::vector<int32_t> target_preds(verify_batch.size(), 0);
+            if (greedy_verify) {
+                int32_t* d_ids = reinterpret_cast<int32_t*>(
+                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
+                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
+                                                 verify_batch.size() * sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+            }
             for (int j = 0; j < static_cast<int>(draft_toks.size()); ++j) {
-                const float* lj = fwd.d_logits + static_cast<size_t>(j) * vocab_size;
-                int32_t target_tok = kernels::sample_token_gpu(
-                    lj, vocab_size, req.sampling, recent,
-                    d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                int32_t target_tok = greedy_verify
+                    ? target_preds[j]
+                    : kernels::sample_token_gpu(
+                          fwd.d_logits + static_cast<size_t>(j) * vocab_size,
+                          vocab_size, req.sampling, recent,
+                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
                 if (target_tok == draft_toks[j]) {
                     ++n_accepted;
                     keep_going = emit_token(target_tok);
@@ -446,11 +464,13 @@ Status SonicEngine::generate(const GenerateRequest& req,
                 }
             }
             if (keep_going && n_accepted == static_cast<int>(draft_toks.size())) {
-                // All K drafts accepted! Sample bonus token from position K
-                const float* l_last = fwd.d_logits + static_cast<size_t>(draft_toks.size()) * vocab_size;
-                bonus_tok = kernels::sample_token_gpu(
-                    l_last, vocab_size, req.sampling, recent,
-                    d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                // All K drafts accepted! Take bonus token from position K
+                bonus_tok = greedy_verify
+                    ? target_preds[draft_toks.size()]
+                    : kernels::sample_token_gpu(
+                          fwd.d_logits + static_cast<size_t>(draft_toks.size()) * vocab_size,
+                          vocab_size, req.sampling, recent,
+                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
             }
 
             mtp_.record_verification(static_cast<int>(draft_toks.size()), n_accepted);
@@ -580,16 +600,28 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
     kv_.clear();
     ForwardResult fwd{};
 
-    // Measure prefill
+    // Measure prefill (warmup ensures scratch + cuBLAS heuristics are hot, matching llama-bench)
     if (n_prompt > 0) {
+        constexpr int CHUNK = 1024;
+        // Single warmup pass for exact scratch sizing
+        {
+            ForwardRequest wreq;
+            wreq.tokens = prompt.data();
+            wreq.n_tokens = std::min(CHUNK, n_prompt);
+            wreq.start_pos = 0;
+            Status wst = model_->forward(wreq, kv_, compute_stream_.get(), fwd);
+            if (!wst) return wst;
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+            kv_.clear();
+        }
         const auto t0 = std::chrono::steady_clock::now();
-        constexpr int CHUNK = 512;
         for (int off = 0; off < n_prompt; off += CHUNK) {
             const int n = std::min(CHUNK, n_prompt - off);
             ForwardRequest req;
             req.tokens = prompt.data() + off;
             req.n_tokens = n;
             req.start_pos = off;
+            req.skip_logits = (off + n < n_prompt);
             Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
             if (!st) return st;
         }
@@ -623,8 +655,21 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
         const bool do_mtp = use_mtp && mtp_.is_loaded() && model_->config().arch == ModelArch::GEMMA4;
         if (do_mtp) mtp_.reset_stats();
 
+        // Warmup 1 decode token so CUDA Graph capture/instantiation is excluded from steady-state tg timing!
+        const int base_kv_len = kv_.seq_len();
+        if (!do_mtp && base_kv_len + 1 < kv_.config().max_context) {
+            ForwardRequest wreq;
+            wreq.tokens = &cur_tok;
+            wreq.n_tokens = 1;
+            wreq.start_pos = base_kv_len;
+            ForwardResult wfwd{};
+            model_->forward(wreq, kv_, compute_stream_.get(), wfwd);
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+            kv_.truncate(base_kv_len, compute_stream_.get());
+        }
+
         int produced = 0;
-        int cur_pos = kv_.seq_len();
+        int cur_pos = base_kv_len;
         const auto t0 = std::chrono::steady_clock::now();
 
         while (produced < n_gen && cur_pos + 1 < kv_.config().max_context) {
@@ -649,21 +694,25 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
 
                 int n_acc = 0;
                 int32_t bonus = 0;
+                std::vector<int32_t> target_preds(batch.size(), 0);
+                int32_t* d_ids = reinterpret_cast<int32_t*>(
+                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(batch.size()), vocab,
+                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
+                                                 batch.size() * sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
                 for (int j = 0; j < static_cast<int>(drafts.size()); ++j) {
-                    int32_t t = kernels::sample_token_gpu(
-                        fwd.d_logits + static_cast<size_t>(j) * vocab, vocab, greedy, {},
-                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
-                    if (t == drafts[j]) {
+                    if (target_preds[j] == drafts[j]) {
                         ++n_acc;
                     } else {
-                        bonus = t;
+                        bonus = target_preds[j];
                         break;
                     }
                 }
                 if (n_acc == static_cast<int>(drafts.size())) {
-                    bonus = kernels::sample_token_gpu(
-                        fwd.d_logits + static_cast<size_t>(drafts.size()) * vocab, vocab, greedy, {},
-                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                    bonus = target_preds[drafts.size()];
                 }
                 mtp_.record_verification(static_cast<int>(drafts.size()), n_acc);
                 cur_pos += (n_acc + 1);
