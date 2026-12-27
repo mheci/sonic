@@ -39,4 +39,22 @@ pub enum SandboxError {
 
     #[error("TOML parse error: {0}")]
     Toml(#[from] toml::de::Error),
+
+    #[error("TOML serialize error: {0}")]
+    TomlSerialize(#[from] toml::ser::Error),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("secret vault error: {0}")]
+    Vault(String),
+
+    #[error("overlay workspace error: {0}")]
+    Overlay(String),
+
+    #[error("audit log error: {0}")]
+    Audit(String),
+
+    #[error("security policy violation: {0}")]
+    SecurityViolation(String),
 }
