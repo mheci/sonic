@@ -57,7 +57,9 @@ int main(int argc, char** argv) {
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--model" || a == "-m") opts.model_path = next();
         else if (a == "--mmproj") opts.mmproj_path = next();
+        else if (a == "--no-mmproj") opts.mmproj_path = "NONE";
         else if (a == "--mtp") opts.mtp_path = next();
+        else if (a == "--no-mtp") opts.mtp_path = "NONE";
         else if (a == "--host") host = next();
         else if (a == "--port") port = static_cast<uint16_t>(std::stoi(next()));
         else if (a == "--pipe") pipe_name = next();
@@ -77,9 +79,9 @@ int main(int argc, char** argv) {
         else if (a == "--thinking" || a == "--think") default_enable_thinking = true;
         else if (a == "--no-thinking") default_enable_thinking = false;
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: sonic-server [--model path] [--mmproj path] [--mtp path] "
+            std::printf("Usage: sonic-server [--model path] [--mmproj path|--no-mmproj] [--mtp path|--no-mtp] "
                         "[--host 127.0.0.1] [--port 11435] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
-                        "[--kv-dtype f16|fp8|q8] [--ctx 4096] [--lm-head-q4] "
+                        "[--kv-dtype f16|fp8|q8|q4] [--ctx 4096] [--lm-head-q4] "
                         "[--warmup|--no-warmup] [--no-spec] [--no-spec-tree] [--no-spec-hybrid] "
                         "[--no-thinking|--thinking]\n");
             return 0;

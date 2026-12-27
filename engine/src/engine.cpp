@@ -350,11 +350,16 @@ Status SonicEngine::load(const LoadOptions& opts) {
 
     const bool is_gguf = fs::is_regular_file(mp, ec) && mp.extension() == ".gguf";
 
-    // Auto-discover sibling mmproj and/or mtp GGUFs when requested
+    // Auto-discover sibling mmproj and/or mtp GGUFs when requested (unless explicitly disabled with "NONE")
+    const bool suppress_mm = (opts_.mmproj_path == "NONE");
+    const bool suppress_mtp = (opts_.mtp_path == "NONE");
+    if (suppress_mm) opts_.mmproj_path.clear();
+    if (suppress_mtp) opts_.mtp_path.clear();
+
     if (opts_.auto_discover_companions || opts_.mtp_path == "AUTO" || opts_.mmproj_path == "AUTO") {
         fs::path dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
-        const bool want_mm = opts_.auto_discover_companions || (opts_.mmproj_path == "AUTO");
-        const bool want_mtp = opts_.auto_discover_companions || (opts_.mtp_path == "AUTO");
+        const bool want_mm = !suppress_mm && (opts_.auto_discover_companions || (opts_.mmproj_path == "AUTO"));
+        const bool want_mtp = !suppress_mtp && (opts_.auto_discover_companions || (opts_.mtp_path == "AUTO"));
         if (opts_.mtp_path == "AUTO") opts_.mtp_path.clear();
         if (opts_.mmproj_path == "AUTO") opts_.mmproj_path.clear();
         if (fs::exists(dir, ec)) {
@@ -374,12 +379,17 @@ Status SonicEngine::load(const LoadOptions& opts) {
     compute_stream_.create(cudaStreamNonBlocking);
     d_sample_scratch_.allocate(8192);
 
-    // Reserve extra VRAM headroom if MTP is going to be loaded alongside the main model
+    // Reserve extra VRAM headroom if MTP and/or mmproj companions are going to be loaded
     size_t vram_budget = opts_.vram_budget_bytes;
     if (vram_budget == 0) {
         const GpuMemoryInfo gi = query_gpu_memory_info(0);
         size_t reserve = 950ULL * 1024 * 1024;
         if (!opts_.mtp_path.empty()) reserve += 220ULL * 1024 * 1024;
+        if (!opts_.mmproj_path.empty() && fs::exists(opts_.mmproj_path, ec)) {
+            const uint64_t mm_sz = fs::file_size(opts_.mmproj_path, ec);
+            reserve += (mm_sz > 0) ? (static_cast<size_t>(mm_sz) + 64ULL * 1024 * 1024)
+                                   : (960ULL * 1024 * 1024);
+        }
         vram_budget = (gi.free_bytes > reserve) ? (gi.free_bytes - reserve) : (gi.free_bytes * 70 / 100);
     }
 
@@ -1465,8 +1475,19 @@ Status SonicEngine::generate(const GenerateRequest& req,
 
     if (cancel_.load(std::memory_order_relaxed)) {
         out.finish_reason = "cancelled";
-    } else if (static_cast<int>(out.generated_tokens.size()) >= req.max_tokens) {
+    } else if (static_cast<int>(out.generated_tokens.size()) >= req.max_tokens ||
+               (keep_going && cur_pos + 1 >= kv_.config().max_context)) {
         out.finish_reason = "length";
+    }
+
+    // Record full prefix (prompt + generated tokens) for multi-turn KV prefix reuse
+    if (img_embs.empty() && aud_embs.empty() && !cancel_.load(std::memory_order_relaxed) &&
+        !out.generated_tokens.empty()) {
+        std::vector<int32_t> full_seq = prompt_tokens;
+        full_seq.insert(full_seq.end(), out.generated_tokens.begin(), out.generated_tokens.end());
+        if (static_cast<int>(full_seq.size()) <= kv_.seq_len()) {
+            kv_.record_prefix_tokens(full_seq);
+        }
     }
 
     const auto t_tg1 = std::chrono::steady_clock::now();

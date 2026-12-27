@@ -854,6 +854,18 @@ int PagedKVCache::match_prefix(const std::vector<int32_t>& tokens) const {
     if (matched == static_cast<int>(tokens.size()) && matched > 0) {
         --matched;
     }
+    if (matched <= 0) return 0;
+
+    // Guard sliding-window ring buffers: if generation advanced far enough past `matched`
+    // that the SWA ring overwrote slots needed by [matched - swa_window, matched), force full prefill.
+    for (const auto& pool : phys_layers_) {
+        if (pool.is_swa && pool.max_tokens < cfg_.max_context) {
+            const int safe_lag = std::max(0, pool.max_tokens - cfg_.swa_window - 1);
+            if (seq_len_ - matched > safe_lag) {
+                return 0;
+            }
+        }
+    }
     return matched;
 }
 

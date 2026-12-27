@@ -1575,4 +1575,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn sonic_server_launch_flags_and_output_token_defaults_are_validated() {
+        let cfg = crate::config::LocalEngineConfig::default();
+        assert_eq!(cfg.max_output_tokens, 8192);
+        assert!(!cfg.enable_thinking);
+        assert!(!cfg.load_vision_projector);
+        assert!(cfg.speculative_mtp_tree);
+        assert!((cfg.temperature - 0.0).abs() < f32::EPSILON);
+
+        let tmp = std::env::temp_dir().join(format!("sonic_flags_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let model_f = tmp.join("model.gguf");
+        let mtp_f = tmp.join("mtp.gguf");
+        let mm_f = tmp.join("mmproj.gguf");
+        std::fs::write(&model_f, b"gguf").expect("write model");
+        std::fs::write(&mtp_f, b"mtp").expect("write mtp");
+        std::fs::write(&mm_f, b"mm").expect("write mmproj");
+
+        // 1. Default high-speed 128K text mode: --no-thinking, --no-mmproj, --mtp <path>
+        let spec = crate::daemon_client::LoadEngineModelSpec {
+            model_name: "gemma4".to_owned(),
+            model_path: model_f.display().to_string(),
+            vision_path: Some(mm_f.display().to_string()),
+            mtp_path: Some(mtp_f.display().to_string()),
+            load_vision_projector: false,
+            speculative_mtp_tree: true,
+            enable_thinking: false,
+            lm_head_q4: false,
+            kv_dtype_arg: "q4".to_owned(),
+            tier_arg: "gpu_only".to_owned(),
+            ctx_tokens: 131_072,
+            workspace_root: tmp.clone(),
+            pending_chat: None,
+        };
+        let args = crate::daemon_client::build_sonic_server_args(&spec);
+        assert!(args.contains(&"--no-thinking".to_owned()));
+        assert!(args.contains(&"--no-mmproj".to_owned()));
+        assert!(!args.contains(&"--mmproj".to_owned()));
+        assert!(args.contains(&"--mtp".to_owned()));
+        assert!(!args.contains(&"--no-spec".to_owned()));
+        assert!(args.contains(&"q4".to_owned()));
+        assert!(args.contains(&"gpu_only".to_owned()));
+        assert!(args.contains(&"131072".to_owned()));
+
+        // 2. Vision + Thinking + LM-head Q4 + Spec OFF
+        let spec2 = crate::daemon_client::LoadEngineModelSpec {
+            load_vision_projector: true,
+            speculative_mtp_tree: false,
+            enable_thinking: true,
+            lm_head_q4: true,
+            ..spec
+        };
+        let args2 = crate::daemon_client::build_sonic_server_args(&spec2);
+        assert!(args2.contains(&"--thinking".to_owned()));
+        assert!(args2.contains(&"--mmproj".to_owned()));
+        assert!(!args2.contains(&"--no-mmproj".to_owned()));
+        assert!(args2.contains(&"--no-spec".to_owned()));
+        assert!(args2.contains(&"--no-mtp".to_owned()));
+        assert!(args2.contains(&"--lm-head-q4".to_owned()));
+
+        // 3. Cycle max output tokens in app state
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        app.config.engine.max_output_tokens = 8192;
+        app.cycle_max_output_tokens();
+        assert_eq!(app.config.engine.max_output_tokens, 16384);
+        app.cycle_max_output_tokens();
+        assert_eq!(app.config.engine.max_output_tokens, 32768);
+        app.cycle_max_output_tokens();
+        assert_eq!(app.config.engine.max_output_tokens, 2048);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

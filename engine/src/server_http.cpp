@@ -501,10 +501,41 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             GenerateRequest greq;
             parse_openai_messages(j.at("messages"), greq);
             if (j.contains("tools")) greq.tools_json = j.at("tools").dump();
-            greq.max_tokens = static_cast<int>(j.at("max_tokens").as_i64(512));
+            int64_t req_max_toks = 4096;
+            if (j.contains("max_completion_tokens")) {
+                req_max_toks = j.at("max_completion_tokens").as_i64(4096);
+            } else if (j.contains("max_tokens")) {
+                req_max_toks = j.at("max_tokens").as_i64(4096);
+            }
+            greq.max_tokens = static_cast<int>(req_max_toks > 0 ? req_max_toks : 4096);
             greq.sampling.temperature = static_cast<float>(j.at("temperature").as_double(0.7));
             greq.sampling.top_p = static_cast<float>(j.at("top_p").as_double(0.95));
             greq.sampling.top_k = static_cast<int>(j.at("top_k").as_i64(64));
+            if (j.contains("min_p")) {
+                greq.sampling.min_p = static_cast<float>(j.at("min_p").as_double(0.05));
+            }
+            if (j.contains("repeat_penalty")) {
+                greq.sampling.repeat_penalty = static_cast<float>(j.at("repeat_penalty").as_double(1.0));
+            }
+            if (j.contains("seed")) {
+                greq.sampling.seed = j.at("seed").as_u64(42);
+            }
+            if (j.contains("stop")) {
+                const auto& sv = j.at("stop");
+                if (sv.is_string()) {
+                    const std::string st_str = sv.as_string();
+                    if (!st_str.empty()) greq.stop_strings.push_back(st_str);
+                } else if (sv.is_array()) {
+                    for (const auto& item : sv.as_array()) {
+                        if (item.is_string()) {
+                            const std::string st_str = item.as_string();
+                            if (!st_str.empty()) greq.stop_strings.push_back(st_str);
+                        }
+                    }
+                }
+            }
+            greq.reset_kv = j.contains("reset_kv") ? j.at("reset_kv").as_bool(false) : false;
+            greq.reuse_prefix_kv = j.contains("reuse_prefix_kv") ? j.at("reuse_prefix_kv").as_bool(true) : true;
             apply_spec_defaults(j, engine_.mtp().is_loaded(), greq);
             const bool stream = j.at("stream").as_bool(false);
             const std::string model_id = engine_.is_loaded() ? engine_.model_config().model_name : "sonic";
@@ -517,6 +548,8 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 std::string sse_buf;
                 sse_buf.reserve(512);
                 GenerateResult gres;
+                bool sent_finish = false;
+                bool client_alive = true;
                 engine_.generate(greq, gres, [&](const TokenDelta& d) {
                     sse_buf.clear();
                     sse_buf.append("data: {\"choices\":[{\"delta\":{");
@@ -525,13 +558,27 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                         append_json_escaped(sse_buf, d.text);
                         sse_buf.append("},\"finish_reason\":null,\"index\":0}],\"id\":\"chatcmpl-sonic\",\"model\":");
                     } else {
+                        sent_finish = true;
                         sse_buf.append("},\"finish_reason\":\"stop\",\"index\":0}],\"id\":\"chatcmpl-sonic\",\"model\":");
                     }
                     sse_buf.append(escaped_model);
                     sse_buf.append(",\"object\":\"chat.completion.chunk\"}\n\n");
-                    return send_all(s, sse_buf.data(), sse_buf.size());
+                    client_alive = send_all(s, sse_buf.data(), sse_buf.size());
+                    return client_alive;
                 });
-                send_sse_data(s, "[DONE]");
+                if (client_alive && !sent_finish) {
+                    const std::string reason = gres.finish_reason.empty() ? "stop" : gres.finish_reason;
+                    sse_buf.clear();
+                    sse_buf.append("data: {\"choices\":[{\"delta\":{},\"finish_reason\":");
+                    append_json_escaped(sse_buf, reason);
+                    sse_buf.append(",\"index\":0}],\"id\":\"chatcmpl-sonic\",\"model\":");
+                    sse_buf.append(escaped_model);
+                    sse_buf.append(",\"object\":\"chat.completion.chunk\"}\n\n");
+                    send_all(s, sse_buf.data(), sse_buf.size());
+                }
+                if (client_alive) {
+                    send_sse_data(s, "[DONE]");
+                }
             } else {
                 GenerateResult gres;
                 Status st = engine_.generate(greq, gres);
@@ -577,10 +624,21 @@ void HttpServer::handle_client(intptr_t sock_fd) {
             }
             parse_openai_messages(j.at("messages"), greq);
             if (j.contains("tools")) greq.tools_json = j.at("tools").dump();
-            greq.max_tokens = static_cast<int>(j.at("max_tokens").as_i64(512));
+            const int64_t req_max_toks = j.contains("max_tokens") ? j.at("max_tokens").as_i64(4096) : 4096;
+            greq.max_tokens = static_cast<int>(req_max_toks > 0 ? req_max_toks : 4096);
             greq.sampling.temperature = static_cast<float>(j.at("temperature").as_double(0.7));
             greq.sampling.top_p = static_cast<float>(j.at("top_p").as_double(0.95));
             greq.sampling.top_k = static_cast<int>(j.at("top_k").as_i64(64));
+            if (j.contains("stop_sequences") && j.at("stop_sequences").is_array()) {
+                for (const auto& item : j.at("stop_sequences").as_array()) {
+                    if (item.is_string()) {
+                        const std::string st_str = item.as_string();
+                        if (!st_str.empty()) greq.stop_strings.push_back(st_str);
+                    }
+                }
+            }
+            greq.reset_kv = j.contains("reset_kv") ? j.at("reset_kv").as_bool(false) : false;
+            greq.reuse_prefix_kv = j.contains("reuse_prefix_kv") ? j.at("reuse_prefix_kv").as_bool(true) : true;
             apply_spec_defaults(j, engine_.mtp().is_loaded(), greq);
             const bool stream = j.at("stream").as_bool(false);
             const std::string model_id = engine_.is_loaded() ? engine_.model_config().model_name : "sonic";
@@ -622,7 +680,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                     resp["role"] = "assistant";
                     resp["model"] = model_id;
                     resp["content"] = std::move(content);
-                    resp["stop_reason"] = "end_turn";
+                    resp["stop_reason"] = (gres.finish_reason == "length") ? "max_tokens" : "end_turn";
                     resp["usage"] = std::move(usage);
                     send_json_response(s, 200, "OK", resp.dump());
                 }

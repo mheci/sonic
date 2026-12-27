@@ -189,6 +189,8 @@ pub struct PendingChatTurn {
     pub prompt: String,
     pub policy: ThreadSandboxPolicy,
     pub speed_mode: bool,
+    pub temperature: f32,
+    pub max_tokens: u32,
     pub enable_thinking: bool,
     pub generate_title: bool,
     pub sessions_snapshot: Vec<SessionSnapshot>,
@@ -203,6 +205,10 @@ pub struct LoadEngineModelSpec {
     pub model_path: String,
     pub vision_path: Option<String>,
     pub mtp_path: Option<String>,
+    pub load_vision_projector: bool,
+    pub speculative_mtp_tree: bool,
+    pub enable_thinking: bool,
+    pub lm_head_q4: bool,
     pub kv_dtype_arg: String,
     pub tier_arg: String,
     pub ctx_tokens: u32,
@@ -222,6 +228,8 @@ pub enum DaemonCommand {
         policy: ThreadSandboxPolicy,
         workspace_root: PathBuf,
         speed_mode: bool,
+        temperature: f32,
+        max_tokens: u32,
         enable_thinking: bool,
         generate_title: bool,
         sessions_snapshot: Vec<SessionSnapshot>,
@@ -355,7 +363,7 @@ pub enum DaemonEvent {
 }
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ParsedServerTelemetry {
@@ -425,7 +433,7 @@ impl DaemonBridge {
                 rt.block_on(async move {
                     let client = reqwest::Client::builder()
                         .connect_timeout(HEALTH_PROBE_TIMEOUT)
-                        .timeout(REQUEST_TIMEOUT)
+                        .read_timeout(STREAM_CHUNK_READ_TIMEOUT)
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -478,6 +486,8 @@ impl DaemonBridge {
                                 policy,
                                 workspace_root,
                                 speed_mode,
+                                temperature,
+                                max_tokens,
                                 enable_thinking,
                                 generate_title,
                                 sessions_snapshot,
@@ -500,6 +510,8 @@ impl DaemonBridge {
                                         policy,
                                         workspace_root,
                                         speed_mode,
+                                        temperature,
+                                        max_tokens,
                                         enable_thinking,
                                         generate_title,
                                         sessions_snapshot,
@@ -1113,32 +1125,7 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
         return;
     }
 
-    let mut args = vec![
-        "--model".to_owned(),
-        spec.model_path.clone(),
-        "--host".to_owned(),
-        "127.0.0.1".to_owned(),
-        "--port".to_owned(),
-        "11435".to_owned(),
-        "--tier".to_owned(),
-        spec.tier_arg.clone(),
-        "--kv-dtype".to_owned(),
-        spec.kv_dtype_arg.clone(),
-        "--ctx".to_owned(),
-        spec.ctx_tokens.to_string(),
-    ];
-    if let Some(ref mmproj) = spec.vision_path
-        && Path::new(mmproj).exists()
-    {
-        args.push("--mmproj".to_owned());
-        args.push(mmproj.clone());
-    }
-    if let Some(ref mtp) = spec.mtp_path
-        && Path::new(mtp).exists()
-    {
-        args.push("--mtp".to_owned());
-        args.push(mtp.clone());
-    }
+    let args = build_sonic_server_args(&spec);
 
     let mut cmd = tokio::process::Command::new(&server_bin);
     cmd.args(&args)
@@ -1319,6 +1306,8 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             policy: pending.policy,
             workspace_root: spec.workspace_root,
             speed_mode: pending.speed_mode,
+            temperature: pending.temperature,
+            max_tokens: pending.max_tokens,
             enable_thinking: pending.enable_thinking,
             generate_title: pending.generate_title,
             sessions_snapshot: pending.sessions_snapshot,
@@ -1330,6 +1319,56 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
     }
 }
 
+/// Builds the validated CLI argument vector for launching `sonic-server`.
+#[must_use]
+pub fn build_sonic_server_args(spec: &LoadEngineModelSpec) -> Vec<String> {
+    let mut args = vec![
+        "--model".to_owned(),
+        spec.model_path.clone(),
+        "--host".to_owned(),
+        "127.0.0.1".to_owned(),
+        "--port".to_owned(),
+        "11435".to_owned(),
+        "--tier".to_owned(),
+        spec.tier_arg.clone(),
+        "--kv-dtype".to_owned(),
+        spec.kv_dtype_arg.clone(),
+        "--ctx".to_owned(),
+        spec.ctx_tokens.to_string(),
+    ];
+    if spec.enable_thinking {
+        args.push("--thinking".to_owned());
+    } else {
+        args.push("--no-thinking".to_owned());
+    }
+    if spec.load_vision_projector
+        && let Some(ref mmproj) = spec.vision_path
+        && Path::new(mmproj).exists()
+    {
+        args.push("--mmproj".to_owned());
+        args.push(mmproj.clone());
+    } else {
+        args.push("--no-mmproj".to_owned());
+    }
+    if spec.speculative_mtp_tree {
+        if let Some(ref mtp) = spec.mtp_path
+            && Path::new(mtp).exists()
+        {
+            args.push("--mtp".to_owned());
+            args.push(mtp.clone());
+        } else {
+            args.push("--no-mtp".to_owned());
+        }
+    } else {
+        args.push("--no-spec".to_owned());
+        args.push("--no-mtp".to_owned());
+    }
+    if spec.lm_head_q4 {
+        args.push("--lm-head-q4".to_owned());
+    }
+    args
+}
+
 struct AgenticTurnInput {
     server_url: String,
     thread_id: String,
@@ -1339,6 +1378,8 @@ struct AgenticTurnInput {
     policy: ThreadSandboxPolicy,
     workspace_root: PathBuf,
     speed_mode: bool,
+    temperature: f32,
+    max_tokens: u32,
     enable_thinking: bool,
     generate_title: bool,
     sessions_snapshot: Vec<SessionSnapshot>,
@@ -1368,7 +1409,7 @@ async fn run_agentic_chat_turn(
             return;
         }
         match dispatch_streaming_chat_messages(client, &turn, evt_tx, waker).await {
-            Ok((reply, tokens_est, tok_per_sec, was_cancelled)) => {
+            Ok((reply, tokens_est, tok_per_sec, was_cancelled, finish_reason)) => {
                 total_tokens = total_tokens.saturating_add(tokens_est);
                 if was_cancelled {
                     let partial = strip_thought_tags_for_display(&reply);
@@ -1396,7 +1437,7 @@ async fn run_agentic_chat_turn(
                             phase: GenerationPhase::CallingTool,
                             partial_text: format!("Running {}...", call.name),
                             tokens_generated: total_tokens,
-                            max_tokens: 1024,
+                            max_tokens: u64::from(turn.max_tokens.max(256)),
                             tok_per_sec,
                             elapsed_ms: 0,
                         }),
@@ -1461,7 +1502,13 @@ async fn run_agentic_chat_turn(
                     continue;
                 }
 
-                let final_reply = strip_thought_tags_for_display(&reply);
+                let mut final_reply = strip_thought_tags_for_display(&reply);
+                if finish_reason.as_deref() == Some("length") {
+                    final_reply.push_str(&format!(
+                        "\n\n*— reached max output length ({} tokens); increase Max output length in Settings to allow longer replies*",
+                        turn.max_tokens.max(256)
+                    ));
+                }
                 let _ = evt_tx.send(DaemonEvent::ChatReply {
                     thread_id: turn.thread_id.clone(),
                     reply: final_reply,
@@ -1520,8 +1567,15 @@ async fn dispatch_streaming_chat_messages(
     turn: &AgenticTurnInput,
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
-) -> Result<(String, u64, f64, bool), String> {
-    const MAX_TOKENS: u32 = 1024;
+) -> Result<(String, u64, f64, bool, Option<String>), String> {
+    let max_tokens = turn.max_tokens.clamp(256, 65536);
+    // In Fast Mode with Exact (0.0) temperature, keep greedy 0.0 for full MTP-Tree speed;
+    // otherwise honor the user's configured temperature from Settings.
+    let eff_temp = if turn.speed_mode && turn.temperature <= 0.05 {
+        0.0
+    } else {
+        turn.temperature.clamp(0.0, 2.0)
+    };
     let t0 = Instant::now();
     let initial_phase = if turn.enable_thinking {
         GenerationPhase::Thinking
@@ -1535,7 +1589,7 @@ async fn dispatch_streaming_chat_messages(
             phase: initial_phase,
             partial_text: String::new(),
             tokens_generated: 0,
-            max_tokens: u64::from(MAX_TOKENS),
+            max_tokens: u64::from(max_tokens),
             tok_per_sec: 0.0,
             elapsed_ms: 0,
         }),
@@ -1547,9 +1601,9 @@ async fn dispatch_streaming_chat_messages(
         messages: turn.messages.clone(),
         tools: None,
         tool_choice: None,
-        temperature: Some(if turn.speed_mode { 0.0 } else { 0.2 }),
+        temperature: Some(eff_temp),
         top_p: Some(0.95),
-        max_tokens: Some(MAX_TOKENS),
+        max_tokens: Some(max_tokens),
         stream: Some(true),
         stop: None,
         seed: None,
@@ -1573,6 +1627,8 @@ async fn dispatch_streaming_chat_messages(
     let mut tokens_generated: u64 = 0;
     let mut last_emit = Instant::now();
     let mut last_phase = initial_phase;
+    let mut finish_reason: Option<String> = None;
+    let mut saw_done = false;
 
     let mut was_cancelled = false;
     while let Some(chunk_res) = stream.next().await {
@@ -1592,37 +1648,73 @@ async fn dispatch_streaming_chat_messages(
             };
             let data = data.trim();
             if data == "[DONE]" {
+                saw_done = true;
                 break;
             }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
-                && let Some(delta) = val
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(fr) = val
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    finish_reason = Some(fr.to_owned());
+                }
+                if let Some(delta) = val
                     .pointer("/choices/0/delta/content")
                     .and_then(serde_json::Value::as_str)
+                {
+                    accumulated.push_str(delta);
+                    tokens_generated = tokens_generated.saturating_add(1);
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    let elapsed_secs = (elapsed_ms as f64 / 1000.0).max(0.05);
+                    let tok_per_sec = tokens_generated as f64 / elapsed_secs;
+                    let phase = infer_generation_phase(&accumulated, turn.enable_thinking);
+
+                    if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(60) {
+                        last_phase = phase;
+                        last_emit = Instant::now();
+                        let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
+                            state: Box::new(LiveGenerationState {
+                                active: true,
+                                thread_id: turn.thread_id.clone(),
+                                phase,
+                                partial_text: strip_thought_tags_for_display(&accumulated),
+                                tokens_generated,
+                                max_tokens: u64::from(max_tokens),
+                                tok_per_sec,
+                                elapsed_ms,
+                            }),
+                        });
+                        waker();
+                    }
+                }
+            }
+        }
+        if saw_done {
+            break;
+        }
+    }
+
+    // Flush any final unterminated SSE line left in buffer
+    let rem = sse_buf.trim();
+    if !rem.is_empty()
+        && let Some(data) = rem.strip_prefix("data:")
+    {
+        let data = data.trim();
+        if data != "[DONE]"
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
+        {
+            if let Some(fr) = val
+                .pointer("/choices/0/finish_reason")
+                .and_then(serde_json::Value::as_str)
+            {
+                finish_reason = Some(fr.to_owned());
+            }
+            if let Some(delta) = val
+                .pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str)
             {
                 accumulated.push_str(delta);
                 tokens_generated = tokens_generated.saturating_add(1);
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let elapsed_secs = (elapsed_ms as f64 / 1000.0).max(0.05);
-                let tok_per_sec = tokens_generated as f64 / elapsed_secs;
-                let phase = infer_generation_phase(&accumulated, turn.enable_thinking);
-
-                if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(60) {
-                    last_phase = phase;
-                    last_emit = Instant::now();
-                    let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
-                        state: Box::new(LiveGenerationState {
-                            active: true,
-                            thread_id: turn.thread_id.clone(),
-                            phase,
-                            partial_text: strip_thought_tags_for_display(&accumulated),
-                            tokens_generated,
-                            max_tokens: u64::from(MAX_TOKENS),
-                            tok_per_sec,
-                            elapsed_ms,
-                        }),
-                    });
-                    waker();
-                }
             }
         }
     }
@@ -1630,7 +1722,13 @@ async fn dispatch_streaming_chat_messages(
     let elapsed_secs = (t0.elapsed().as_millis() as f64 / 1000.0).max(0.05);
     let final_tok = tokens_generated.max((accumulated.len() as u64 / 4).max(1));
     let final_tps = final_tok as f64 / elapsed_secs;
-    Ok((accumulated, final_tok, final_tps, was_cancelled))
+    Ok((
+        accumulated,
+        final_tok,
+        final_tps,
+        was_cancelled,
+        finish_reason,
+    ))
 }
 
 fn infer_generation_phase(acc: &str, enable_thinking: bool) -> GenerationPhase {
@@ -1642,7 +1740,8 @@ fn infer_generation_phase(acc: &str, enable_thinking: bool) -> GenerationPhase {
     if !enable_thinking {
         return GenerationPhase::Writing;
     }
-    let in_thought = (acc.contains("<|thought>") && !acc.contains("<thought|>"))
+    let in_thought = (acc.contains("<|channel>thought") && !acc.contains("<channel|>"))
+        || (acc.contains("<|thought>") && !acc.contains("<thought|>"))
         || (acc.contains("<think>") && !acc.contains("</think>"))
         || (acc.contains("<thought>") && !acc.contains("</thought>"));
     if in_thought || acc.trim().is_empty() {
@@ -1655,6 +1754,7 @@ fn infer_generation_phase(acc: &str, enable_thinking: bool) -> GenerationPhase {
 fn strip_thought_tags_for_display(raw: &str) -> String {
     let mut s = raw.to_owned();
     for (open, close) in [
+        ("<|channel>thought", "<channel|>"),
         ("<|thought>", "<thought|>"),
         ("<think>", "</think>"),
         ("<thought>", "</thought>"),

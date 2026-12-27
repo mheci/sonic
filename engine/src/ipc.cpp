@@ -167,11 +167,19 @@ void IpcServer::handle_frame(
                 auto j = json::parse(payload);
                 GenerateRequest greq;
                 greq.prompt = j.at("prompt").as_string();
-                greq.max_tokens = static_cast<int>(j.at("max_tokens").as_i64(256));
+                const int64_t req_max_toks = j.contains("max_tokens") ? j.at("max_tokens").as_i64(4096) : 4096;
+                greq.max_tokens = static_cast<int>(req_max_toks > 0 ? req_max_toks : 4096);
                 greq.sampling.temperature = static_cast<float>(j.at("temperature").as_double(0.7));
                 greq.sampling.top_k = static_cast<int>(j.at("top_k").as_i64(64));
                 greq.sampling.top_p = static_cast<float>(j.at("top_p").as_double(0.95));
+                if (j.contains("min_p")) greq.sampling.min_p = static_cast<float>(j.at("min_p").as_double(0.05));
+                if (j.contains("repeat_penalty")) {
+                    greq.sampling.repeat_penalty = static_cast<float>(j.at("repeat_penalty").as_double(1.0));
+                }
                 greq.use_mtp = j.at("use_mtp").as_bool(false);
+                if (j.contains("enable_thinking")) {
+                    greq.enable_thinking = j.at("enable_thinking").as_bool(false);
+                }
 
                 GenerateResult gres;
                 std::string tok_buf;

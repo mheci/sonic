@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
             std::printf("Usage: sonic-cli --model <gguf|safetensors> --prompt <text> "
                         "[--image <path>] [--audio <wav>] [--mtp [path]] [--spec-tree] [--spec-hybrid] "
                         "[--no-spec] [--warmup] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
-                        "[--kv-dtype f16|fp8|q8] [--ctx 4096] [--max-tokens 128] [--temp 0.0] "
+                        "[--kv-dtype f16|fp8|q8|q4] [--ctx 4096] [--lm-head-q4] [--max-tokens 128] [--temp 0.0] "
                         "[--no-thinking|--thinking]\n");
             return 0;
         }

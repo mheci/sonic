@@ -1795,9 +1795,23 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                     .gap(6.0)
                                     .center_y()
                                     .child(if s.runtime.server_online {
-                                        micro_badge(t, "Running", Tone::Success)
+                                        row()
+                                            .gap(6.0)
+                                            .center_y()
+                                            .child(micro_badge(t, "Running", Tone::Success))
+                                            .child(pill_button(
+                                                t,
+                                                format!("settings-model-reload-{idx}"),
+                                                "Reload",
+                                                false,
+                                                false,
+                                                |app: &mut SonicLinuxApp| {
+                                                    app.save_config_to_disk();
+                                                    app.start_loading_active_model(None);
+                                                },
+                                            ))
                                     } else if s.engine_load.phase.is_loading() {
-                                        micro_badge(
+                                        row().child(micro_badge(
                                             t,
                                             format!(
                                                 "{} {:.0}%",
@@ -1805,18 +1819,19 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                                 s.engine_load.progress_pct
                                             ),
                                             Tone::Accent,
-                                        )
+                                        ))
                                     } else {
-                                        pill_button(
+                                        row().child(pill_button(
                                             t,
                                             format!("settings-model-start-{idx}"),
                                             "Start engine",
                                             false,
                                             true,
                                             |app: &mut SonicLinuxApp| {
+                                                app.save_config_to_disk();
                                                 app.start_loading_active_model(None);
                                             },
-                                        )
+                                        ))
                                     })
                                     .child(pill_button(
                                         t,
@@ -2023,8 +2038,37 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
+            "Max output length",
+            "Maximum tokens per reply before stopping (8,192 recommended for long code & explanations)",
+            pill_button(
+                t,
+                "cfg-max-output-tokens",
+                format!("{} tokens", eng.max_output_tokens),
+                true,
+                false,
+                |app: &mut SonicLinuxApp| app.cycle_max_output_tokens(),
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Vision projector (mmproj)",
+            "Load companion vision weights (~1 GB extra VRAM); keep Off for maximum 128K text speed",
+            toggle_pill(
+                t,
+                "cfg-vision-projector",
+                eng.load_vision_projector,
+                |app: &mut SonicLinuxApp| {
+                    app.config.engine.load_vision_projector =
+                        !app.config.engine.load_vision_projector;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
             "Writing style",
-            "Exact is best for surgical code edits; Creative explores more ideas",
+            "Exact (0.0) unlocks full MTP-Tree speed; Balanced / Creative enable sampling",
             pill_button(
                 t,
                 "cfg-temperature",

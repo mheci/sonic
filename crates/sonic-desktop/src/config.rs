@@ -117,6 +117,10 @@ impl GpuOffloadTier {
     }
 }
 
+const fn default_max_output_tokens() -> u32 {
+    8192
+}
+
 /// Local-only LLM performance engine settings (strictly loopback, zero cloud providers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocalEngineConfig {
@@ -133,6 +137,12 @@ pub struct LocalEngineConfig {
     pub temperature: f32,
     #[serde(default)]
     pub enable_thinking: bool,
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: u32,
+    #[serde(default)]
+    pub load_vision_projector: bool,
+    #[serde(default)]
+    pub lm_head_q4: bool,
 }
 
 impl Default for LocalEngineConfig {
@@ -142,14 +152,17 @@ impl Default for LocalEngineConfig {
             agentd_url: "http://127.0.0.1:11436".to_owned(),
             default_model: String::new(),
             speculative_mtp_tree: true,
-            kv_quant: KvQuantMode::Fp8E4m3,
+            kv_quant: KvQuantMode::Q4_0,
             flash_attention: true,
             cuda_graphs: true,
             context_window_k: 128,
-            gpu_offload: GpuOffloadTier::CudaOnly,
+            gpu_offload: GpuOffloadTier::RamGpu,
             max_concurrent_streams: 4,
             temperature: 0.0,
             enable_thinking: false,
+            max_output_tokens: default_max_output_tokens(),
+            load_vision_projector: false,
+            lm_head_q4: false,
         }
     }
 }

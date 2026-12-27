@@ -2719,6 +2719,8 @@ impl SonicLinuxApp {
                 policy,
                 workspace_root: self.workspace_root.clone(),
                 speed_mode: speed,
+                temperature: self.config.engine.temperature,
+                max_tokens: self.config.engine.max_output_tokens.clamp(256, 65536),
                 enable_thinking: active_enable_thinking,
                 generate_title,
                 sessions_snapshot: all_sessions_snapshot,
@@ -2761,6 +2763,10 @@ impl SonicLinuxApp {
         let tier_arg = self.config.engine.gpu_offload.engine_tier_arg().to_owned();
         let ctx_tokens = self.active_context_window_k().clamp(4, 256) * 1024;
         let speed = self.speed_mode;
+        let temperature = self.config.engine.temperature;
+        let max_tokens = self.config.engine.max_output_tokens.clamp(256, 65536);
+        let load_vision_projector = self.config.engine.load_vision_projector;
+        let lm_head_q4 = self.config.engine.lm_head_q4;
         let soul_prompt = self.soul.render_for_system_prompt();
         let soul_global_path = self.soul.global_path.clone();
         let sessions_snapshot = self.sessions_snapshot();
@@ -2830,6 +2836,8 @@ impl SonicLinuxApp {
                     prompt,
                     policy,
                     speed_mode: speed,
+                    temperature,
+                    max_tokens,
                     enable_thinking,
                     generate_title: true,
                     sessions_snapshot: sessions_snapshot.clone(),
@@ -2842,6 +2850,10 @@ impl SonicLinuxApp {
                 model_path: entry.path,
                 vision_path: entry.vision_path,
                 mtp_path: entry.mtp_path,
+                load_vision_projector,
+                speculative_mtp_tree: speed,
+                enable_thinking: default_thinking,
+                lm_head_q4,
                 kv_dtype_arg,
                 tier_arg,
                 ctx_tokens,
@@ -3124,6 +3136,16 @@ impl SonicLinuxApp {
             0.6
         } else {
             0.0
+        };
+    }
+
+    pub fn cycle_max_output_tokens(&mut self) {
+        self.config.engine.max_output_tokens = match self.config.engine.max_output_tokens {
+            0..=2048 => 4096,
+            2049..=4096 => 8192,
+            4097..=8192 => 16384,
+            8193..=16384 => 32768,
+            _ => 2048,
         };
     }
 
