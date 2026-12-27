@@ -1,5 +1,6 @@
 #include "sonic/cuda_utils.h"
 #include "sonic/gguf.h"
+#include "sonic/json.h"
 #include "sonic/kernels.h"
 #include "sonic/kv_cache.h"
 #include "sonic/safetensors.h"
@@ -1144,6 +1145,71 @@ int main() try {
                 EXPECT_NEAR(max_err / max_mag, 0.0, tol, "BF16 matmul accuracy (M=1,5,16,32)");
             }
         }
+    }
+
+    // Fast JSON parser & serializer round-trip + throughput regression check
+    {
+        std::printf("[TEST] Fast JSON parser & serializer round-trip + throughput...\n");
+        const std::string edge_json =
+            "{\"null\":null,\"t\":true,\"f\":false,\"neg\":-42,\"big\":9007199254740991,"
+            "\"flt\":0.123456789,\"sci\":-1.5e-6,\"esc\":\"a\\\"b\\\\c\\nd\\te\\u0001\\u0041\\uD83D\\uDE80\","
+            "\"empty_arr\":[],\"empty_obj\":{},\"dup\":1,\"dup\":2}";
+        auto parsed_edge = sonic::json::parse(edge_json);
+        EXPECT_TRUE(parsed_edge.at("null").is_null(), "JSON edge null");
+        EXPECT_TRUE(parsed_edge.at("t").as_bool(false) == true, "JSON edge true");
+        EXPECT_TRUE(parsed_edge.at("f").as_bool(true) == false, "JSON edge false");
+        EXPECT_TRUE(parsed_edge.at("neg").as_i64() == -42, "JSON edge negative int");
+        EXPECT_TRUE(parsed_edge.at("big").as_i64() == 9007199254740991LL, "JSON edge max safe int");
+        EXPECT_NEAR(parsed_edge.at("flt").as_double(), 0.123456789, 1e-12, "JSON edge Clinger float");
+        EXPECT_NEAR(parsed_edge.at("sci").as_double(), -1.5e-6, 1e-12, "JSON edge scientific float");
+        EXPECT_TRUE(parsed_edge.at("dup").as_i64() == 2, "JSON duplicate key last-wins");
+        const std::string& esc = parsed_edge.at("esc").as_string();
+        EXPECT_TRUE(esc.find("\xF0\x9F\x9A\x80") != std::string::npos, "JSON UTF-16 surrogate pair");
+        EXPECT_TRUE(esc.find('\x01') != std::string::npos, "JSON control char \\u0001");
+        EXPECT_TRUE(sonic::json::parse(parsed_edge.dump()).dump() == parsed_edge.dump(),
+                    "JSON edge canonical round-trip");
+
+        // Throughput check on ~98 KiB OpenAI-style structured payload
+        sonic::json::Value root = sonic::json::Value::object();
+        root["model"] = "gemma-4-E4B-it-qat";
+        root["stream"] = true;
+        sonic::json::Value msgs = sonic::json::Value::array();
+        for (int i = 0; i < 200; ++i) {
+            sonic::json::Value m = sonic::json::Value::object();
+            m["role"] = (i % 2 == 0) ? "user" : "assistant";
+            m["index"] = i;
+            m["score"] = 0.123456789 * (i + 1);
+            m["cached"] = (i % 3 == 0);
+            m["content"] = "RTX 4060 \"quantized\" kernel at 257.3 GB/s.\nPath: C:\\Users\\mah\\sonic\\kernels.cu\tOK";
+            sonic::json::Value nums = sonic::json::Value::array();
+            for (int j = 0; j < 32; ++j) nums.push_back(static_cast<double>(i * 32 + j) * 0.25);
+            m["metrics"] = std::move(nums);
+            msgs.push_back(std::move(m));
+        }
+        root["messages"] = std::move(msgs);
+
+        const std::string dumped = root.dump();
+        const auto reparsed = sonic::json::parse(dumped);
+        EXPECT_TRUE(reparsed.dump() == dumped, "JSON 98 KiB round-trip exact equality");
+
+        constexpr int JSON_ITERS = 25;
+        const auto jt0 = std::chrono::steady_clock::now();
+        size_t dump_sink = 0;
+        for (int i = 0; i < JSON_ITERS; ++i) dump_sink += root.dump().size();
+        const double dump_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - jt0).count() / JSON_ITERS;
+
+        const auto jt1 = std::chrono::steady_clock::now();
+        size_t parse_sink = 0;
+        for (int i = 0; i < JSON_ITERS; ++i) parse_sink += sonic::json::parse(dumped).at("messages").as_array().size();
+        const double parse_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - jt1).count() / JSON_ITERS;
+
+        EXPECT_TRUE(dump_sink > 0 && parse_sink > 0, "JSON benchmark sinks non-zero");
+        const double dump_mbps = (static_cast<double>(dumped.size()) / 1e6) / std::max(dump_ms / 1e3, 1e-6);
+        const double parse_mbps = (static_cast<double>(dumped.size()) / 1e6) / std::max(parse_ms / 1e3, 1e-6);
+        std::printf("  JSON (%.1f KiB): dump=%.3f ms (%.1f MB/s) | parse=%.3f ms (%.1f MB/s)\n",
+                    static_cast<double>(dumped.size()) / 1024.0, dump_ms, dump_mbps, parse_ms, parse_mbps);
     }
 
     if (g_failures == 0) {
