@@ -1,0 +1,61 @@
+id = "sonic-dark"
+name = "Sonic Dark"
+author = "Sonic Contributors"
+variant = "dark"
+version = "1.0.0"
+
+[palette]
+bg = "#0B0F17"
+surface = "#0A1628"
+surface_elevated = "#11223D"
+border = "#1D3557"
+text = "#F0F6FC"
+text_muted = "#8FA6C3"
+accent = "#00D4FF"
+accent_secondary = "#38BDF8"
+success = "#22C55E"
+warning = "#F59E0B"
+danger = "#EF4444"
+code_bg = "#070C14"
+diff_add = "#0F2F24"
+diff_del = "#38161E"
+
+[typography]
+font_sans = "Inter"
+font_mono = "Cascadia Code"
+xs = 11.0
+sm = 12.0
+base = 14.0
+md = 15.0
+lg = 18.0
+xl = 22.0
+xxl = 28.0
+display = 36.0
+line_height = 1.45
+mono_line_height = 1.4
+
+[radii]
+none = 0.0
+sm = 4.0
+md = 8.0
+lg = 12.0
+xl = 16.0
+pill = 999.0
+
+[spacing]
+xxs = 2.0
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+xxl = 32.0
+
+[effects]
+glass_opacity = 0.88
+backdrop_blur_px = 14.0
+glow_radius_px = 16.0
+glow_intensity = 0.22
+shadow_elevation = 10.0
+scanline_opacity = 0.0
+animation_speed = 1.0
