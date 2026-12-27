@@ -507,7 +507,8 @@ void test_tokenizer_real_gemma4() {
 
 } // namespace
 
-int main() {
+int main() try {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== Sonic CUDA Engine Unit Tests ===\n");
     const auto gpu = sonic::query_gpu_memory_info(0);
     std::printf("CUDA Device: %s (sm_%d%d, %.0f MiB free / %.0f MiB total)\n",
@@ -517,6 +518,203 @@ int main() {
     test_gguf_parser();
     test_safetensors_parser();
     test_quant_q4k_q6k_gemv();
+    // Test RepackedQ4K & RepackedQ6K across M=1, M=5, M=12, M=70 + get_rows_repacked_q6_k!
+    {
+        std::printf("[TEST] RepackedQ4K (242 TOPS INT8 TC) & RepackedQ6K (121 TFLOPS FP16 TC) vs FP32 reference...\n");
+        constexpr int N = 128; // multiple of 16
+        constexpr int K = 512; // multiple of 256
+        constexpr int M_MAX = 70;
+
+        std::mt19937 rng(54321);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+
+        std::vector<float> h_x(M_MAX * K);
+        for (float& v : h_x) v = x_dist(rng);
+
+        sonic::CudaBuffer d_x(M_MAX * K * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+        sonic::CudaBuffer d_xf16(M_MAX * K * sizeof(__half));
+        sonic::kernels::cast_f32_to_f16(d_x.as<float>(), d_xf16.data(), M_MAX * K, nullptr);
+        sonic::CudaBuffer d_q8(M_MAX * (K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::kernels::quantize_f32_to_q8_1(d_x.as<float>(), d_q8.as<sonic::kernels::BlockQ8_1>(), M_MAX, K, nullptr);
+        sonic::CudaBuffer d_y(M_MAX * N * sizeof(float));
+
+        // Repacked Q4_K test
+        {
+            const int bpr = K / 256;
+            std::vector<uint8_t> h_w(N * bpr * 144);
+            std::vector<float> ref_w(N * K);
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < bpr; ++b) {
+                    uint8_t* blk = h_w.data() + (r * bpr + b) * 144;
+                    __half d = __float2half(0.05f * (1 + (b % 3)));
+                    __half dmin = __float2half(0.02f);
+                    std::memcpy(blk, &d, 2);
+                    std::memcpy(blk + 2, &dmin, 2);
+                    for (int i = 4; i < 144; ++i) blk[i] = static_cast<uint8_t>(byte_dist(rng));
+                    cpu_dequant_q4_k_block(blk, ref_w.data() + r * K + b * 256);
+                }
+            }
+            sonic::CudaBuffer d_w(h_w.size());
+            SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+            sonic::CudaBuffer d_rep(sonic::kernels::repacked_q4_k_bytes(N, K));
+            sonic::CudaBuffer d_w_sc(sizeof(float)), d_x_sc(sizeof(float));
+            sonic::kernels::repack_q4_k(d_w.data(), d_rep.data(), N, K, nullptr, d_w_sc.as<float>());
+
+            sonic::CudaBuffer d_q8k(M_MAX * (K / 256) * sizeof(sonic::kernels::BlockQ8_K));
+            sonic::kernels::quantize_f32_to_q8_k(d_x.as<float>(), d_q8k.as<sonic::kernels::BlockQ8_K>(), M_MAX, K, nullptr);
+
+            for (int test_m : {1, 5, 12, M_MAX}) {
+                if (test_m == M_MAX) {
+                    sonic::kernels::matmul_repacked_q4_k_q8_k(
+                        d_rep.data(), d_q8k.as<sonic::kernels::BlockQ8_K>(), d_y.data(), false, test_m, N, K, nullptr);
+                } else {
+                    sonic::kernels::matmul_repacked_q4_k_q8_1(
+                        d_rep.data(), d_q8.as<sonic::kernels::BlockQ8_1>(), d_y.data(), false, test_m, N, K, nullptr);
+                }
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(test_m * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double max_mag = 1.0, max_err = 0.0;
+                for (int m = 0; m < test_m; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                        max_mag = std::max(max_mag, std::fabs(ref));
+                        max_err = std::max(max_err, std::fabs(h_y[m * N + r] - ref));
+                    }
+                }
+                EXPECT_NEAR(max_err / max_mag, 0.0, 0.008, "RepackedQ4K INT8 TC/GEMV relative error");
+            }
+
+            // Check sm_89 FP8 E4M3 Tensor Core Prefill (M=64)
+            {
+                constexpr int M_FP8 = 64;
+                sonic::CudaBuffer d_w_fp8(static_cast<size_t>(N) * K);
+                sonic::CudaBuffer d_x_fp8(static_cast<size_t>(M_FP8) * K);
+                sonic::CudaBuffer d_lt_ws(8ULL * 1024 * 1024);
+                sonic::kernels::dequant_repacked_q4_k_to_fp8(d_rep.data(), d_w_fp8.data(), d_w_sc.as<float>(), N, K, nullptr);
+                sonic::kernels::quantize_f32_to_fp8_tensor(d_x.as<float>(), d_x_fp8.data(), d_x_sc.as<float>(), M_FP8 * K, nullptr);
+                sonic::kernels::matmul_fp8_cublaslt(d_w_fp8.data(), d_w_sc.as<float>(), d_x_fp8.data(), d_x_sc.as<float>(),
+                                                    d_y.data(), false, M_FP8, N, K, d_lt_ws.data(), d_lt_ws.size(), nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(M_FP8 * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double sq_err = 0.0, sq_ref = 0.0, max_mag = 1.0, max_err = 0.0;
+                for (int m = 0; m < M_FP8; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                        const double diff = h_y[m * N + r] - ref;
+                        sq_err += diff * diff;
+                        sq_ref += ref * ref;
+                        max_mag = std::max(max_mag, std::fabs(ref));
+                        max_err = std::max(max_err, std::fabs(diff));
+                    }
+                }
+                const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+                // Theoretical E4M3 x E4M3 (3-bit mantissa) L2 quantization floor is sqrt(2)*0.029 = 4.1%
+                EXPECT_NEAR(rel_l2, 0.0, 0.045, "RepackedQ4K -> FP8 cublasLt TC relative L2 error");
+                EXPECT_NEAR(max_err / max_mag, 0.0, 0.065, "RepackedQ4K -> FP8 cublasLt TC max relative error");
+            }
+        }
+
+        // Repacked Q6_K test (M=1 DP4A + M=5/12/70 m16n8k16 FP16 TC + get_rows_repacked_q6_k)
+        {
+            const int bpr = K / 256;
+            std::vector<uint8_t> h_w(N * bpr * 210);
+            std::vector<float> ref_w(N * K);
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < bpr; ++b) {
+                    uint8_t* blk = h_w.data() + (r * bpr + b) * 210;
+                    for (int i = 0; i < 208; ++i) blk[i] = static_cast<uint8_t>(byte_dist(rng));
+                    __half d = __float2half(0.01f * (1 + (r % 4)));
+                    std::memcpy(blk + 208, &d, 2);
+                    cpu_dequant_q6_k_block(blk, ref_w.data() + r * K + b * 256);
+                }
+            }
+            sonic::CudaBuffer d_w(h_w.size());
+            SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+            sonic::CudaBuffer d_rep(sonic::kernels::repacked_q6_k_bytes(N, K));
+            sonic::kernels::repack_q6_k(d_w.data(), d_rep.data(), N, K, nullptr);
+
+            // Check get_rows_repacked_q6_k
+            int32_t ids[3] = {0, 17, 127};
+            sonic::CudaBuffer d_ids(sizeof(ids)), d_rows(3 * K * sizeof(float));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_ids.data(), ids, sizeof(ids), cudaMemcpyHostToDevice));
+            sonic::kernels::get_rows_repacked_q6_k(d_rep.data(), d_ids.as<int32_t>(), d_rows.as<float>(), 3, N, K, 2.0f, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_rows(3 * K);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_rows.data(), d_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float gr_err = 0.0f, gr_mag = 1.0f;
+            for (int ri = 0; ri < 3; ++ri) {
+                for (int k = 0; k < K; ++k) {
+                    const float ref = 2.0f * ref_w[ids[ri] * K + k];
+                    gr_mag = std::max(gr_mag, std::fabs(ref));
+                    gr_err = std::max(gr_err, std::fabs(h_rows[ri * K + k] - ref));
+                }
+            }
+            EXPECT_NEAR(gr_err / gr_mag, 0.0f, 1e-3, "get_rows_repacked_q6_k relative accuracy");
+
+            // Check M=1 DP4A
+            sonic::kernels::matmul_repacked_q6_k_q8_1_m1(
+                d_rep.data(), d_q8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), N, K, 0.0f, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_y1(N);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_y1.data(), d_y.data(), N * sizeof(float), cudaMemcpyDeviceToHost));
+            double max_mag = 1.0, max_err = 0.0;
+            for (int r = 0; r < N; ++r) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[k];
+                max_mag = std::max(max_mag, std::fabs(ref));
+                max_err = std::max(max_err, std::fabs(h_y1[r] - ref));
+            }
+            EXPECT_NEAR(max_err / max_mag, 0.0, 0.008, "RepackedQ6K M=1 DP4A relative error");
+
+            // Check M=1 Q4_G32 quantized LM Head helper
+            {
+                sonic::CudaBuffer d_q4_qs(static_cast<size_t>(N) * (K / 32) * 16);
+                sonic::CudaBuffer d_q4_sc(static_cast<size_t>(N) * (K / 32) * sizeof(uint16_t));
+                sonic::kernels::quantize_repacked_q6_k_to_q4_g32(d_rep.data(), d_q4_qs.data(), d_q4_sc.data(), N, K, nullptr);
+                sonic::kernels::matmul_q4_g32_q8_1_m1_softcap(d_q4_qs.data(), d_q4_sc.data(),
+                                                               d_q8.as<sonic::kernels::BlockQ8_1>(),
+                                                               d_y.as<float>(), N, K, 0.0f, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_yq4(N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_yq4.data(), d_y.data(), N * sizeof(float), cudaMemcpyDeviceToHost));
+                double sq_e = 0.0, sq_r = 0.0;
+                for (int r = 0; r < N; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[k];
+                    const double df = h_yq4[r] - ref;
+                    sq_e += df * df;
+                    sq_r += ref * ref;
+                }
+                // Theoretical symmetric 4-bit [-7..+7] quantization L2 floor on uniform Q6_K is ~7.2% (+ Q8_1)
+                EXPECT_NEAR(std::sqrt(sq_e / std::max(sq_r, 1e-12)), 0.0, 0.09, "Q4_G32 LM Head relative L2 error");
+            }
+
+            // Check M=5, 12, 70 FP16 TC
+            for (int test_m : {5, 12, M_MAX}) {
+                sonic::kernels::matmul_repacked_q6_k_f16(
+                    d_rep.data(), d_xf16.data(), d_y.data(), false, test_m, N, K, 0.0f, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(test_m * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double mm = 1.0, me = 0.0;
+                for (int m = 0; m < test_m; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) ref += static_cast<double>(ref_w[r * K + k]) * h_x[m * K + k];
+                        mm = std::max(mm, std::fabs(ref));
+                        me = std::max(me, std::fabs(h_y[m * N + r] - ref));
+                    }
+                }
+                EXPECT_NEAR(me / mm, 0.0, 0.003, "RepackedQ6K m16n8k16 FP16 TC relative error");
+            }
+        }
+    }
     test_rmsnorm_and_rope();
     test_kv_cache_and_flash_attention();
     test_tokenizer_real_gemma4();
@@ -528,4 +726,7 @@ int main() {
         std::fprintf(stderr, "\nTESTS FAILED (%d failures)\n", g_failures);
         return 1;
     }
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "\nUNCAUGHT EXCEPTION: %s\n", e.what());
+    return 99;
 }

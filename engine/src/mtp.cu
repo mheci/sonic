@@ -180,9 +180,16 @@ void Gemma4MtpDrafter::run_draft_steps_body(const ManagedTensor* target_tok_embd
         }
 
         // 1. x = target_tok_embd[*d_tok_id_] * sqrt(2560)
-        kernels::get_rows_f32(target_tok_embd->gpu_ptr, target_tok_embd->meta.dtype,
-                              d_tok_id_.as<int32_t>(), d_x_target_.as<float>(),
-                              1, d_backbone_, target_embd_scale, stream);
+        if (target_tok_embd->repacked && target_tok_embd->meta.dtype == DType::Q6_K) {
+            kernels::get_rows_repacked_q6_k(target_tok_embd->gpu_ptr,
+                                            d_tok_id_.as<int32_t>(), d_x_target_.as<float>(),
+                                            1, static_cast<int>(target_tok_embd->meta.dims[1]),
+                                            d_backbone_, target_embd_scale, stream);
+        } else {
+            kernels::get_rows_f32(target_tok_embd->gpu_ptr, target_tok_embd->meta.dtype,
+                                  d_tok_id_.as<int32_t>(), d_x_target_.as<float>(),
+                                  1, d_backbone_, target_embd_scale, stream);
+        }
 
         // 2. xh = concat(x, h_state) -> [5120]
         kernels::concat_last_dim(d_x_target_.as<float>(), d_backbone_,

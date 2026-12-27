@@ -751,8 +751,9 @@ bool try_flash_attn_prefill_tc(
     int BQ = static_cast<int>(avail_sp / std::max<size_t>(1, bytes_per_q_tok));
     const int max_bq_in = static_cast<int>(ws->f16_input_scratch_bytes /
                                            (static_cast<size_t>(gqa) * head_dim * 2 * sizeof(__half)));
-    // Tile BQ <= 256 so causal + SWA local KV window slicing cuts wasted masked FLOPs by 1.33x-2.0x!
-    BQ = std::min({BQ, max_bq_in, n_tokens, 256});
+    // Tile BQ <= 512 for short-to-medium prefill (cuts launch count 2x!) and <= 256 for long-context causal slicing
+    const int bq_cap = (kv_len <= 1024) ? 512 : 256;
+    BQ = std::min({BQ, max_bq_in, n_tokens, bq_cap});
     if (BQ < 16) return false;
 
     uint8_t* w_base = static_cast<uint8_t*>(ws->f16_weight_scratch);

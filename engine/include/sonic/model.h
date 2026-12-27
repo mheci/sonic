@@ -83,6 +83,7 @@ public:
     virtual Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) = 0;
     virtual Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) = 0;
     virtual void unload() = 0;
+    virtual void set_lm_head_q4(bool /*enable*/) {}
 
     virtual Status forward(const ForwardRequest& req,
                            PagedKVCache& kv,
@@ -112,6 +113,7 @@ public:
     Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) override;
     Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) override;
     void unload() override;
+    void set_lm_head_q4(bool enable) override { lm_head_q4_opt_ = enable; }
 
     Status forward(const ForwardRequest& req,
                    PagedKVCache& kv,
@@ -164,6 +166,10 @@ private:
     std::vector<LayerWeights> layers_;
 
     bool all_compute_on_vram_ = false;
+    bool lm_head_q4_opt_ = false;
+    bool use_lm_head_q4_ = false;
+    CudaBuffer w_lm_q4_qs_;
+    CudaBuffer w_lm_q4_scales_;
 
     // Reusable activation scratch buffers
     int scratch_max_tok_ = 0;
@@ -190,7 +196,9 @@ private:
     CudaBuffer d_f16_w_scratch_;
     CudaBuffer d_f16_x_scratch_;
     CudaBuffer d_f16_y_scratch_;
-    CudaBuffer d_q8_x_;        // DP4A Q8_1 quantized activation scratch
+    CudaBuffer d_q8_x_;        // DP4A / small-M INT8 TC Q8_1 activation scratch
+    CudaBuffer d_q8k_x_;       // Prefill INT8 TC Q8_K super-block activation scratch
+    CudaBuffer d_fp8_scales_;  // Device float pool: [0..1023] per-tensor W scales, [1024..1027] dynamic X scales
 
     // Single-token decode, MTP M=2..8 verify & Prefill pruned-tail CUDA Graph state
     cudaGraph_t decode_graph_ = nullptr;

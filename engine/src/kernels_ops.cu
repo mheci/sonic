@@ -183,6 +183,98 @@ __global__ void kernel_rms_norm_residual_add(
     }
 }
 
+__global__ void kernel_rms_norm_residual_add_f16_in(
+    const __half* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ residual,
+    const float* __restrict__ d_out_scale,
+    int n_rows,
+    int dim,
+    float eps) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const __half* xr = x + static_cast<size_t>(row) * dim;
+    float* rr = residual + static_cast<size_t>(row) * dim;
+
+    const int dim4 = dim >> 2;
+    const uint2* xr4 = reinterpret_cast<const uint2*>(xr);
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+        const uint2 u = __ldg(xr4 + i);
+        __half2 h0, h1; memcpy(&h0, &u.x, 4); memcpy(&h1, &u.y, 4);
+        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+    }
+    const float inv_rms = rsqrtf(block_sum(ss) / static_cast<float>(dim) + eps);
+    const float out_sc = d_out_scale ? __ldg(d_out_scale) : 1.0f;
+
+    float4* rr4 = reinterpret_cast<float4*>(rr);
+    const float4* w4 = weight ? reinterpret_cast<const float4*>(weight) : nullptr;
+    for (int i = threadIdx.x; i < dim4; i += blockDim.x) {
+        const uint2 u = __ldg(xr4 + i);
+        __half2 h0, h1; memcpy(&h0, &u.x, 4); memcpy(&h1, &u.y, 4);
+        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        const float4 r = rr4[i];
+        float4 nv;
+        if (w4) {
+            const float4 w = __ldg(w4 + i);
+            nv = make_float4(f0.x * inv_rms * w.x, f0.y * inv_rms * w.y,
+                             f1.x * inv_rms * w.z, f1.y * inv_rms * w.w);
+        } else {
+            nv = make_float4(f0.x * inv_rms, f0.y * inv_rms, f1.x * inv_rms, f1.y * inv_rms);
+        }
+        rr4[i] = make_float4((r.x + nv.x) * out_sc, (r.y + nv.y) * out_sc,
+                             (r.z + nv.z) * out_sc, (r.w + nv.w) * out_sc);
+    }
+}
+
+__global__ void kernel_rms_norm_rope_neox(
+    float* __restrict__ x,
+    const float* __restrict__ weight,
+    const int32_t* __restrict__ d_pos,
+    const float* __restrict__ rope_freqs,
+    int n_tokens,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    float freq_base) {
+    const int tok = blockIdx.x;
+    const int h   = blockIdx.y;
+    if (tok >= n_tokens || h >= n_heads) return;
+
+    float* vec = x + (static_cast<size_t>(tok) * n_heads + h) * head_dim;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float v = vec[i];
+        ss += v * v;
+    }
+    const float inv_rms = rsqrtf(block_sum(ss) / static_cast<float>(head_dim) + eps);
+    const int pos = d_pos[tok];
+    const int half = rope_dim >> 1;
+
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float x0 = vec[i] * inv_rms;
+        float x1 = vec[i + half] * inv_rms;
+        if (weight) {
+            x0 *= __ldg(weight + i);
+            x1 *= __ldg(weight + i + half);
+        }
+        const float freq_factor = rope_freqs ? __ldg(rope_freqs + i) : 1.0f;
+        const float inv_freq = powf(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(pos) * inv_freq / freq_factor;
+        float s, c;
+        __sincosf(theta, &s, &c);
+        vec[i]        = x0 * c - x1 * s;
+        vec[i + half] = x0 * s + x1 * c;
+    }
+    for (int i = rope_dim + threadIdx.x; i < head_dim; i += blockDim.x) {
+        float v = vec[i] * inv_rms;
+        if (weight) v *= __ldg(weight + i);
+        vec[i] = v;
+    }
+}
+
 __global__ void kernel_layer_norm(
     const float* __restrict__ x,
     const float* __restrict__ weight,
@@ -758,6 +850,27 @@ void argmax_batch_gpu(const float* d_logits,
 
 void increment_i32_gpu(int32_t* d_val, cudaStream_t stream) {
     kernel_inc_i32<<<1, 1, 0, stream>>>(d_val);
+}
+
+void rms_norm_residual_add_f16_in(const void* x_f16, const float* weight, float* residual_inout,
+                                  const float* d_out_scale, int n_rows, int dim, float eps, cudaStream_t stream) {
+    if (n_rows <= 0) return;
+    int threads = 256;
+    if (dim >= 2048) threads = 512;
+    kernel_rms_norm_residual_add_f16_in<<<n_rows, threads, 0, stream>>>(
+        static_cast<const __half*>(x_f16), weight, residual_inout, d_out_scale, n_rows, dim, eps);
+}
+
+void rms_norm_rope_inplace(float* x, const float* norm_weight, const int32_t* d_positions,
+                           const float* rope_freqs, int n_tokens, int n_heads,
+                           int head_dim, int rope_dim, float eps, float freq_base, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_heads <= 0) return;
+    dim3 grid(static_cast<unsigned>(n_tokens), static_cast<unsigned>(n_heads));
+    int threads = std::min(256, std::max(32, head_dim / 2));
+    // Round up to multiple of 32 for block_sum
+    threads = ((threads + 31) / 32) * 32;
+    kernel_rms_norm_rope_neox<<<grid, threads, 0, stream>>>(
+        x, norm_weight, d_positions, rope_freqs, n_tokens, n_heads, head_dim, rope_dim, eps, freq_base);
 }
 
 void moe_topk_softmax(const float* router_logits, int32_t* topk_indices, float* topk_weights,
