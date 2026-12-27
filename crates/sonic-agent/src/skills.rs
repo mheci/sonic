@@ -1153,7 +1153,11 @@ pub fn parse_agent_skill_md(
     raw: &str,
     fallback_name: &str,
 ) -> Result<(AgentSkillFrontmatter, String), AgentError> {
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized: std::borrow::Cow<'_, str> = if raw.contains("\r\n") {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     let mut fm = AgentSkillFrontmatter {
         name: fallback_name.to_owned(),
         ..AgentSkillFrontmatter::default()
@@ -1171,7 +1175,7 @@ pub fn parse_agent_skill_md(
             .unwrap_or(after);
         trimmed.trim_start_matches('\n').to_owned()
     } else {
-        normalized
+        normalized.into_owned()
     };
 
     if fm.name.is_empty() && !fallback_name.is_empty() {

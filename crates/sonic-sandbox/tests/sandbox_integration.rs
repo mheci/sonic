@@ -970,3 +970,45 @@ async fn runtime_session_audit_air_gap_and_secret_redaction_integration() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn secret_redactor_zero_alloc_cow_fast_path_and_parallel_grep_jail() {
+    let redactor = SecretRedactor::new();
+    let clean = "compiled 42 crates in 1.18s without errors";
+    match redactor.redact_cow(clean) {
+        std::borrow::Cow::Borrowed(ptr_slice) => {
+            assert_eq!(ptr_slice.as_ptr(), clean.as_ptr());
+        }
+        std::borrow::Cow::Owned(_) => panic!("expected zero-alloc Cow::Borrowed on clean text"),
+    }
+
+    let dirty = "Authorization: ghp_1234567890abcdef1234567890abcdef1234";
+    match redactor.redact_cow(dirty) {
+        std::borrow::Cow::Borrowed(_) => panic!("expected Cow::Owned when secret is redacted"),
+        std::borrow::Cow::Owned(scrubbed) => {
+            assert!(scrubbed.contains("[REDACTED:GITHUB_PAT]"));
+            assert!(!scrubbed.contains("ghp_1234"));
+        }
+    }
+
+    let ws = temp_dir("parallel_grep");
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+    for idx in 0..24usize {
+        std::fs::write(
+            ws.join("src").join(format!("mod_{idx:02}.rs")),
+            format!("pub fn worker_{idx}() {{\n    let tag = \"SONIC_PARALLEL_SENTINEL\";\n}}\n"),
+        )
+        .expect("write source file");
+    }
+    // Denied `.env` must never be leaked by parallel `grep_search`.
+    std::fs::write(ws.join(".env"), "SONIC_PARALLEL_SENTINEL=top_secret\n").expect("write .env");
+
+    let runtime = SandboxRuntime::for_workspace(&ws, ApprovalMode::AutoSafe).expect("runtime");
+    let matches = runtime
+        .grep_search("SONIC_PARALLEL_SENTINEL", None, None, false, 100)
+        .expect("parallel grep");
+    assert_eq!(matches.len(), 24);
+    assert!(matches.iter().all(|m| !m.path.ends_with(".env")));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

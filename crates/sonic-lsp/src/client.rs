@@ -3,13 +3,13 @@
 use crate::error::LspError;
 use crate::protocol::{
     CodeAction, DocumentSymbol, Hover, InitializeResult, InlayHint, JSONRPC_VERSION,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, Location, LocationLink, LspDiagnostic,
-    Position, PublishDiagnosticsParams, Range, SymbolInformation, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, VersionedTextDocumentIdentifier, WorkspaceEdit,
+    JsonRpcNotification, JsonRpcResponse, Location, LocationLink, LspDiagnostic, Position,
+    PublishDiagnosticsParams, Range, SymbolInformation, TextDocumentIdentifier, WorkspaceEdit,
     path_to_file_uri,
 };
 use crate::telemetry::{LspTelemetry, ServerState};
 use crate::transport::{read_frame, write_frame};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -17,9 +17,59 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+#[derive(Serialize)]
+struct BorrowedRpcRequest<'a, P: Serialize> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<P>,
+}
+
+#[derive(Serialize)]
+struct BorrowedRpcNotification<'a, P: Serialize> {
+    jsonrpc: &'static str,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<P>,
+}
+
+#[derive(Serialize)]
+struct BorrowedDidOpenParams<'a> {
+    #[serde(rename = "textDocument")]
+    text_document: BorrowedTextDocumentItem<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedTextDocumentItem<'a> {
+    uri: &'a str,
+    language_id: &'a str,
+    version: i32,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedDidChangeParams<'a> {
+    text_document: BorrowedVersionedDocId<'a>,
+    content_changes: [BorrowedContentChange<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct BorrowedVersionedDocId<'a> {
+    uri: &'a str,
+    version: i32,
+}
+
+#[derive(Serialize)]
+struct BorrowedContentChange<'a> {
+    text: &'a str,
+}
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>>;
 type DiagnosticsCache = Arc<RwLock<HashMap<String, Vec<LspDiagnostic>>>>;
@@ -131,8 +181,9 @@ impl LspClient {
         let (closed_tx, closed_rx) = watch::channel(false);
 
         let writer_task = tokio::spawn(async move {
+            let mut buffered_writer = BufWriter::with_capacity(64 * 1024, &mut writer);
             while let Some(payload) = outbound_rx.recv().await {
-                if write_frame(&mut writer, &payload).await.is_err() {
+                if write_frame(&mut buffered_writer, &payload).await.is_err() {
                     break;
                 }
             }
@@ -247,6 +298,14 @@ impl LspClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, LspError> {
+        self.request_serialized(method, params).await
+    }
+
+    async fn request_serialized<P: Serialize>(
+        &self,
+        method: &str,
+        params: Option<P>,
+    ) -> Result<Value, LspError> {
         if self.is_closed() {
             return Err(LspError::Disconnected {
                 server_id: self.server_id.clone(),
@@ -255,10 +314,10 @@ impl LspClient {
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = JsonRpcRequest {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
+        let req = BorrowedRpcRequest {
+            jsonrpc: JSONRPC_VERSION,
             id,
-            method: method.to_owned(),
+            method,
             params,
         };
         let payload = serde_json::to_vec(&req)?;
@@ -309,15 +368,23 @@ impl LspClient {
 
     /// Sends a JSON-RPC 2.0 notification (fire-and-forget).
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), LspError> {
+        self.notify_serialized(method, params)
+    }
+
+    fn notify_serialized<P: Serialize>(
+        &self,
+        method: &str,
+        params: Option<P>,
+    ) -> Result<(), LspError> {
         if self.is_closed() {
             return Err(LspError::Disconnected {
                 server_id: self.server_id.clone(),
                 reason: "client transport already closed".to_owned(),
             });
         }
-        let notif = JsonRpcNotification {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            method: method.to_owned(),
+        let notif = BorrowedRpcNotification {
+            jsonrpc: JSONRPC_VERSION,
+            method,
             params,
         };
         let payload = serde_json::to_vec(&notif)?;
@@ -386,7 +453,7 @@ impl LspClient {
         self.notify("initialized", Some(json!({})))
     }
 
-    /// Sends `textDocument/didOpen`.
+    /// Sends `textDocument/didOpen` without cloning `text` into intermediate JSON values.
     pub fn did_open(
         &self,
         uri: &str,
@@ -394,34 +461,27 @@ impl LspClient {
         version: i32,
         text: &str,
     ) -> Result<(), LspError> {
-        let item = TextDocumentItem {
-            uri: uri.to_owned(),
-            language_id: language_id.to_owned(),
-            version,
-            text: text.to_owned(),
-        };
-        self.notify(
+        self.notify_serialized(
             "textDocument/didOpen",
-            Some(json!({ "textDocument": item })),
+            Some(BorrowedDidOpenParams {
+                text_document: BorrowedTextDocumentItem {
+                    uri,
+                    language_id,
+                    version,
+                    text,
+                },
+            }),
         )
     }
 
-    /// Sends full-document `textDocument/didChange`.
+    /// Sends full-document `textDocument/didChange` without cloning `text` into intermediate JSON values.
     pub fn did_change(&self, uri: &str, version: i32, text: &str) -> Result<(), LspError> {
-        let doc = VersionedTextDocumentIdentifier {
-            uri: uri.to_owned(),
-            version,
-        };
-        let changes = vec![TextDocumentContentChangeEvent {
-            range: None,
-            text: text.to_owned(),
-        }];
-        self.notify(
+        self.notify_serialized(
             "textDocument/didChange",
-            Some(json!({
-                "textDocument": doc,
-                "contentChanges": changes,
-            })),
+            Some(BorrowedDidChangeParams {
+                text_document: BorrowedVersionedDocId { uri, version },
+                content_changes: [BorrowedContentChange { text }],
+            }),
         )
     }
 
@@ -482,8 +542,12 @@ impl LspClient {
         if raw.is_null() {
             return Ok(Vec::new());
         }
-        if let Ok(hierarchical) = serde_json::from_value::<Vec<DocumentSymbol>>(raw.clone()) {
-            return Ok(hierarchical);
+        let Some(first) = raw.as_array().and_then(|arr| arr.first()) else {
+            return Ok(Vec::new());
+        };
+        let is_flat = first.get("location").is_some() && first.get("selectionRange").is_none();
+        if !is_flat {
+            return Ok(serde_json::from_value::<Vec<DocumentSymbol>>(raw)?);
         }
         let flat: Vec<SymbolInformation> = serde_json::from_value(raw)?;
         Ok(flat
@@ -639,20 +703,30 @@ fn dispatch_incoming(
     // Server notification (has `method`, no `id`).
     if value.get("method").is_some()
         && value.get("id").is_none()
-        && let Ok(notif) = serde_json::from_value::<JsonRpcNotification>(value)
+        && let Ok(mut notif) = serde_json::from_value::<JsonRpcNotification>(value)
     {
         telemetry.record_notification();
-        if notif.method == "textDocument/publishDiagnostics"
-            && let Some(params_val) = &notif.params
-            && let Ok(params) =
-                serde_json::from_value::<PublishDiagnosticsParams>(params_val.clone())
-        {
-            if let Ok(mut map) = diagnostics.write() {
-                map.insert(params.uri.clone(), params.diagnostics.clone());
+        if notif.method == "textDocument/publishDiagnostics" {
+            let parsed_params = if notif_tx.receiver_count() == 0 {
+                notif
+                    .params
+                    .take()
+                    .and_then(|v| serde_json::from_value::<PublishDiagnosticsParams>(v).ok())
+            } else {
+                notif.params.as_ref().and_then(|v| {
+                    serde_json::from_value::<PublishDiagnosticsParams>(v.clone()).ok()
+                })
+            };
+            if let Some(params) = parsed_params {
+                if let Ok(mut map) = diagnostics.write() {
+                    map.insert(params.uri.clone(), params.diagnostics.clone());
+                }
+                let _ = diag_tx.send(params);
             }
-            let _ = diag_tx.send(params);
         }
-        let _ = notif_tx.send(notif);
+        if notif_tx.receiver_count() > 0 {
+            let _ = notif_tx.send(notif);
+        }
     }
 }
 
@@ -661,28 +735,34 @@ fn parse_locations(raw: Value) -> Result<Vec<Location>, LspError> {
         return Ok(Vec::new());
     }
     if raw.is_object() {
-        if let Ok(loc) = serde_json::from_value::<Location>(raw.clone()) {
-            return Ok(vec![loc]);
-        }
-        if let Ok(link) = serde_json::from_value::<LocationLink>(raw.clone()) {
-            return Ok(vec![Location {
-                uri: link.target_uri,
-                range: link.target_selection_range,
-            }]);
-        }
-    }
-    if raw.is_array() {
-        if let Ok(locs) = serde_json::from_value::<Vec<Location>>(raw.clone()) {
-            return Ok(locs);
-        }
-        if let Ok(links) = serde_json::from_value::<Vec<LocationLink>>(raw) {
-            return Ok(links
-                .into_iter()
-                .map(|link| Location {
+        if raw.get("targetUri").is_some() {
+            if let Ok(link) = serde_json::from_value::<LocationLink>(raw) {
+                return Ok(vec![Location {
                     uri: link.target_uri,
                     range: link.target_selection_range,
-                })
-                .collect());
+                }]);
+            }
+        } else if let Ok(loc) = serde_json::from_value::<Location>(raw) {
+            return Ok(vec![loc]);
+        }
+        return Ok(Vec::new());
+    }
+    if raw.is_array() {
+        let Some(first) = raw.as_array().and_then(|arr| arr.first()) else {
+            return Ok(Vec::new());
+        };
+        if first.get("targetUri").is_some() {
+            if let Ok(links) = serde_json::from_value::<Vec<LocationLink>>(raw) {
+                return Ok(links
+                    .into_iter()
+                    .map(|link| Location {
+                        uri: link.target_uri,
+                        range: link.target_selection_range,
+                    })
+                    .collect());
+            }
+        } else if let Ok(locs) = serde_json::from_value::<Vec<Location>>(raw) {
+            return Ok(locs);
         }
     }
     Ok(Vec::new())

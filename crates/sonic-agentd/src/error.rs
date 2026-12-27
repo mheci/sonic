@@ -39,6 +39,12 @@ pub enum DaemonError {
     #[error("extension error: {0}")]
     Extension(#[from] sonic_ext::ExtError),
 
+    #[error("LSP error: {0}")]
+    Lsp(#[from] sonic_lsp::LspError),
+
+    #[error("checker error: {0}")]
+    Checker(#[from] sonic_checkers::CheckerError),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -62,9 +68,8 @@ impl DaemonError {
             Self::Download(_) => (StatusCode::BAD_GATEWAY, "download_error"),
             Self::Agent(err) => match err {
                 sonic_agent::AgentError::MemoryNotFound(_)
-                | sonic_agent::AgentError::ContextNotFound(_) => {
-                    (StatusCode::NOT_FOUND, "not_found")
-                }
+                | sonic_agent::AgentError::ContextNotFound(_)
+                | sonic_agent::AgentError::InboxNotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
                 _ => (StatusCode::BAD_REQUEST, "agent_error"),
             },
             Self::Sandbox(err) => match err {
@@ -84,6 +89,8 @@ impl DaemonError {
                 | sonic_ext::ExtError::Validation(_) => (StatusCode::BAD_REQUEST, "ext_error"),
                 _ => (StatusCode::INTERNAL_SERVER_ERROR, "ext_error"),
             },
+            Self::Lsp(_) => (StatusCode::BAD_REQUEST, "lsp_error"),
+            Self::Checker(_) => (StatusCode::BAD_REQUEST, "checker_error"),
             Self::Json(_) => (StatusCode::BAD_REQUEST, "json_error"),
             Self::Http(_) => (StatusCode::BAD_GATEWAY, "http_error"),
             Self::Io(_) | Self::Internal(_) => {

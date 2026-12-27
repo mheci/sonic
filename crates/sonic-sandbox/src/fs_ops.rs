@@ -201,7 +201,12 @@ pub fn list_dir(
         .filter_map(Result::ok)
     {
         let entry_path = entry.path();
-        if policy.resolve_and_check_path(entry_path).is_err() {
+        let allowed = if entry.path_is_symlink() {
+            policy.resolve_and_check_path(entry_path).is_ok()
+        } else {
+            policy.check_canonical_path(entry_path).is_ok()
+        };
+        if !allowed {
             continue;
         }
         let meta = entry.metadata().ok();
@@ -238,19 +243,30 @@ pub fn glob_files(
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(resolved) = policy.resolve_and_check_path(entry.path()) else {
-            continue;
+        let resolved = if entry.path_is_symlink() {
+            let Ok(r) = policy.resolve_and_check_path(entry.path()) else {
+                continue;
+            };
+            r
+        } else {
+            if policy.check_canonical_path(entry.path()).is_err() {
+                continue;
+            }
+            entry.path().to_path_buf()
         };
         let rel = resolved.strip_prefix(&base).unwrap_or(&resolved);
-        let rel_posix = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        if matcher.is_match(&rel_posix) || matcher.is_match(rel) {
+        if matcher.is_match(rel) {
             results.push(resolved);
             if results.len() >= max_results {
                 break;
+            }
+        } else {
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(rel_posix.as_str()) {
+                results.push(resolved);
+                if results.len() >= max_results {
+                    break;
+                }
             }
         }
     }
@@ -267,6 +283,9 @@ pub fn grep_search(
     case_insensitive: bool,
     max_results: usize,
 ) -> Result<Vec<GrepMatch>, SandboxError> {
+    if max_results == 0 {
+        return Ok(Vec::new());
+    }
     let base = match base_dir {
         Some(dir) => policy.resolve_and_check_path(dir)?,
         None => policy.workspace_root().to_path_buf(),
@@ -280,7 +299,9 @@ pub fn grep_search(
         None => None,
     };
 
-    let mut matches = Vec::new();
+    let max_file_bytes = policy.limits().max_file_read_bytes;
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+
     for entry in WalkDir::new(&base)
         .into_iter()
         .filter_entry(|e| e.file_name() != ".git" && e.file_name() != "target")
@@ -289,40 +310,107 @@ pub fn grep_search(
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(resolved) = policy.resolve_and_check_path(entry.path()) else {
-            continue;
+        let resolved = if entry.path_is_symlink() {
+            let Ok(r) = policy.resolve_and_check_path(entry.path()) else {
+                continue;
+            };
+            r
+        } else {
+            if policy.check_canonical_path(entry.path()).is_err() {
+                continue;
+            }
+            entry.path().to_path_buf()
         };
         if let Some(ref gm) = glob_matcher {
             let rel = resolved.strip_prefix(&base).unwrap_or(&resolved);
-            let file_name = resolved
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !gm.is_match(rel) && !gm.is_match(&file_name) {
+            let matched = gm.is_match(rel)
+                || resolved
+                    .file_name()
+                    .is_some_and(|name| gm.is_match(Path::new(name)));
+            if !matched {
                 continue;
             }
         }
+        candidate_files.push(resolved);
+    }
 
-        let Ok(bytes) = std::fs::read(&resolved) else {
-            continue;
+    let scan_single = |path: &PathBuf, cap: usize| -> Vec<GrepMatch> {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Vec::new();
         };
-        if bytes.len() > policy.limits().max_file_read_bytes || bytes.contains(&0) {
-            continue;
-        }
+        if bytes.len() > max_file_bytes || bytes.contains(&0) {
+            return Vec::new();
+        };
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
+            return Vec::new();
         };
-
+        let mut local = Vec::new();
         for (idx, line) in text.lines().enumerate() {
             if regex.is_match(line) {
-                matches.push(GrepMatch {
-                    path: resolved.clone(),
+                local.push(GrepMatch {
+                    path: path.clone(),
                     line_number: idx + 1,
                     line_text: line.to_owned(),
                 });
-                if matches.len() >= max_results {
-                    return Ok(matches);
+                if local.len() >= cap {
+                    break;
                 }
+            }
+        }
+        local
+    };
+
+    if candidate_files.len() < 16 {
+        let mut matches = Vec::new();
+        for path in &candidate_files {
+            let rem = max_results.saturating_sub(matches.len());
+            if rem == 0 {
+                break;
+            }
+            matches.extend(scan_single(path, rem));
+        }
+        return Ok(matches);
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .min(candidate_files.len());
+    let chunk_size = candidate_files.len().div_ceil(workers);
+    let found_total = std::sync::atomic::AtomicUsize::new(0);
+
+    let chunk_results: Vec<Vec<GrepMatch>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in candidate_files.chunks(chunk_size) {
+            let found_ref = &found_total;
+            let scan_ref = &scan_single;
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::new();
+                for path in chunk {
+                    if found_ref.load(std::sync::atomic::Ordering::Relaxed) >= max_results {
+                        break;
+                    }
+                    let hits = scan_ref(path, max_results);
+                    if !hits.is_empty() {
+                        found_ref.fetch_add(hits.len(), std::sync::atomic::Ordering::Relaxed);
+                        out.extend(hits);
+                    }
+                }
+                out
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut matches = Vec::with_capacity(max_results.min(64));
+    for part in chunk_results {
+        for item in part {
+            matches.push(item);
+            if matches.len() >= max_results {
+                return Ok(matches);
             }
         }
     }
