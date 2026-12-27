@@ -157,6 +157,45 @@ void matmul_fp8_cublaslt(const void* W_fp8, const float* d_w_scale,
                          cudaStream_t stream);
 
 // Single-launch wave-saturating Q+K(+V) GEMV for M=1 (eliminates wave quantization & 36 launches!)
+// Fused M=2..32 small-M TC kernels (Q+K(+V), Gate+Up+GeGLU->direct Q8_1/F16, PLE 4-in-1, BF16 TC)
+void matmul_repacked_q4_k_qkv_tc_small_m(const void* Wq_repacked, int Nq, float* Yq,
+                                         const void* Wk_repacked, int Nk, float* Yk,
+                                         const void* Wv_repacked, int Nv, float* Yv,
+                                         const BlockQ8_1* X_q8, int M, int K, cudaStream_t stream);
+
+void matmul_repacked_q4_k_gate_up_geglu_direct_small_m(const void* W_gate_repacked,
+                                                       const void* W_up_repacked,
+                                                       const BlockQ8_1* X_q8,
+                                                       void* Y_f16_out,
+                                                       BlockQ8_1* Y_q8_out,
+                                                       int M, int N, int K,
+                                                       cudaStream_t stream);
+
+void ple_gate_gelu_mul_small_m(const void* W_ple_gate_repacked,
+                               const BlockQ8_1* X_q8,
+                               const float* ple_il,
+                               void* Y_f16_out,
+                               BlockQ8_1* Y_q8_out,
+                               int M, int N, int K,
+                               cudaStream_t stream);
+
+void matmul_bf16_tc(cublasHandle_t cublas,
+                    const void* W_bf16,
+                    const float* X_f32,
+                    void* x_bf16_scratch,
+                    float* Y_f32,
+                    int M, int N, int K,
+                    cudaStream_t stream);
+
+void cast_bf16_to_f16(const void* src_bf16, void* dst_f16, int64_t n, cudaStream_t stream);
+void matmul_f16_tc_f32out(cublasHandle_t cublas,
+                          const void* W_f16,
+                          const float* X_f32,
+                          void* x_f16_scratch,
+                          float* Y_f32,
+                          int M, int N, int K,
+                          cudaStream_t stream);
+
 void matmul_repacked_q4_k_qkv_m1(const void* Wq_repacked, int Nq, float* Yq,
                                  const void* Wk_repacked, int Nk, float* Yk,
                                  const void* Wv_repacked, int Nv, float* Yv,
@@ -181,6 +220,16 @@ void matmul_q4_g32_q8_1_m1_softcap(const void* W_qs, const void* W_scales_f16,
 void matmul_fp8_rowwise_m1_anyk(const void* W_fp8, const float* W_scales,
                                 const float* X, float* Y,
                                 int N, int K, cudaStream_t stream);
+void matmul_fp8_rowwise_concat2_m1(const void* W_fp8, const float* W_scales,
+                                   const float* X0, const float* X1, float* Y,
+                                   int N, int K_half, cudaStream_t stream);
+void matmul_fp8_rowwise_rmsnorm256_m1(const void* W_fp8, const float* W_scales,
+                                      const float* X, const float* norm_w, float eps,
+                                      float* Y, int N, cudaStream_t stream);
+void matmul_fp8_rowwise_rmsnorm256_gate_up_geglu_m1(const void* W_gate_fp8, const float* S_gate,
+                                                    const void* W_up_fp8, const float* S_up,
+                                                    const float* X, const float* norm_w, float eps,
+                                                    float* Y, int N, cudaStream_t stream);
 void matmul_fp8_rowwise_gate_up_geglu_m1(const void* W_gate_fp8, const float* S_gate,
                                          const void* W_up_fp8, const float* S_up,
                                          const float* X, float* Y,
@@ -193,6 +242,26 @@ void matmul_q4_g32_lm_top2_m1(const void* W_qs, const void* W_scales_f16,
                               int32_t* d_top1_a, int32_t* d_top1_b,
                               int32_t* d_top2_out, float* d_margin_out,
                               cudaStream_t stream);
+void matmul_fp8_lm_top2_m1(const void* W_fp8, const float* W_scales,
+                           const float* X_f32, int N, int K,
+                           void* d_scratch,
+                           int32_t* d_top1_a, int32_t* d_top1_b,
+                           int32_t* d_top2_out, float* d_margin_out,
+                           cudaStream_t stream);
+
+// Batched B-wide (B <= 8) L2-pinned Assistant Branch Expansion kernels (1 weight read for ALL B branches!)
+void matmul_fp8_rowwise_batched_anyk(const void* W_fp8, const float* W_scales,
+                                     const float* X, float* Y,
+                                     int B, int N, int K, cudaStream_t stream);
+void matmul_fp8_rowwise_gate_up_geglu_batched(const void* W_gate_fp8, const float* S_gate,
+                                              const void* W_up_fp8, const float* S_up,
+                                              const float* X, float* Y,
+                                              int B, int N, int K, cudaStream_t stream);
+void matmul_q4_g32_lm_top1_batched(const void* W_qs, const void* W_scales_f16,
+                                   const float* X_f32, int B, int N, int K,
+                                   void* d_scratch,
+                                   int32_t* d_out_a, int32_t* d_out_b,
+                                   cudaStream_t stream);
 
 void matmul_repacked_q4_k_q8_1(const void* W_repacked,
                                const BlockQ8_1* X_q8,
@@ -239,6 +308,34 @@ void matmul_repacked_q6_k_q8_1_m1(const void* W_repacked,
                                   int K,
                                   float softcap,
                                   cudaStream_t stream);
+
+// Fused Zero-Logits-Write Greedy Argmax LM Head (100% lossless since softcap is strictly monotone!):
+// Eliminates 1-33.6 MB logits write/read, tanhf softcap, and separate argmax passes!
+void matmul_repacked_q6_k_q8_1_m1_argmax(const void* W_repacked,
+                                         const BlockQ8_1* X_q8,
+                                         int32_t* d_out_id,
+                                         void* d_scratch,
+                                         int N,
+                                         int K,
+                                         cudaStream_t stream);
+
+void matmul_q4_g32_q8_1_m1_argmax(const void* W_qs,
+                                  const void* W_scales_f16,
+                                  const BlockQ8_1* X_q8,
+                                  int32_t* d_out_id,
+                                  void* d_scratch,
+                                  int N,
+                                  int K,
+                                  cudaStream_t stream);
+
+void matmul_repacked_q6_k_f16_argmax(const void* W_repacked,
+                                     const void* X_f16,
+                                     int32_t* d_out_ids,
+                                     void* d_scratch,
+                                     int M,
+                                     int N,
+                                     int K,
+                                     cudaStream_t stream);
 
 void matmul_repacked_q6_k_f16(const void* W_repacked,
                               const void* X_f16,
@@ -371,8 +468,9 @@ void geglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaSt
 // SwiGLU: out[i] = silu(gate[i]) * up[i]
 void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t stream);
 
-// Standalone GeLU (tanh approximation) and SiLU
+// Standalone GeLU (tanh approximation), fused GeLU*mul, and SiLU
 void gelu_tanh_f32(const float* x, float* out, int64_t n, cudaStream_t stream);
+void gelu_mul_f32(float* x_inout, const float* mul_src, int64_t n, cudaStream_t stream);
 void silu_f32(const float* x, float* out, int64_t n, cudaStream_t stream);
 
 // Final logit softcapping: out[i] = cap * tanhf(x[i] / cap)
