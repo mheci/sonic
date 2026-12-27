@@ -8,6 +8,7 @@ use chrono::Utc;
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
 
+use crate::config::{SettingsSection, SonicConfig};
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
     LocalRuntimeStatus,
@@ -61,14 +62,14 @@ impl CenterView {
     #[must_use]
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Session => "Chat",
+            Self::Session => "Home",
             Self::Skills => "Skills",
             Self::Swarm => "Swarm",
-            Self::Diagnostics => "LSP",
-            Self::Sandbox => "Box",
-            Self::Terminal => "PTY",
-            Self::Worktrees => "Diff",
-            Self::Settings => "Set",
+            Self::Diagnostics => "Checks",
+            Self::Sandbox => "Sandbox",
+            Self::Terminal => "Terminal",
+            Self::Worktrees => "Diffs",
+            Self::Settings => "Settings",
         }
     }
 
@@ -76,13 +77,13 @@ impl CenterView {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Session => "Session Timeline",
-            Self::Skills => "Skills Manager (SKILL.md · skills.sh)",
-            Self::Swarm => "Sub-Agent Swarm (15 Roles)",
-            Self::Diagnostics => "LSP & Checkers Unified Diagnostics",
-            Self::Sandbox => "Per-Session Linux Sandbox & Audit",
-            Self::Terminal => "Sandbox Terminal (PTY)",
-            Self::Worktrees => "Git Worktrees & Split Diff",
-            Self::Settings => "Local-Only Settings & Locale",
+            Self::Skills => "Skills Manager",
+            Self::Swarm => "Sub-Agent Swarm",
+            Self::Diagnostics => "Diagnostics & Checks",
+            Self::Sandbox => "Session Sandbox & Audit",
+            Self::Terminal => "Sandbox Terminal",
+            Self::Worktrees => "Worktrees & Diff Review",
+            Self::Settings => "Workspace Settings",
         }
     }
 }
@@ -222,6 +223,11 @@ pub struct SonicLinuxApp {
     pub search_input: TextEdit,
     pub palette_input: TextEdit,
     pub terminal_input: TextEdit,
+    pub project_dir_input: TextEdit,
+    pub settings_section: SettingsSection,
+    pub working_expanded: bool,
+    pub subagents_expanded: bool,
+    pub config: SonicConfig,
     pub inbox: InboxState,
     pub harness: HarnessState,
     pub runtime: LocalRuntimeStatus,
@@ -240,6 +246,7 @@ impl SonicLinuxApp {
         let now = Utc::now();
         let inbox = InboxState::seeded(now);
         let harness = HarnessState::initialize(&workspace_root);
+        let config = SonicConfig::seeded(&workspace_root);
 
         Self {
             workspace_root,
@@ -251,11 +258,11 @@ impl SonicLinuxApp {
             inbox_filters_open: false,
             sidebar_open: true,
             drawer_open: false,
-            drawer_tab: DrawerTab::Diff,
+            drawer_tab: DrawerTab::Swarm,
             capabilities_popover_open: false,
             palette_open: false,
             search_bar_open: false,
-            speed_mode: true,
+            speed_mode: config.engine.speculative_mtp_tree,
             autonomy: AutonomyLevel::AutoSafe,
             reasoning_effort: ReasoningEffort::High,
             active_model_idx: 0,
@@ -272,6 +279,11 @@ impl SonicLinuxApp {
             search_input: TextEdit::new(""),
             palette_input: TextEdit::new(""),
             terminal_input: TextEdit::new(""),
+            project_dir_input: TextEdit::new(""),
+            settings_section: SettingsSection::LocalLlm,
+            working_expanded: true,
+            subagents_expanded: true,
+            config,
             inbox,
             harness,
             runtime: LocalRuntimeStatus::default(),
@@ -280,10 +292,19 @@ impl SonicLinuxApp {
         }
     }
 
-    /// Creates the live desktop instance bound to the detected workspace root.
+    /// Creates the live desktop instance bound to the detected workspace root,
+    /// loading persisted `~/.sonic/config.toml` and opening directly into the active workstation.
     #[must_use]
     pub fn new_live() -> Self {
-        Self::new_headless(detect_workspace_root())
+        let ws = detect_workspace_root();
+        let mut app = Self::new_headless(ws.clone());
+        app.config = SonicConfig::load_or_seeded(&ws);
+        app.speed_mode = app.config.engine.speculative_mtp_tree;
+        app.tokens.font_scale = (f32::from(app.config.font_scale_pct) / 100.0).clamp(0.85, 1.25);
+        app.home_landing = false;
+        app.drawer_open = true;
+        app.drawer_tab = DrawerTab::Swarm;
+        app
     }
 
     /// Rune `setup` hook: starts the strictly local-only daemon bridge (`127.0.0.1`).
@@ -805,6 +826,90 @@ impl SonicLinuxApp {
         if filter == InboxFilter::Settled {
             self.inbox.settled_expanded = true;
         }
+    }
+
+    pub fn save_config_to_disk(&mut self) {
+        self.config.engine.speculative_mtp_tree = self.speed_mode;
+        self.config.engine.default_model = self.active_model().to_owned();
+        match self.config.save_to_disk() {
+            Ok(path) => {
+                self.harness
+                    .audit_log
+                    .append("config.save", &path.display().to_string(), "ALLOW");
+                self.last_notice = Some(format!("Saved configuration to {}", path.display()));
+            }
+            Err(err) => {
+                self.last_notice = Some(format!("Config save failed: {err}"));
+            }
+        }
+    }
+
+    pub fn add_project_from_input(&mut self) {
+        let dir = self.project_dir_input.text.clone();
+        match self.config.add_project_directory(&dir) {
+            Ok(name) => {
+                if !self.inbox.projects.iter().any(|p| p == &name) {
+                    self.inbox.projects.push(name.clone());
+                }
+                self.project_dir_input.text.clear();
+                self.project_dir_input.focus = 0;
+                self.project_dir_input.anchor = 0;
+                self.harness
+                    .audit_log
+                    .append("project.register", &dir, "ALLOW");
+                self.last_notice = Some(format!("Registered project directory `{name}`"));
+            }
+            Err(err) => {
+                self.last_notice = Some(err);
+            }
+        }
+    }
+
+    pub fn select_project_workspace(&mut self, idx: usize) {
+        if let Some(proj) = self.config.projects.get(idx).cloned() {
+            self.inbox.active_project = proj.name.clone();
+            self.workspace_root = PathBuf::from(&proj.path);
+            self.set_sandbox_profile(proj.sandbox_override);
+            self.last_notice = Some(format!(
+                "Active workspace: {} ({})",
+                proj.name,
+                proj.sandbox_override.label()
+            ));
+        }
+    }
+
+    pub fn set_font_scale_pct(&mut self, pct: u16) {
+        self.config.font_scale_pct = pct.clamp(85, 125);
+        self.tokens.font_scale = f32::from(self.config.font_scale_pct) / 100.0;
+    }
+
+    pub fn cycle_context_window(&mut self) {
+        self.config.engine.context_window_k = match self.config.engine.context_window_k {
+            32 => 64,
+            64 => 128,
+            128 => 256,
+            _ => 32,
+        };
+    }
+
+    pub fn cycle_concurrent_streams(&mut self) {
+        self.config.engine.max_concurrent_streams = match self.config.engine.max_concurrent_streams
+        {
+            1 => 2,
+            2 => 4,
+            4 => 8,
+            _ => 1,
+        };
+    }
+
+    pub fn cycle_temperature(&mut self) {
+        self.config.engine.temperature = if self.config.engine.temperature < 0.1 {
+            0.2
+        } else if self.config.engine.temperature < 0.4 {
+            0.6
+        } else {
+            0.0
+        };
     }
 }
 

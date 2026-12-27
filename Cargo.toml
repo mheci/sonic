@@ -42,6 +42,8 @@ dirs = "6"
 sha2 = "0.10"
 url = "2"
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["markdown", "syntax"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["slim-web-icons"] }
 
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2

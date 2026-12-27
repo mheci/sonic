@@ -47,7 +47,11 @@ fn main() {
                     .get(i + 1)
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("sonic-desktop.png"));
-                match sonic_desktop::render_headless_screenshot(&path) {
+                let scene = args
+                    .windows(2)
+                    .find(|w| w[0] == "--scene")
+                    .map(|w| w[1].as_str());
+                match sonic_desktop::render_headless_screenshot_scene(&path, scene) {
                     Ok(()) => {
                         println!("wrote screenshot: {}", path.display());
                         return;

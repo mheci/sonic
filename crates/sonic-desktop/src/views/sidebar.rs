@@ -1,255 +1,216 @@
-//! Left Rail — Ultra-clean `opencode-desktop` sidebar paired with T3 Code Inbox Sidebar V2:
-//! - Calm monochrome navigation (`New session`, `Home`, `Search sessions`, `Swarm`)
-//! - Active session highlight pill
-//! - `Inbox` section header with on-demand filter/triage toggle (`≡`) so zero visual clutter
-//!   appears by default, while full T3 Code filters, project scoping, snooze, settle, unsettle,
-//!   and bulk triage stay one click away
-//! - Compact single-line thread rows: project initial monogram + quiet status dot + truncated title
-//! - Whisper-quiet collapsible `Snoozed` & `Settled` sections + subtle borderless harness footer
+//! Left Sidebar — Exact T3 Code Inbox Sidebar V2 layout adapted for Sonic:
+//! - Minimal brand header (`LAYOUT_LEFT` collapse + Sonic S-wave mark + `Sonic`)
+//! - Compact Search + 3 action icons row (`Search`, Filter `SLIDERS`, Add Project `FOLDER_ADD_LEFT`,
+//!   New Thread `NEW_SESSION`)
+//! - Flat, generous 3-line scannable inbox thread items:
+//!   1. Colored project badge (`SN`/`CU`/`PK`) + project name + timestamp or `✓ Done`/`Needs review`
+//!   2. Crisp thread title
+//!   3. Branch / worktree path + local model glyph
+//! - Pinned bottom `Working` section with highlighted elevated active-thread card + collapsible
+//!   `Settled` archive row
+//! - Ultra-clean bottom utility icon strip (Settings, Swarm, Diagnostics, Sandbox, Skills, PTY,
+//!   Diffs + right-aligned Local Engine / Speed Mode button)
 
 use chrono::Utc;
-use rune::{Color, El, ScrollSpec, col, edit_access, row, text, text_input};
+use rune::{Color, Cursor, El, Icon, ScrollSpec, col, edit_access, el, row, text, text_input};
 
+use crate::config::SettingsSection;
 use crate::inbox::{InboxFilter, InboxThread, SnoozePreset, ThreadStatus};
 use crate::state::{CenterView, SonicLinuxApp};
-use crate::theme::{SonicTokens, Tone, ghost_button, pill_button, status_dot};
+use crate::theme::{
+    SonicTokens, Tone, ghost_button, hairline_h, icon_btn, icons, pill_button, project_badge,
+    status_dot, svg_icon,
+};
 
 #[must_use]
 pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    // Top minimal icon bar (matches opencode-desktop top-left rail chrome)
-    let top_icons = row()
+    // 1. Minimal top brand bar (`[◧] [S] Sonic`)
+    let top_brand = row()
         .key("sidebar-project-header")
         .w_full()
-        .h(34.0)
-        .px(6.0)
-        .gap(4.0)
+        .h(44.0)
+        .px(10.0)
+        .gap(6.0)
         .center_y()
-        .child(rail_icon_btn(
-            t,
-            "sidebar-menu-palette",
-            "☰",
-            |app: &mut SonicLinuxApp| {
-                app.palette_open = !app.palette_open;
-            },
-        ))
-        .child(rail_icon_btn(
+        .child(icon_btn(
             t,
             "hdr-toggle-sidebar",
-            "◧",
-            |app: &mut SonicLinuxApp| app.toggle_sidebar(),
-        ));
-
-    // Primary calm navigation links (opencode-desktop structure)
-    let primary_nav = col()
-        .w_full()
-        .px(2.0)
-        .gap(2.0)
-        .child(rail_nav_item(
-            t,
-            "sidebar-new-session",
-            "✎",
-            s.locale.label_new_session(),
+            "Toggle sidebar",
+            &icons::LAYOUT_LEFT,
             false,
-            |app: &mut SonicLinuxApp| app.new_session(),
+            |app: &mut SonicLinuxApp| app.toggle_sidebar(),
         ))
-        .child(rail_nav_item(
-            t,
-            "nav-session",
-            "⌂",
-            "Home",
-            s.center_view == CenterView::Session && !s.home_landing,
-            |app: &mut SonicLinuxApp| app.open_home(),
-        ))
-        .child(rail_nav_item(
-            t,
-            "sidebar-ctrlk-pill",
-            "⌕",
-            s.locale.label_search_hint(),
-            s.palette_open || s.search_bar_open,
-            |app: &mut SonicLinuxApp| {
-                app.search_bar_open = !app.search_bar_open;
-            },
-        ))
-        .child(rail_nav_item(
-            t,
-            "nav-swarm",
-            "◎",
-            "Automations",
-            s.center_view == CenterView::Swarm,
-            |app: &mut SonicLinuxApp| app.set_center_view(CenterView::Swarm),
-        ));
-
-    // Active session pill (echoes the highlighted "New session" row in opencode-desktop)
-    let active_draft_pill = if s.center_view == CenterView::Session && s.home_landing {
-        Some(
+        .child(
             row()
-                .key("sidebar-active-draft")
+                .key("nav-session")
                 .role("button")
-                .label("Active new session")
+                .label("Sonic Home")
                 .focusable(true)
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .gap(9.0)
-                .radius(8.0)
-                .fill(t.composer_bg)
+                .cursor(Cursor::Pointer)
+                .gap(7.0)
+                .px(4.0)
+                .py(3.0)
+                .radius(6.0)
+                .hover(t.hover)
                 .center_y()
                 .on_press(|app: &mut SonicLinuxApp| app.open_home())
-                .child(text("✎").font(t.text_sm()).color(t.text_muted).nowrap())
+                .child(svg_icon(&icons::SONIC_MARK_ICON, 16.0, t.accent))
                 .child(
-                    text(s.locale.label_new_session())
-                        .font(t.text_sm_bold())
+                    text("Sonic")
+                        .font(t.text_body_bold())
                         .color(t.text)
-                        .truncate(),
+                        .nowrap(),
                 ),
-        )
-    } else {
-        None
-    };
+        );
 
-    // Optional inline search input (opens on `/` or clicking Search sessions)
-    let inline_search = if s.search_bar_open || !s.search_input.text.is_empty() {
-        Some(
-            text_input(&s.search_input, t.text_xs())
-                .key("sidebar-inline-search")
-                .label("Filter inbox sessions")
-                .w_full()
-                .px(9.0)
-                .py(6.0)
-                .radius(7.0)
-                .fill(t.composer_bg)
-                .border(t.hairline_width, t.border_subtle)
-                .color(t.text)
-                .placeholder("Filter threads...", t.text_muted)
-                .on_edit(edit_access(|app: &mut SonicLinuxApp| &mut app.search_input))
-                .on_submit(|app: &mut SonicLinuxApp, _tx| app.sync_search_query()),
-        )
-    } else {
-        None
-    };
-
-    // Inbox / Recent section header with quiet filter-sliders toggle
-    let unread = s.inbox.unread_count();
-    let inbox_title = if unread > 0 {
-        format!("Inbox · {unread}")
-    } else {
-        "Inbox".to_owned()
-    };
-
-    let inbox_header = row()
+    // 2. Search + 3 action icons row (matches reference screenshot exactly)
+    let action_bar = row()
         .w_full()
-        .px(8.0)
-        .pt(10.0)
-        .pb(4.0)
+        .px(10.0)
+        .pb(6.0)
         .justify_between()
         .center_y()
         .child(
-            text(inbox_title)
-                .font(t.text_xs())
-                .color(t.text_muted)
-                .nowrap(),
+            row()
+                .key("sidebar-ctrlk-pill")
+                .role("button")
+                .label("Search threads")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(5.0)
+                .gap(7.0)
+                .radius(6.0)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|app: &mut SonicLinuxApp| {
+                    app.search_bar_open = !app.search_bar_open;
+                })
+                .child(svg_icon(&icons::MAGNIFYING_GLASS, 14.0, t.text_muted))
+                .child(
+                    text(s.locale.label_search_hint())
+                        .font(t.text_sm())
+                        .color(t.text_muted)
+                        .nowrap(),
+                ),
         )
-        .child(rail_icon_btn(
-            t,
-            "sidebar-filter-toggle",
-            "≡",
-            |app: &mut SonicLinuxApp| app.toggle_inbox_filters(),
-        ));
+        .child(
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(icon_btn(
+                    t,
+                    "sidebar-filter-toggle",
+                    "Filter and sort inbox",
+                    &icons::SLIDERS,
+                    s.inbox_filters_open || s.inbox.bulk_mode,
+                    |app: &mut SonicLinuxApp| app.toggle_inbox_filters(),
+                ))
+                .child(icon_btn(
+                    t,
+                    "sidebar-add-project",
+                    "Manage project directories",
+                    &icons::FOLDER_ADD_LEFT,
+                    s.center_view == CenterView::Settings
+                        && s.settings_section == SettingsSection::Projects,
+                    |app: &mut SonicLinuxApp| {
+                        app.settings_section = SettingsSection::Projects;
+                        app.set_center_view(CenterView::Settings);
+                    },
+                ))
+                .child(icon_btn(
+                    t,
+                    "sidebar-new-session",
+                    s.locale.label_new_session(),
+                    &icons::NEW_SESSION,
+                    false,
+                    |app: &mut SonicLinuxApp| app.new_session(),
+                )),
+        );
 
-    // On-demand T3 Code Inbox filter / project / bulk drawer (hidden by default for zero clutter)
-    let filter_drawer = if s.inbox_filters_open || s.inbox.bulk_mode {
-        Some(render_inbox_filter_drawer(s, t))
+    // Optional inline search input
+    let inline_search = if s.search_bar_open || !s.search_input.text.is_empty() {
+        Some(
+            row().w_full().px(12.0).pb(6.0).child(
+                row()
+                    .w_full()
+                    .px(8.0)
+                    .py(5.5)
+                    .gap(6.0)
+                    .radius(7.0)
+                    .continuous_corners()
+                    .fill(t.composer_bg)
+                    .border(t.hairline_width, t.border_strong)
+                    .center_y()
+                    .child(svg_icon(&icons::MAGNIFYING_GLASS, 12.0, t.text_faint))
+                    .child(
+                        text_input(&s.search_input, t.text_xs())
+                            .key("sidebar-inline-search")
+                            .label("Filter inbox threads")
+                            .grow(1.0)
+                            .fill(Color::TRANSPARENT)
+                            .color(t.text)
+                            .placeholder("Filter by title, branch, repo...", t.text_faint)
+                            .on_edit(edit_access(|app: &mut SonicLinuxApp| &mut app.search_input))
+                            .on_submit(|app: &mut SonicLinuxApp, _tx| app.sync_search_query()),
+                    ),
+            ),
+        )
     } else {
         None
     };
 
-    // Compact single-line T3 Code Inbox feed
+    // Optional filter / project / bulk triage drawer
+    let filter_drawer = if s.inbox_filters_open || s.inbox.bulk_mode {
+        Some(
+            col()
+                .w_full()
+                .px(10.0)
+                .pb(6.0)
+                .child(render_inbox_filter_drawer(s, t)),
+        )
+    } else {
+        None
+    };
+
+    // 3. Partition visible threads into Inbox list, Working bucket, Snoozed, and Settled
     let (pinned_threads, active_threads, snoozed_threads, settled_threads) =
         s.inbox.visible_buckets();
 
-    let mut feed = col().w_full().gap(2.0);
-
+    let mut working_threads: Vec<&InboxThread> = Vec::new();
+    let mut main_inbox: Vec<&InboxThread> = Vec::new();
     for thr in pinned_threads.into_iter().chain(active_threads) {
+        if thr.status == ThreadStatus::Running {
+            working_threads.push(thr);
+        } else {
+            main_inbox.push(thr);
+        }
+    }
+
+    let mut feed = col().w_full().px(8.0).gap(4.0);
+    for thr in main_inbox {
         let selected = !s.home_landing
             && s.center_view == CenterView::Session
             && thr.id == s.inbox.selected_id;
-        feed = feed.child(render_compact_thread_row(s, t, thr, selected));
+        feed = feed.child(render_t3_inbox_row(s, t, thr, selected, false));
     }
 
     if !snoozed_threads.is_empty() {
         let count = snoozed_threads.len();
         let expanded = s.inbox.snoozed_expanded || s.inbox.filter == InboxFilter::Snoozed;
-        let chevron = if expanded { "▾" } else { "▸" };
-        feed = feed.child(
-            row()
-                .key("inbox-snoozed-toggle")
-                .role("button")
-                .label("Toggle snoozed threads")
-                .focusable(true)
-                .w_full()
-                .px(8.0)
-                .pt(8.0)
-                .pb(3.0)
-                .justify_between()
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .on_press(|app: &mut SonicLinuxApp| {
-                    app.inbox.snoozed_expanded = !app.inbox.snoozed_expanded;
-                })
-                .child(
-                    text(format!("{chevron} Snoozed"))
-                        .font(t.text_xs())
-                        .color(t.text_muted.alpha(0.75)),
-                )
-                .child(
-                    text(count.to_string())
-                        .font(t.mono_xs())
-                        .color(t.text_muted.alpha(0.65)),
-                ),
-        );
+        feed = feed.child(render_bucket_header(
+            t,
+            "inbox-snoozed-toggle",
+            "Snoozed",
+            count,
+            expanded,
+            |app: &mut SonicLinuxApp| {
+                app.inbox.snoozed_expanded = !app.inbox.snoozed_expanded;
+            },
+        ));
         if expanded {
             for thr in snoozed_threads {
                 feed = feed.child(render_archived_row(t, thr, true));
-            }
-        }
-    }
-
-    if !settled_threads.is_empty() {
-        let count = settled_threads.len();
-        let expanded = s.inbox.settled_expanded || s.inbox.filter == InboxFilter::Settled;
-        let chevron = if expanded { "▾" } else { "▸" };
-        feed = feed.child(
-            row()
-                .key("inbox-settled-toggle")
-                .role("button")
-                .label("Toggle settled threads")
-                .focusable(true)
-                .w_full()
-                .px(8.0)
-                .pt(6.0)
-                .pb(3.0)
-                .justify_between()
-                .center_y()
-                .radius(6.0)
-                .hover(t.hover)
-                .on_press(|app: &mut SonicLinuxApp| {
-                    app.inbox.settled_expanded = !app.inbox.settled_expanded;
-                })
-                .child(
-                    text(format!("{chevron} {}", s.locale.label_settled()))
-                        .font(t.text_xs())
-                        .color(t.text_muted.alpha(0.75)),
-                )
-                .child(
-                    text(count.to_string())
-                        .font(t.mono_xs())
-                        .color(t.text_muted.alpha(0.65)),
-                ),
-        );
-        if expanded {
-            for thr in settled_threads {
-                feed = feed.child(render_archived_row(t, thr, false));
             }
         }
     }
@@ -259,37 +220,331 @@ pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(2.0)
         .scroll(ScrollSpec::default())
         .child(feed);
 
-    // Whisper-quiet borderless footer for the remaining Sonic harness views
-    let footer_nav = render_quiet_footer_nav(s, t);
+    // 4. Pinned bottom `Working` bucket + `Settled` row (signature T3 Code bottom dock)
+    let mut bottom_buckets = col().w_full().px(8.0).py(6.0).gap(4.0);
+
+    if !working_threads.is_empty() {
+        let w_cnt = working_threads.len();
+        bottom_buckets = bottom_buckets.child(render_bucket_header(
+            t,
+            "inbox-working-toggle",
+            "Working",
+            w_cnt,
+            s.working_expanded,
+            |app: &mut SonicLinuxApp| {
+                app.working_expanded = !app.working_expanded;
+            },
+        ));
+        if s.working_expanded {
+            for thr in working_threads {
+                let selected = !s.home_landing
+                    && s.center_view == CenterView::Session
+                    && thr.id == s.inbox.selected_id;
+                bottom_buckets =
+                    bottom_buckets.child(render_t3_inbox_row(s, t, thr, selected, true));
+            }
+        }
+    }
+
+    if !settled_threads.is_empty() {
+        let s_cnt = settled_threads.len();
+        let expanded = s.inbox.settled_expanded || s.inbox.filter == InboxFilter::Settled;
+        bottom_buckets = bottom_buckets.child(render_bucket_header(
+            t,
+            "inbox-settled-toggle",
+            s.locale.label_settled(),
+            s_cnt,
+            expanded,
+            |app: &mut SonicLinuxApp| {
+                app.inbox.settled_expanded = !app.inbox.settled_expanded;
+            },
+        ));
+        if expanded {
+            for thr in settled_threads {
+                bottom_buckets = bottom_buckets.child(render_archived_row(t, thr, false));
+            }
+        }
+    }
+
+    // 5. Minimal bottom icon utility strip (Settings, Swarm, Diagnostics, Sandbox, Skills, PTY, Diffs + Engine)
+    let bottom_bar = render_bottom_icon_strip(s, t);
 
     let mut rail = col()
         .key("sonic-left-sidebar")
-        .w(244.0)
+        .w(274.0)
         .h_full()
         .min_h(0.0)
-        .gap(6.0)
         .fill(t.frame)
-        .child(top_icons)
-        .child(primary_nav);
+        .child(top_brand)
+        .child(action_bar);
 
-    if let Some(draft) = active_draft_pill {
-        rail = rail.child(col().w_full().px(2.0).pt(4.0).child(draft));
-    }
     if let Some(search) = inline_search {
-        rail = rail.child(col().w_full().px(4.0).child(search));
+        rail = rail.child(search);
     }
-
-    rail = rail.child(inbox_header);
-
     if let Some(drawer) = filter_drawer {
         rail = rail.child(drawer);
     }
 
-    rail.child(scroll_feed).child(footer_nav)
+    rail.child(scroll_feed)
+        .child(hairline_h(t))
+        .child(bottom_buckets)
+        .child(hairline_h(t))
+        .child(bottom_bar)
+}
+
+/// Exact 3-line T3 Code inbox thread item (flat in main list, elevated dark card in `Working`).
+fn render_t3_inbox_row(
+    s: &SonicLinuxApp,
+    t: &SonicTokens,
+    thr: &InboxThread,
+    selected: bool,
+    is_working_card: bool,
+) -> El {
+    let tid = thr.id.clone();
+    let tid_bulk = thr.id.clone();
+    let age = thr.age_label(s.inbox.now);
+
+    // Line 1 right-side status / timestamp (exact T3 Code treatment: `✓ Done`, `Waiting 18s`, `7m`)
+    let status_right: El = match thr.status {
+        ThreadStatus::Running => row()
+            .gap(4.5)
+            .center_y()
+            .child(status_dot(t, Tone::Accent, 6.0))
+            .child(
+                text(format!("Active · {age}"))
+                    .font(t.mono_xs())
+                    .color(t.text_muted)
+                    .nowrap(),
+            ),
+        ThreadStatus::Completed => row()
+            .gap(4.0)
+            .center_y()
+            .child(svg_icon(&icons::CIRCLE_CHECK, 12.0, t.success))
+            .child(
+                text("Done")
+                    .font(t.text_xs_bold())
+                    .color(t.success)
+                    .nowrap(),
+            ),
+        ThreadStatus::NeedsMe => row()
+            .gap(4.0)
+            .center_y()
+            .child(svg_icon(&icons::WARNING, 12.0, t.warning))
+            .child(
+                text("Review")
+                    .font(t.text_xs_bold())
+                    .color(t.warning)
+                    .nowrap(),
+            ),
+        ThreadStatus::Failed => row()
+            .gap(4.0)
+            .center_y()
+            .child(svg_icon(&icons::CIRCLE_X, 12.0, t.danger))
+            .child(
+                text("Failed")
+                    .font(t.text_xs_bold())
+                    .color(t.danger)
+                    .nowrap(),
+            ),
+        _ => text(age).font(t.mono_xs()).color(t.text_faint).nowrap(),
+    };
+
+    // Line 1: Project monogram + project name + timestamp/status
+    let mut line1 = row().w_full().justify_between().center_y().gap(6.0);
+    let mut proj_left = row().gap(6.0).center_y().grow(1.0).min_w(0.0);
+    if s.inbox.bulk_mode {
+        proj_left = proj_left.child(ghost_button(
+            t,
+            format!("bulk-chk-{tid_bulk}"),
+            if thr.bulk_selected { "[x]" } else { "[ ]" },
+            Tone::Neutral,
+            move |app: &mut SonicLinuxApp| app.inbox.bulk_toggle(&tid_bulk),
+        ));
+    }
+    proj_left = proj_left.child(project_badge(t, &thr.project)).child(
+        text(thr.project.clone())
+            .font(t.text_xs())
+            .color(t.text_muted)
+            .truncate(),
+    );
+    line1 = line1.child(proj_left).child(status_right);
+
+    // Line 2: Thread title
+    let line2 = text(thr.title.clone())
+        .font(if selected || is_working_card || thr.unread {
+            t.text_sm_bold()
+        } else {
+            t.text_sm()
+        })
+        .color(if selected || is_working_card || thr.unread {
+            t.text
+        } else {
+            t.text.alpha(0.86)
+        })
+        .truncate();
+
+    // Line 3: Branch/worktree path + subtle local engine mark
+    let line3 = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(6.0)
+        .child(
+            row()
+                .gap(4.5)
+                .center_y()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(svg_icon(&icons::BRANCH, 11.0, t.text_faint))
+                .child(
+                    text(thr.branch.clone())
+                        .font(t.mono_xs())
+                        .color(t.text_faint)
+                        .truncate(),
+                ),
+        )
+        .child(svg_icon(
+            &icons::SONIC_MARK_ICON,
+            12.0,
+            if is_working_card || selected {
+                t.accent
+            } else {
+                t.text_faint
+            },
+        ));
+
+    let fill = if selected || is_working_card {
+        t.composer_bg
+    } else {
+        Color::TRANSPARENT
+    };
+    let border = if selected {
+        t.border_strong
+    } else if is_working_card {
+        t.border_subtle
+    } else {
+        Color::TRANSPARENT
+    };
+
+    col()
+        .key(format!("inbox-card-{tid}"))
+        .role("button")
+        .label(thr.title.clone())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(10.0)
+        .py(8.5)
+        .gap(3.5)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(fill)
+        .border(t.hairline_width, border)
+        .hover(t.hover)
+        .on_press(move |app: &mut SonicLinuxApp| app.select_thread(&tid))
+        .child(line1)
+        .child(line2)
+        .child(line3)
+}
+
+fn render_bucket_header<S: 'static>(
+    t: &SonicTokens,
+    key: &str,
+    label_str: &str,
+    count: usize,
+    expanded: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Toggle {label_str}"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .justify_between()
+        .center_y()
+        .radius(6.0)
+        .hover(t.hover)
+        .on_press(on_press)
+        .child(
+            text(label_str.to_owned())
+                .font(t.text_xs())
+                .color(t.text_muted),
+        )
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text(count.to_string())
+                        .font(t.mono_xs())
+                        .color(t.text_faint)
+                        .nowrap(),
+                )
+                .child(svg_icon(
+                    if expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    11.5,
+                    t.text_faint,
+                )),
+        )
+}
+
+fn render_archived_row(t: &SonicTokens, thr: &InboxThread, is_snoozed: bool) -> El {
+    let tid = thr.id.clone();
+    let tid_action = thr.id.clone();
+
+    row()
+        .key(format!(
+            "{}-card-{tid}",
+            if is_snoozed { "snoozed" } else { "settled" }
+        ))
+        .role("button")
+        .label(thr.title.clone())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(6.0)
+        .radius(6.0)
+        .hover(t.hover)
+        .justify_between()
+        .center_y()
+        .on_press(move |app: &mut SonicLinuxApp| app.select_thread(&tid))
+        .child(
+            text(thr.title.clone())
+                .font(t.text_xs())
+                .color(t.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(ghost_button(
+            t,
+            format!(
+                "{}-{tid_action}",
+                if is_snoozed { "wake" } else { "unsettle" }
+            ),
+            if is_snoozed { "Wake" } else { "Restore" },
+            Tone::Neutral,
+            move |app: &mut SonicLinuxApp| {
+                if is_snoozed {
+                    app.inbox.wake_thread(&tid_action, Utc::now());
+                } else {
+                    app.inbox.unsettle_thread(&tid_action, Utc::now());
+                }
+            },
+        ))
 }
 
 fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
@@ -317,7 +572,7 @@ fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         let proj_owned = proj.clone();
         let active = s.inbox.active_project == *proj;
         let label = if proj == "All Projects" {
-            "All".to_owned()
+            "All repos".to_owned()
         } else {
             proj.clone()
         };
@@ -336,11 +591,11 @@ fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let mut box_col = col()
         .key("inbox-filter-drawer")
         .w_full()
-        .px(8.0)
-        .py(8.0)
+        .padding(8.0)
         .gap(6.0)
-        .radius(8.0)
-        .fill(t.panel)
+        .radius(9.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
         .border(t.hairline_width, t.border_subtle)
         .child(filter_row)
         .child(proj_row)
@@ -353,9 +608,9 @@ fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     t,
                     "sidebar-bulk-toggle",
                     if s.inbox.bulk_mode {
-                        "Exit Bulk"
+                        "Exit bulk"
                     } else {
-                        "Bulk Triage"
+                        "Bulk triage"
                     },
                     Tone::Neutral,
                     |app: &mut SonicLinuxApp| {
@@ -368,7 +623,7 @@ fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(ghost_button(
                     t,
                     "sidebar-filter-close",
-                    "Hide",
+                    "Done",
                     Tone::Neutral,
                     |app: &mut SonicLinuxApp| app.inbox_filters_open = false,
                 )),
@@ -403,7 +658,7 @@ fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .child(ghost_button(
                             t,
                             "bulk-snooze",
-                            "1h",
+                            "Snooze 1h",
                             Tone::Neutral,
                             |app: &mut SonicLinuxApp| {
                                 let n = app.inbox.bulk_snooze(SnoozePreset::OneHour, Utc::now());
@@ -414,268 +669,91 @@ fn render_inbox_filter_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         );
     }
 
-    col().w_full().px(4.0).child(box_col)
+    box_col
 }
 
-fn render_compact_thread_row(
-    s: &SonicLinuxApp,
-    t: &SonicTokens,
-    thr: &InboxThread,
-    selected: bool,
-) -> El {
-    let tid = thr.id.clone();
-    let tid_bulk = thr.id.clone();
-    let initial = thr
-        .project
-        .chars()
-        .next()
-        .unwrap_or('S')
-        .to_ascii_uppercase()
-        .to_string();
+/// Minimal bottom utility icon bar matching the T3 Code reference screenshot.
+fn render_bottom_icon_strip(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let nav_icon = |view: CenterView, ic: &'static Icon| {
+        let active = s.center_view == view;
+        row()
+            .key(format!("nav-{}", view.slug()))
+            .role("button")
+            .label(view.title())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .continuous_corners()
+            .fill(if active {
+                t.surface_active
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.hover)
+            .center()
+            .on_press(move |app: &mut SonicLinuxApp| app.set_center_view(view))
+            .child(svg_icon(
+                ic,
+                14.5,
+                if active { t.accent } else { t.text_muted },
+            ))
+    };
 
-    // Small muted square monogram matching opencode-desktop's D / F badges
-    let monogram = row()
-        .size(18.0, 18.0)
-        .radius(4.0)
-        .fill(t.composer_bg)
-        .center()
-        .child(
-            text(initial)
-                .font(t.mono_xs_bold())
-                .color(t.text_muted)
-                .nowrap(),
-        );
-
-    let mut row_el = row()
-        .key(format!("inbox-card-{tid}"))
+    let speed_btn = row()
+        .key("sidebar-speed-indicator")
         .role("button")
-        .label(thr.title.clone())
+        .label("Toggle local CUDA MTP-Tree speed mode")
         .focusable(true)
-        .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(8.0)
-        .radius(7.0)
-        .fill(if selected {
-            t.composer_bg
+        .cursor(Cursor::Pointer)
+        .size(24.0, 24.0)
+        .radius(999.0)
+        .fill(if s.speed_mode {
+            t.accent_subtle
         } else {
             Color::TRANSPARENT
         })
+        .border(
+            1.0,
+            if s.speed_mode {
+                t.accent.alpha(0.65)
+            } else {
+                t.border_strong
+            },
+        )
         .hover(t.hover)
-        .center_y()
-        .on_press(move |app: &mut SonicLinuxApp| app.select_thread(&tid));
-
-    if s.inbox.bulk_mode {
-        row_el = row_el.child(ghost_button(
-            t,
-            format!("bulk-chk-{tid_bulk}"),
-            if thr.bulk_selected { "☑" } else { "☐" },
-            Tone::Neutral,
-            move |app: &mut SonicLinuxApp| app.inbox.bulk_toggle(&tid_bulk),
+        .center()
+        .on_press(|app: &mut SonicLinuxApp| app.toggle_speed_mode())
+        .child(svg_icon(
+            &icons::ARROW_UP,
+            12.0,
+            if s.speed_mode { t.accent } else { t.text_muted },
         ));
-    }
-
-    row_el = row_el.child(monogram).child(
-        text(thr.title.clone())
-            .font(if selected || thr.unread {
-                t.text_sm_bold()
-            } else {
-                t.text_sm()
-            })
-            .color(if selected || thr.unread {
-                t.text
-            } else {
-                t.text_muted
-            })
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-    );
-
-    // Subtle tiny status dot only when attention or activity matters
-    match thr.status {
-        ThreadStatus::Running => {
-            row_el = row_el.child(status_dot(t, Tone::Accent, 5.0));
-        }
-        ThreadStatus::NeedsMe => {
-            row_el = row_el.child(status_dot(t, Tone::Warning, 5.0));
-        }
-        ThreadStatus::Failed => {
-            row_el = row_el.child(status_dot(t, Tone::Danger, 5.0));
-        }
-        _ => {}
-    }
-
-    row_el
-}
-
-fn render_archived_row(t: &SonicTokens, thr: &InboxThread, is_snoozed: bool) -> El {
-    let tid = thr.id.clone();
-    let tid_action = thr.id.clone();
 
     row()
-        .key(format!(
-            "{}-card-{tid}",
-            if is_snoozed { "snoozed" } else { "settled" }
-        ))
-        .role("button")
-        .label(thr.title.clone())
-        .focusable(true)
-        .w_full()
-        .px(8.0)
-        .py(5.0)
-        .gap(6.0)
-        .radius(6.0)
-        .hover(t.hover)
-        .justify_between()
-        .center_y()
-        .on_press(move |app: &mut SonicLinuxApp| app.select_thread(&tid))
-        .child(
-            text(thr.title.clone())
-                .font(t.text_xs())
-                .color(t.text_muted.alpha(0.75))
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(ghost_button(
-            t,
-            format!(
-                "{}-{tid_action}",
-                if is_snoozed { "wake" } else { "unsettle" }
-            ),
-            if is_snoozed { "Wake" } else { "Restore" },
-            Tone::Neutral,
-            move |app: &mut SonicLinuxApp| {
-                if is_snoozed {
-                    app.inbox.wake_thread(&tid_action, Utc::now());
-                } else {
-                    app.inbox.unsettle_thread(&tid_action, Utc::now());
-                }
-            },
-        ))
-}
-
-fn render_quiet_footer_nav(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let secondary = [
-        CenterView::Skills,
-        CenterView::Diagnostics,
-        CenterView::Sandbox,
-        CenterView::Terminal,
-        CenterView::Worktrees,
-        CenterView::Settings,
-    ];
-    let mut r = row()
         .key("sidebar-bottom-nav")
         .w_full()
-        .px(6.0)
-        .py(6.0)
-        .gap(2.0)
+        .h(38.0)
+        .px(8.0)
         .justify_between()
-        .center_y();
-
-    for view in secondary {
-        let active = s.center_view == view;
-        r = r.child(
-            row()
-                .key(format!("nav-{}", view.slug()))
-                .role("button")
-                .label(view.title())
-                .focusable(true)
-                .px(5.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(if active {
-                    t.composer_bg
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.hover)
-                .center_y()
-                .on_press(move |app: &mut SonicLinuxApp| app.set_center_view(view))
-                .child(
-                    text(view.short_label())
-                        .font(t.text_xs())
-                        .color(if active {
-                            t.text
-                        } else {
-                            t.text_muted.alpha(0.75)
-                        })
-                        .nowrap(),
-                ),
-        );
-    }
-
-    r
-}
-
-fn rail_nav_item<S: 'static>(
-    t: &SonicTokens,
-    key: impl Into<String>,
-    icon: &str,
-    label_str: impl Into<String>,
-    active: bool,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let label_owned = label_str.into();
-    row()
-        .key(key.into())
-        .role("button")
-        .label(label_owned.clone())
-        .focusable(true)
-        .w_full()
-        .px(10.0)
-        .py(6.5)
-        .gap(9.0)
-        .radius(7.0)
-        .fill(if active {
-            t.composer_bg
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(t.hover)
         .center_y()
-        .on_press(on_press)
         .child(
-            text(icon.to_owned())
-                .font(t.text_sm())
-                .color(if active { t.text } else { t.text_muted })
-                .nowrap(),
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(nav_icon(CenterView::Settings, &icons::SETTINGS_GEAR))
+                .child(nav_icon(CenterView::Swarm, &icons::MODELS))
+                .child(nav_icon(CenterView::Diagnostics, &icons::WINDOW_ANALYTICS))
+                .child(nav_icon(CenterView::Sandbox, &icons::SHIELD))
+                .child(nav_icon(CenterView::Skills, &icons::POST_SKILL))
+                .child(nav_icon(CenterView::Terminal, &icons::TERMINAL))
+                .child(nav_icon(CenterView::Worktrees, &icons::SPLIT)),
         )
         .child(
-            text(label_owned)
-                .font(if active {
-                    t.text_sm_bold()
-                } else {
-                    t.text_sm()
-                })
-                .color(if active { t.text } else { t.text_muted })
-                .truncate(),
-        )
-}
-
-fn rail_icon_btn<S: 'static>(
-    t: &SonicTokens,
-    key: impl Into<String>,
-    icon: &str,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    row()
-        .key(key.into())
-        .role("button")
-        .label(icon.to_owned())
-        .focusable(true)
-        .px(7.0)
-        .py(4.0)
-        .radius(6.0)
-        .fill(Color::TRANSPARENT)
-        .hover(t.hover)
-        .center()
-        .on_press(on_press)
-        .child(
-            text(icon.to_owned())
-                .font(t.text_sm())
-                .color(t.text_muted)
-                .nowrap(),
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(el().w(1.0).h(14.0).fill(t.border_subtle))
+                .child(speed_btn),
         )
 }

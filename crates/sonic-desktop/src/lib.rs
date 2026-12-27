@@ -6,6 +6,7 @@
 //! hash-chained audit log, Skills Manager, PTY Terminal, Worktrees/Split Diff, EN/AR RTL locale,
 //! and strictly loopback `127.0.0.1` daemon connectivity) across Windows 11 and Linux.
 
+pub mod config;
 pub mod daemon_client;
 pub mod harness;
 pub mod inbox;
@@ -52,11 +53,87 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
+fn scene_reference(app: &mut SonicLinuxApp) {
+    app.select_thread("thr-desktop-shell");
+    app.open_drawer_tab(DrawerTab::Swarm);
+}
+
+fn scene_settings(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Settings);
+    app.settings_section = crate::config::SettingsSection::LocalLlm;
+}
+
+fn scene_settings_sandbox(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Settings);
+    app.settings_section = crate::config::SettingsSection::Sandbox;
+}
+
+fn scene_settings_projects(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Settings);
+    app.settings_section = crate::config::SettingsSection::Projects;
+}
+
+fn scene_session(app: &mut SonicLinuxApp) {
+    app.select_thread("thr-desktop-shell");
+}
+
+fn scene_approval(app: &mut SonicLinuxApp) {
+    app.select_thread("thr-seccomp-audit");
+    app.open_drawer_tab(DrawerTab::Sandbox);
+}
+
+fn scene_drawer(app: &mut SonicLinuxApp) {
+    app.select_thread("thr-desktop-shell");
+    app.open_drawer_tab(DrawerTab::Diff);
+}
+
+fn scene_palette(app: &mut SonicLinuxApp) {
+    app.select_thread("thr-desktop-shell");
+    app.palette_open = true;
+}
+
+fn scene_swarm(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Swarm);
+}
+
+fn scene_diagnostics(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Diagnostics);
+}
+
+fn scene_worktrees(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Worktrees);
+}
+
+fn scene_light(app: &mut SonicLinuxApp) {
+    app.set_theme(ThemeMode::Light);
+    app.select_thread("thr-desktop-shell");
+    app.open_drawer_tab(DrawerTab::Swarm);
+}
+
+type SceneInit = fn(&mut SonicLinuxApp);
+
+const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
+    ("reference", scene_reference),
+    ("settings", scene_settings),
+    ("settings-sandbox", scene_settings_sandbox),
+    ("settings-projects", scene_settings_projects),
+    ("session", scene_session),
+    ("approval", scene_approval),
+    ("drawer", scene_drawer),
+    ("palette", scene_palette),
+    ("swarm", scene_swarm),
+    ("diagnostics", scene_diagnostics),
+    ("worktrees", scene_worktrees),
+    ("light", scene_light),
+];
+
 /// Builds the live interactive `AppSpec<SonicLinuxApp>` for `sonic-desktop`.
 #[must_use]
 pub fn build_app_spec() -> AppSpec<SonicLinuxApp> {
     AppSpec {
         min_size: Some((1080.0, 680.0)),
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
         setup: Some(on_setup),
         poll: Some(on_poll),
         on_key: Some(on_key),
@@ -71,13 +148,21 @@ pub fn build_app_spec() -> AppSpec<SonicLinuxApp> {
 
 /// Renders a 1440x900 headless PNG screenshot of `sonic-desktop` via `rune-headless`.
 pub fn render_headless_screenshot(output_path: &std::path::Path) -> Result<(), String> {
+    render_headless_screenshot_scene(output_path, None)
+}
+
+/// Renders a 1440x900 headless PNG screenshot of a named scene via `rune-headless`.
+pub fn render_headless_screenshot_scene(
+    output_path: &std::path::Path,
+    scene: Option<&str>,
+) -> Result<(), String> {
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create screenshot directory: {e}"))?;
     }
-    let args = vec![
+    let mut args = vec![
         "--size".to_owned(),
         "1440x900".to_owned(),
         "--scale".to_owned(),
@@ -85,6 +170,10 @@ pub fn render_headless_screenshot(output_path: &std::path::Path) -> Result<(), S
         "--snap".to_owned(),
         output_path.to_string_lossy().into_owned(),
     ];
+    if let Some(scene_name) = scene {
+        args.push("--scene".to_owned());
+        args.push(scene_name.to_owned());
+    }
     rune::App::new(build_headless_app_spec())
         .args(args)
         .try_run_report()
@@ -97,6 +186,9 @@ pub fn render_headless_screenshot(output_path: &std::path::Path) -> Result<(), S
 pub fn build_headless_app_spec() -> AppSpec<SonicLinuxApp> {
     AppSpec {
         min_size: Some((1080.0, 680.0)),
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        scenes: HEADLESS_SCENES,
         on_key: Some(on_key),
         ..AppSpec::new(
             "Sonic — Headless Verification",
@@ -567,5 +659,35 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.capabilities_popover_open);
         assert!(rt.presented("effective-capabilities-popover").is_some());
+    }
+
+    #[test]
+    fn settings_sections_local_llm_perf_sandbox_and_project_directories() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        app.set_center_view(CenterView::Settings);
+
+        // Cycle local LLM performance controls
+        let initial_ctx = app.config.engine.context_window_k;
+        app.cycle_context_window();
+        assert_ne!(app.config.engine.context_window_k, initial_ctx);
+        app.cycle_concurrent_streams();
+        app.cycle_temperature();
+
+        // Register a new project directory and activate it
+        let before_projects = app.config.projects.len();
+        app.project_dir_input.text = "/tmp/sonic-demo-repo".to_owned();
+        app.add_project_from_input();
+        assert_eq!(app.config.projects.len(), before_projects + 1);
+        app.select_project_workspace(before_projects);
+        assert_eq!(app.inbox.active_project, "sonic-demo-repo");
+
+        // Render all 4 Settings sections cleanly in Rune headless Runtime
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(app, workbench_view, DEFAULT_WINDOW_SIZE, env);
+        for sec in crate::config::SettingsSection::ALL {
+            rt.state.settings_section = sec;
+            rt.frame(1.0 / 60.0);
+            assert!(rt.presented("view-settings").is_some());
+        }
     }
 }

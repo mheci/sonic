@@ -492,7 +492,7 @@ impl InboxState {
                         id: "tl-6".to_owned(),
                         timestamp: "09:04".to_owned(),
                         kind: TimelineEntryKind::AssistantReply,
-                        body: "Sonic Desktop is live on Rune across Windows 11, Debian, Fedora, and NixOS. Local daemon bridge is pinned to 127.0.0.1:11436 (sonic-agentd) and 127.0.0.1:11435 (sonic-server). Use j/k to triage inbox threads, S to settle, U to unsettle, / to filter, Ctrl+K for the command palette, or open the right pane for Diff, PTY Terminal, Swarm, Diagnostics, Skills, and Sandbox.".to_owned(),
+                        body: "Sonic Desktop is live on **Rune** with layered obsidian surfaces, Inter & IBM Plex Mono typography, and a strictly local loopback bridge (`127.0.0.1:11436` for `sonic-agentd`, `127.0.0.1:11435` for `sonic-server`).\n\n### Ready for review\n- **Inbox triage**: Press `j`/`k` to step threads, `S` to settle, `U` to restore, `/` to filter, or `Ctrl+K` for the command palette.\n- **Diff & checks**: Open the right review pane (`Ctrl+I`) to inspect worktree diffs, PTY output, 15 swarm roles, and the SHA-256 sandbox audit chain.\n\n```bash\ncargo test -p sonic-desktop && cargo run -p sonic-desktop -- --headless-check\n```".to_owned(),
                         collapsed: false,
                     },
                 ],

@@ -11,8 +11,9 @@ use clap::{Parser, Subcommand};
 use thiserror::Error;
 
 use crate::commands::{
-    CheckOptions, LspCommand, SandboxCommand, SandboxProfileArg, SessionsCommand, SkillsCommand,
-    SwarmCommand, run_check_command, run_headless_turn, run_lsp_command, run_sandbox_command,
+    CheckOptions, ConfigCommand, LspCommand, ProjectsCommand, SandboxCommand, SandboxProfileArg,
+    SessionsCommand, SkillsCommand, SwarmCommand, run_check_command, run_config_command,
+    run_headless_turn, run_lsp_command, run_projects_command, run_sandbox_command,
     run_sessions_command, run_skills_command, run_swarm_command,
 };
 
@@ -124,6 +125,16 @@ pub enum Command {
         #[command(subcommand)]
         command: SessionsCommand,
     },
+    /// Read and update local LLM performance & runtime sandbox settings (`~/.sonic/config.toml`).
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Manage registered local project directories and per-project sandbox overrides.
+    Projects {
+        #[command(subcommand)]
+        command: ProjectsCommand,
+    },
     /// Execute a headless local agent turn (or structured offline summary when offline).
     Run {
         prompt: String,
@@ -175,6 +186,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         }
         Command::Sandbox { command } => run_sandbox_command(&workspace, command),
         Command::Sessions { command } => run_sessions_command(&workspace, cli.inbox_db, command),
+        Command::Config { command } => run_config_command(&workspace, cli.home, command),
+        Command::Projects { command } => run_projects_command(&workspace, cli.home, command),
         Command::Run {
             prompt,
             model,

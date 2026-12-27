@@ -363,3 +363,82 @@ fn cli_swarm_lsp_sandbox_and_sessions_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn cli_config_and_projects_roundtrip() {
+    let ws = temp_dir("cfg-ws");
+    let home = temp_dir("cfg-home");
+    let ws_str = ws.display().to_string();
+    let home_str = home.display().to_string();
+
+    let set_json = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "config",
+        "set",
+        "engine.kv_quant",
+        "Q8_0",
+        "--json",
+    ]));
+    assert_eq!(set_json["value"], "Q8_0");
+
+    let show_json = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "config",
+        "show",
+        "--json",
+    ]));
+    assert_eq!(show_json["config"]["engine"]["kv_quant"], "Q8_0");
+
+    let extra_dir = ws.join("local-cuda-app");
+    let extra_str = extra_dir.display().to_string();
+    let added = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "projects",
+        "add",
+        &extra_str,
+        "--sandbox",
+        "Strict",
+        "--json",
+    ]));
+    assert_eq!(added["name"], "local-cuda-app");
+    assert_eq!(added["sandbox_override"], "Strict");
+
+    let listed = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "projects",
+        "list",
+        "--json",
+    ]));
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|p| p["name"] == "local-cuda-app"))
+    );
+
+    let removed = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "projects",
+        "remove",
+        "local-cuda-app",
+        "--json",
+    ]));
+    assert_eq!(removed["removed"], "local-cuda-app");
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&home);
+}

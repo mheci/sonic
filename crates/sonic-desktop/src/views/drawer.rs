@@ -1,121 +1,506 @@
-//! Toggleable Right Context Drawer (`opencode-desktop` 3rd pane) with clean segmented tabs:
-//! `Diff`, `PTY`, `Swarm`, `Diag`, `Skills`, `Sandbox`.
+//! Floating Right Workspace, Git & Lineage Inspector Card (exact T3 Code reference layout!):
+//! - Elevated floating rounded card (`14px` radius, `#101115`, `1px #22242C`) positioned cleanly
+//!   at the right of the workspace stage
+//! - Section 1: Active Project / Directory controls, per-session Sandbox override, Worktree setup
+//! - Section 2: Git Branch, Diagnostics/Commit action, Changes (`+N -M` live diff counter)
+//! - Section 3: Segmented Inspector Tabs (`Swarm / Lineage`, `Diff`, `PTY`, `Diag`, `Skills`,
+//!   `Sandbox`) — defaults to the signature T3 Code `"Lineage · N running"` subagent monitor!
 
-use rune::{El, ScrollSpec, col, edit_access, row, text, text_input};
+use rune::{Align, Color, Cursor, El, Icon, ScrollSpec, col, edit_access, row, text, text_input};
 use sonic_agent::DiffLineKind;
 
-use crate::state::{DrawerTab, SonicLinuxApp};
+use crate::config::SettingsSection;
+use crate::harness::AgentRoleStatus;
+use crate::state::{CenterView, DrawerTab, SonicLinuxApp};
 use crate::theme::{
-    SonicTokens, Tone, hairline_h, kv_pair, micro_badge, pill_button, progress_meter, status_dot,
-    surface_card,
+    SonicTokens, Tone, apply_canvas_elevation, hairline_h, icons, kv_pair, micro_badge,
+    pill_button, status_dot, svg_icon,
 };
 
 #[must_use]
 pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let mut tabs = row()
+    let active_proj = s
+        .inbox
+        .selected()
+        .map(|thr| thr.project.as_str())
+        .unwrap_or("sonic");
+    let active_branch = s
+        .inbox
+        .selected()
+        .map(|thr| thr.branch.as_str())
+        .unwrap_or("main");
+    let profile = s.active_sandbox_profile();
+
+    let (added_total, removed_total) = s
+        .harness
+        .worktrees
+        .get(s.harness.selected_worktree_idx)
+        .map(|wt| {
+            let rows = wt.split_rows_for(0);
+            let add = rows
+                .iter()
+                .filter(|r| r.kind == DiffLineKind::Added)
+                .count();
+            let rem = rows
+                .iter()
+                .filter(|r| r.kind == DiffLineKind::Removed)
+                .count();
+            (add, rem)
+        })
+        .unwrap_or((0, 0));
+
+    // Section 1: Workspace / Directory & Runtime Sandbox Controls (matching reference card top)
+    let workspace_section = col()
+        .w_full()
+        .py(6.0)
+        .child(card_action_row(
+            t,
+            "card-project-dir",
+            &icons::MONITOR,
+            active_proj,
+            Some(svg_icon(&icons::FOLDER, 13.5, t.text_muted)),
+            |app: &mut SonicLinuxApp| {
+                app.settings_section = SettingsSection::Projects;
+                app.set_center_view(CenterView::Settings);
+            },
+        ))
+        .child(card_action_row(
+            t,
+            "card-sandbox-cycle",
+            &icons::SHIELD,
+            &format!("Sandbox: {}", profile.label()),
+            Some(svg_icon(&icons::CHEVRON_DOWN, 12.0, t.text_faint)),
+            |app: &mut SonicLinuxApp| app.cycle_sandbox_profile(),
+        ))
+        .child(card_action_row(
+            t,
+            "card-setup-worktree",
+            &icons::OUTLINE_WORKTREE,
+            "Setup Worktree",
+            Some(svg_icon(&icons::CHEVRON_DOWN, 12.0, t.text_faint)),
+            |app: &mut SonicLinuxApp| app.set_center_view(CenterView::Worktrees),
+        ));
+
+    // Section 2: Git Branch, Local Engine & Changes (`+N -M`)
+    let git_section = col()
+        .w_full()
+        .py(6.0)
+        .child(card_action_row(
+            t,
+            "card-git-branch",
+            &icons::BRANCH,
+            active_branch,
+            Some(svg_icon(&icons::CHEVRON_DOWN, 12.0, t.text_faint)),
+            |app: &mut SonicLinuxApp| app.set_center_view(CenterView::Worktrees),
+        ))
+        .child(card_action_row(
+            t,
+            "card-local-engine",
+            &icons::WAVEFORM,
+            &format!(
+                "{:.0} tok/s · {}",
+                s.runtime.decode_tok_per_sec,
+                s.config.engine.kv_quant.label()
+            ),
+            Some(svg_icon(&icons::CHEVRON_DOWN, 12.0, t.text_faint)),
+            |app: &mut SonicLinuxApp| {
+                app.settings_section = SettingsSection::LocalLlm;
+                app.set_center_view(CenterView::Settings);
+            },
+        ))
+        .child(card_action_row(
+            t,
+            "card-changes-diff",
+            &icons::REVIEW,
+            "Changes",
+            Some(
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .child(
+                        text(format!("+{added_total}"))
+                            .font(t.mono_xs_bold())
+                            .color(if added_total > 0 {
+                                t.success
+                            } else {
+                                t.text_faint
+                            }),
+                    )
+                    .child(
+                        text(format!("-{removed_total}"))
+                            .font(t.mono_xs_bold())
+                            .color(if removed_total > 0 {
+                                t.danger
+                            } else {
+                                t.text_faint
+                            }),
+                    ),
+            ),
+            |app: &mut SonicLinuxApp| app.open_drawer_tab(DrawerTab::Diff),
+        ));
+
+    // Section 3: Compact 6-tab switcher + Active Inspector Panel (Lineage / Diff / PTY / Diag / Skills / Sandbox)
+    let mut tab_row = row()
         .key("drawer-tab-bar")
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(4.0)
-        .flex_wrap()
+        .px(8.0)
+        .pt(8.0)
+        .pb(4.0)
+        .gap(3.0)
         .center_y();
 
     for tab in DrawerTab::ALL {
         let active = s.drawer_tab == tab;
-        tabs = tabs.child(pill_button(
-            t,
-            format!("drawer-tab-{}", tab.slug()),
-            tab.label(),
-            active,
-            false,
-            move |app: &mut SonicLinuxApp| app.open_drawer_tab(tab),
-        ));
+        tab_row = tab_row.child(
+            row()
+                .key(format!("drawer-tab-{}", tab.slug()))
+                .role("button")
+                .label(tab.label())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .py(4.0)
+                .radius(6.0)
+                .continuous_corners()
+                .fill(if active {
+                    t.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.hover)
+                .center()
+                .on_press(move |app: &mut SonicLinuxApp| app.open_drawer_tab(tab))
+                .child(
+                    text(tab.label())
+                        .font(t.text_2xs())
+                        .color(if active { t.text } else { t.text_faint })
+                        .nowrap(),
+                ),
+        );
     }
 
     let body = match s.drawer_tab {
+        DrawerTab::Swarm => render_lineage_section(s, t),
         DrawerTab::Diff => render_drawer_diff(s, t),
         DrawerTab::Terminal => render_drawer_terminal(s, t),
-        DrawerTab::Swarm => render_drawer_swarm(s, t),
         DrawerTab::Diagnostics => render_drawer_diagnostics(s, t),
         DrawerTab::Skills => render_drawer_skills(s, t),
         DrawerTab::Sandbox => render_drawer_sandbox(s, t),
     };
 
+    let card_width = match s.drawer_tab {
+        DrawerTab::Swarm => 306.0,
+        _ => 388.0,
+    };
+
+    let floating_card = apply_canvas_elevation(
+        t,
+        col()
+            .key("sonic-right-drawer")
+            .w(card_width)
+            .max_h(820.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(t.panel_subtle)
+            .border(t.hairline_width, t.border_strong)
+            .child(workspace_section)
+            .child(hairline_h(t))
+            .child(git_section)
+            .child(hairline_h(t))
+            .child(tab_row)
+            .child(
+                col()
+                    .w_full()
+                    .max_h(440.0)
+                    .px(10.0)
+                    .pt(4.0)
+                    .pb(12.0)
+                    .scroll(ScrollSpec::default())
+                    .child(body),
+            ),
+    );
+
+    // Floating margin matching the T3 Code reference screenshot's serene breathing room
     col()
-        .key("sonic-right-drawer")
-        .w(340.0)
         .h_full()
         .min_h(0.0)
-        .radius(12.0)
-        .fill(t.panel)
-        .border(t.hairline_width, t.border_subtle)
-        .child(tabs)
-        .child(hairline_h(t))
+        .pt(16.0)
+        .pr(16.0)
+        .pb(16.0)
+        .pl(6.0)
+        .child(floating_card)
+}
+
+fn card_action_row<S: 'static>(
+    t: &SonicTokens,
+    key: &str,
+    ic: &'static Icon,
+    label_str: &str,
+    trailing: Option<El>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut r = row()
+        .key(key)
+        .role("button")
+        .label(label_str.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(12.0)
+        .py(7.0)
+        .gap(9.0)
+        .justify_between()
+        .center_y()
+        .hover(t.hover)
+        .on_press(on_press)
         .child(
-            col()
-                .w_full()
+            row()
+                .gap(9.0)
+                .center_y()
                 .grow(1.0)
-                .min_h(0.0)
-                .padding(10.0)
-                .scroll(ScrollSpec::default())
-                .child(body),
-        )
+                .min_w(0.0)
+                .child(svg_icon(ic, 14.0, t.text_muted))
+                .child(
+                    text(label_str.to_owned())
+                        .font(t.text_sm())
+                        .color(t.text)
+                        .truncate(),
+                ),
+        );
+    if let Some(tr) = trailing {
+        r = r.child(tr);
+    }
+    r
+}
+
+/// Signature T3 Code `"Lineage · N running"` subagent list inside the floating right card.
+fn render_lineage_section(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let running_cnt = s
+        .harness
+        .swarm
+        .iter()
+        .filter(|r| r.status == AgentRoleStatus::Running)
+        .count();
+
+    let mut out = col().w_full().gap(4.0).child(
+        row()
+            .w_full()
+            .px(4.0)
+            .py(4.0)
+            .justify_between()
+            .center_y()
+            .child(
+                text(format!("Lineage · {running_cnt} running"))
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            )
+            .child(
+                row()
+                    .key("lineage-open-swarm-full")
+                    .role("button")
+                    .label("Open full swarm view")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .padding(3.0)
+                    .radius(5.0)
+                    .hover(t.hover)
+                    .on_press(|app: &mut SonicLinuxApp| app.set_center_view(CenterView::Swarm))
+                    .child(svg_icon(&icons::OUTLINE_DOTS, 13.0, t.text_faint)),
+            ),
+    );
+
+    let role_colors = [
+        Color::srgb(0x38BDF8),
+        Color::srgb(0xA78BFA),
+        Color::srgb(0x34D399),
+        Color::srgb(0xF59E0B),
+        Color::srgb(0xF472B6),
+    ];
+
+    // Show running roles first, then completed/ready roles
+    let mut ordered: Vec<(usize, &crate::harness::SwarmAgentRole)> =
+        s.harness.swarm.iter().enumerate().collect();
+    ordered.sort_by_key(|(_, r)| match r.status {
+        AgentRoleStatus::Running => 0,
+        AgentRoleStatus::Blocked => 1,
+        AgentRoleStatus::Completed => 2,
+        AgentRoleStatus::Idle => 3,
+    });
+
+    for (rank, (idx, role)) in ordered.into_iter().take(6).enumerate() {
+        let accent_c = role_colors[rank % role_colors.len()];
+        let metric = if role.status == AgentRoleStatus::Running {
+            format!("{}k", (role.tokens_used / 1000).max(1))
+        } else {
+            role.status.label().to_owned()
+        };
+
+        out = out.child(
+            row()
+                .key(format!("drawer-agent-{}", role.id))
+                .role("button")
+                .label(role.name.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(6.0)
+                .py(6.5)
+                .gap(8.0)
+                .radius(7.0)
+                .hover(t.hover)
+                .justify_between()
+                .center_y()
+                .on_press(move |app: &mut SonicLinuxApp| app.harness.cycle_agent_status(idx))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .size(18.0, 18.0)
+                                .radius(5.0)
+                                .fill(accent_c.alpha(0.16))
+                                .center()
+                                .child(svg_icon(&icons::MODELS, 11.0, accent_c)),
+                        )
+                        .child(
+                            text(role.active_task.clone())
+                                .font(t.text_xs_bold())
+                                .color(if role.status == AgentRoleStatus::Running {
+                                    t.text
+                                } else {
+                                    t.text_muted
+                                })
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(metric)
+                        .font(t.mono_xs())
+                        .color(if role.status == AgentRoleStatus::Running {
+                            t.text_muted
+                        } else {
+                            t.text_faint
+                        })
+                        .nowrap(),
+                ),
+        );
+    }
+
+    out
 }
 
 fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let mut out = col().w_full().gap(8.0);
     if let Some(wt) = s.harness.worktrees.get(s.harness.selected_worktree_idx) {
-        out = out.child(
-            surface_card(t)
-                .child(kv_pair(t, "Worktree", &wt.path, Tone::Accent))
-                .child(kv_pair(t, "Branch", &wt.branch, Tone::Info))
-                .child(kv_pair(
-                    t,
-                    "Dirty Files",
-                    &wt.dirty_files.to_string(),
-                    Tone::Warning,
-                )),
-        );
-
         let split_rows = wt.split_rows_for(0);
+        let file_path = wt
+            .diffs
+            .first()
+            .map(|d| d.new_path.as_str())
+            .unwrap_or("crates/sonic-desktop/src/theme.rs");
+
         let mut diff_box = col()
             .w_full()
-            .padding(8.0)
-            .gap(2.0)
-            .radius(t.radius_md)
+            .radius(9.0)
+            .continuous_corners()
             .fill(t.code_bg)
-            .border(t.hairline_width, t.hairline);
+            .border(t.hairline_width, t.border_subtle)
+            .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_subtle)
+                    .child(svg_icon(&icons::CODE, 12.0, t.text_faint))
+                    .child(
+                        text(file_path.to_owned())
+                            .font(t.mono_xs_bold())
+                            .color(t.text_muted)
+                            .truncate(),
+                    ),
+            );
 
+        let mut lines_col = col().w_full().py(4.0);
         for r in split_rows {
             if let Some(old_text) = &r.old_text
                 && r.kind == DiffLineKind::Removed
             {
-                diff_box = diff_box.child(
-                    row().w_full().px(4.0).py(2.0).fill(t.diff_del_bg).child(
-                        text(format!("- {old_text}"))
-                            .font(t.mono_xs())
-                            .color(t.danger)
-                            .wrap(),
-                    ),
+                let ln = r
+                    .old_line_no
+                    .map(|n| format!("{n:>3}"))
+                    .unwrap_or_else(|| "   ".to_owned());
+                lines_col = lines_col.child(
+                    row()
+                        .w_full()
+                        .px(8.0)
+                        .py(2.0)
+                        .gap(8.0)
+                        .fill(t.diff_del_bg)
+                        .child(
+                            text(ln)
+                                .font(t.mono_xs())
+                                .color(t.danger.alpha(0.65))
+                                .w(22.0)
+                                .align(Align::End)
+                                .nowrap(),
+                        )
+                        .child(text("-").font(t.mono_xs_bold()).color(t.danger).nowrap())
+                        .child(
+                            text(old_text.clone())
+                                .font(t.mono_xs())
+                                .color(t.text)
+                                .grow(1.0)
+                                .wrap(),
+                        ),
                 );
             }
             if let Some(new_text) = &r.new_text {
-                let (prefix, bg, fg) = match r.kind {
-                    DiffLineKind::Added => ("+", t.diff_add_bg, t.success),
-                    DiffLineKind::Context => (" ", t.code_bg, t.text_muted),
-                    DiffLineKind::Removed => ("-", t.diff_del_bg, t.danger),
+                let (prefix, bg, marker_fg, text_fg) = match r.kind {
+                    DiffLineKind::Added => ("+", t.diff_add_bg, t.success, t.text),
+                    DiffLineKind::Context => (" ", Color::TRANSPARENT, t.text_faint, t.text_muted),
+                    DiffLineKind::Removed => ("-", t.diff_del_bg, t.danger, t.text),
                 };
-                diff_box = diff_box.child(
-                    row().w_full().px(4.0).py(2.0).fill(bg).child(
-                        text(format!("{prefix} {new_text}"))
-                            .font(t.mono_xs())
-                            .color(fg)
-                            .wrap(),
-                    ),
+                let ln = r
+                    .new_line_no
+                    .map(|n| format!("{n:>3}"))
+                    .unwrap_or_else(|| "   ".to_owned());
+                lines_col = lines_col.child(
+                    row()
+                        .w_full()
+                        .px(8.0)
+                        .py(2.0)
+                        .gap(8.0)
+                        .fill(bg)
+                        .child(
+                            text(ln)
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .w(22.0)
+                                .align(Align::End)
+                                .nowrap(),
+                        )
+                        .child(
+                            text(prefix)
+                                .font(t.mono_xs_bold())
+                                .color(marker_fg)
+                                .nowrap(),
+                        )
+                        .child(
+                            text(new_text.clone())
+                                .font(t.mono_xs())
+                                .color(text_fg)
+                                .grow(1.0)
+                                .wrap(),
+                        ),
                 );
             }
         }
+        diff_box = diff_box.child(lines_col);
         out = out.child(diff_box);
     }
     out
@@ -124,11 +509,12 @@ fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 fn render_drawer_terminal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let mut lines = col()
         .w_full()
-        .padding(8.0)
+        .padding(10.0)
         .gap(3.0)
-        .radius(t.radius_md)
+        .radius(9.0)
+        .continuous_corners()
         .fill(t.code_bg)
-        .border(t.hairline_width, t.hairline);
+        .border(t.hairline_width, t.border_subtle);
 
     for line in &s.harness.terminal_lines {
         let col_fg = if line.starts_with('$') {
@@ -136,108 +522,37 @@ fn render_drawer_terminal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         } else if line.starts_with("stderr:") {
             t.danger
         } else {
-            t.text
+            t.text_muted
         };
         lines = lines.child(text(line.clone()).font(t.mono_xs()).color(col_fg).wrap());
     }
 
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(text("Sandbox PTY").font(t.text_xs_bold()).color(t.text))
-                .child(micro_badge(
-                    t,
-                    s.active_sandbox_profile().short_badge(),
-                    Tone::Success,
-                )),
-        )
-        .child(lines)
-        .child(
-            text_input(&s.terminal_input, t.mono_xs())
-                .key("drawer-pty-input")
-                .label("Run command in sandbox")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .radius(t.radius_sm)
-                .fill(t.card)
-                .border(t.hairline_width, t.hairline)
-                .color(t.text)
-                .placeholder("Run command inside bwrap sandbox...", t.text_muted)
-                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
-                    &mut app.terminal_input
-                }))
-                .on_submit(|app: &mut SonicLinuxApp, _tx| app.submit_terminal_command()),
-        )
-}
-
-fn render_drawer_swarm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let running = s
-        .harness
-        .swarm
-        .iter()
-        .filter(|r| r.status == crate::harness::AgentRoleStatus::Running)
-        .count();
-    let mut out = col().w_full().gap(6.0).child(
+    col().w_full().gap(8.0).child(lines).child(
         row()
             .w_full()
-            .justify_between()
+            .px(9.0)
+            .py(7.0)
+            .gap(7.0)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(t.composer_bg)
+            .border(t.hairline_width, t.border_strong)
             .center_y()
+            .child(text("$").font(t.mono_xs_bold()).color(t.accent).nowrap())
             .child(
-                text(format!("Swarm ({} roles)", s.harness.swarm.len()))
-                    .font(t.text_xs_bold())
-                    .color(t.text),
-            )
-            .child(micro_badge(t, format!("{running} active"), Tone::Accent)),
-    );
-
-    for (idx, role) in s.harness.swarm.iter().enumerate() {
-        out = out.child(
-            col()
-                .key(format!("drawer-agent-{}", role.id))
-                .role("button")
-                .label(role.name.clone())
-                .focusable(true)
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .gap(4.0)
-                .radius(t.radius_md)
-                .fill(t.card)
-                .border(t.hairline_width, t.hairline)
-                .hover(t.hover)
-                .on_press(move |app: &mut SonicLinuxApp| app.harness.cycle_agent_status(idx))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(
-                            row()
-                                .gap(5.0)
-                                .center_y()
-                                .child(status_dot(t, role.status.tone(), 6.0))
-                                .child(
-                                    text(role.name.clone()).font(t.text_xs_bold()).color(t.text),
-                                ),
-                        )
-                        .child(micro_badge(t, role.status.label(), role.status.tone())),
-                )
-                .child(
-                    text(role.active_task.clone())
-                        .font(t.mono_xs())
-                        .color(t.text_muted)
-                        .truncate(),
-                )
-                .child(progress_meter(t, role.budget_ratio(), role.status.tone())),
-        );
-    }
-    out
+                text_input(&s.terminal_input, t.mono_xs())
+                    .key("drawer-pty-input")
+                    .label("Run command in sandbox")
+                    .grow(1.0)
+                    .fill(Color::TRANSPARENT)
+                    .color(t.text)
+                    .placeholder("Run command inside sandbox...", t.text_faint)
+                    .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                        &mut app.terminal_input
+                    }))
+                    .on_submit(|app: &mut SonicLinuxApp, _tx| app.submit_terminal_command()),
+            ),
+    )
 }
 
 fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
@@ -276,7 +591,13 @@ fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             d.severity.tone()
         };
         out = out.child(
-            surface_card(t)
+            col()
+                .w_full()
+                .padding(8.0)
+                .gap(3.0)
+                .radius(8.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, t.border_subtle)
                 .child(
                     row()
                         .w_full()
@@ -284,13 +605,13 @@ fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .center_y()
                         .child(micro_badge(
                             t,
-                            if d.fixed { "FIXED" } else { d.severity.label() },
+                            if d.fixed { "Fixed" } else { d.severity.label() },
                             tone,
                         ))
                         .child(
                             text(format!("{}:{}", d.file, d.line))
                                 .font(t.mono_xs())
-                                .color(t.text_muted)
+                                .color(t.text_faint)
                                 .truncate(),
                         ),
                 )
@@ -309,39 +630,48 @@ fn render_drawer_skills(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let mut out = col().w_full().gap(6.0);
     for (idx, sk) in s.harness.skills.iter().enumerate() {
         out = out.child(
-            surface_card(t)
+            row()
+                .w_full()
+                .px(8.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, t.border_subtle)
+                .justify_between()
+                .center_y()
                 .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(text(sk.name.clone()).font(t.text_xs_bold()).color(t.text))
-                        .child(pill_button(
-                            t,
-                            format!("drawer-skill-tog-{idx}"),
-                            if sk.enabled { "ON" } else { "OFF" },
-                            sk.enabled,
-                            false,
-                            move |app: &mut SonicLinuxApp| app.harness.toggle_skill(idx),
-                        )),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(status_dot(t, sk.trust.tone(), 5.5))
+                                .child(
+                                    text(sk.name.clone())
+                                        .font(t.text_xs_bold())
+                                        .color(t.text)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(sk.description.clone())
+                                .font(t.text_2xs())
+                                .color(t.text_faint)
+                                .truncate(),
+                        ),
                 )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(micro_badge(t, sk.trust.label(), sk.trust.tone()))
-                        .child(micro_badge(
-                            t,
-                            format!("sha:{}", &sk.computed_hash[..8]),
-                            Tone::Neutral,
-                        )),
-                )
-                .child(
-                    text(sk.description.clone())
-                        .font(t.text_xs())
-                        .color(t.text_muted)
-                        .wrap(),
-                ),
+                .child(pill_button(
+                    t,
+                    format!("drawer-skill-tog-{idx}"),
+                    if sk.enabled { "On" } else { "Off" },
+                    sk.enabled,
+                    false,
+                    move |app: &mut SonicLinuxApp| app.harness.toggle_skill(idx),
+                )),
         );
     }
     out
@@ -352,7 +682,13 @@ fn render_drawer_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let chain_ok = s.harness.audit_log.verify_chain();
 
     let mut out = col().w_full().gap(8.0).child(
-        surface_card(t)
+        col()
+            .w_full()
+            .padding(9.0)
+            .gap(5.0)
+            .radius(8.0)
+            .fill(t.code_bg)
+            .border(t.hairline_width, t.border_subtle)
             .child(kv_pair(
                 t,
                 "Profile",
@@ -361,11 +697,11 @@ fn render_drawer_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             ))
             .child(kv_pair(
                 t,
-                "Audit Chain",
+                "Audit chain",
                 if chain_ok {
-                    "SHA-256 VALID"
+                    "SHA-256 valid"
                 } else {
-                    "TAMPERED"
+                    "Tampered"
                 },
                 if chain_ok {
                     Tone::Success
@@ -373,44 +709,56 @@ fn render_drawer_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     Tone::Danger
                 },
             ))
-            .child(kv_pair(t, "Network", "Loopback 127.0.0.1", Tone::Accent)),
+            .child(kv_pair(
+                t,
+                "Limits",
+                &format!(
+                    "{}GiB · {}% CPU",
+                    s.config.sandbox.memory_limit_gib, s.config.sandbox.cpu_limit_pct
+                ),
+                Tone::Info,
+            )),
     );
 
-    for entry in s.harness.audit_log.entries().iter().rev().take(8) {
+    for entry in s.harness.audit_log.entries().iter().rev().take(6) {
         out = out.child(
-            col()
+            row()
                 .w_full()
                 .px(8.0)
-                .py(5.0)
-                .gap(2.0)
-                .radius(t.radius_sm)
+                .py(6.0)
+                .gap(6.0)
+                .radius(7.0)
                 .fill(t.code_bg)
-                .border(t.hairline_width, t.hairline)
+                .border(t.hairline_width, t.border_subtle)
+                .justify_between()
+                .center_y()
                 .child(
-                    row()
-                        .w_full()
-                        .justify_between()
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
                         .child(
                             text(format!("#{} {}", entry.seq, entry.action))
                                 .font(t.mono_xs_bold())
-                                .color(t.text),
+                                .color(t.text)
+                                .truncate(),
                         )
-                        .child(micro_badge(
-                            t,
-                            &entry.decision,
-                            if entry.decision.starts_with("DENY") {
-                                Tone::Danger
-                            } else {
-                                Tone::Success
-                            },
-                        )),
+                        .child(
+                            text(format!("{} · {}", entry.target, &entry.hash[..10]))
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .truncate(),
+                        ),
                 )
-                .child(
-                    text(format!("{} · {}", entry.target, &entry.hash[..12]))
-                        .font(t.mono_xs())
-                        .color(t.text_muted)
-                        .truncate(),
-                ),
+                .child(micro_badge(
+                    t,
+                    &entry.decision,
+                    if entry.decision.starts_with("DENY") {
+                        Tone::Danger
+                    } else {
+                        Tone::Success
+                    },
+                )),
         );
     }
 

@@ -1282,3 +1282,392 @@ pub async fn run_headless_turn(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// `sonic config` & `sonic projects` (shared `~/.sonic/config.toml` with GUI)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SharedEngineConfig {
+    server_url: String,
+    agentd_url: String,
+    default_model: String,
+    speculative_mtp_tree: bool,
+    kv_quant: String,
+    flash_attention: bool,
+    cuda_graphs: bool,
+    context_window_k: u32,
+    gpu_offload: String,
+    max_concurrent_streams: u8,
+    temperature: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SharedSandboxPrefs {
+    default_profile: String,
+    network: String,
+    filesystem: String,
+    cow_overlay_enabled: bool,
+    auto_worktree_per_thread: bool,
+    secret_redaction: bool,
+    hash_chained_audit: bool,
+    cpu_limit_pct: u32,
+    memory_limit_gib: u32,
+    max_pids: u32,
+    command_timeout_secs: u32,
+    blocked_globs: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SharedProjectEntry {
+    name: String,
+    monogram: String,
+    path: String,
+    default_branch: String,
+    sandbox_override: String,
+    worktree_isolation: bool,
+    read_only_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SharedSonicConfig {
+    engine: SharedEngineConfig,
+    sandbox: SharedSandboxPrefs,
+    projects: Vec<SharedProjectEntry>,
+    font_scale_pct: u16,
+}
+
+impl SharedSonicConfig {
+    fn default_for(workspace: &Path) -> Self {
+        let name = workspace
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sonic")
+            .to_owned();
+        let mono: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        Self {
+            engine: SharedEngineConfig {
+                server_url: SONIC_LOCAL_BASE_URL.to_owned(),
+                agentd_url: "http://127.0.0.1:11436".to_owned(),
+                default_model: "gemma-4-e4b-q4k · local".to_owned(),
+                speculative_mtp_tree: true,
+                kv_quant: "Fp8E4m3".to_owned(),
+                flash_attention: true,
+                cuda_graphs: true,
+                context_window_k: 128,
+                gpu_offload: "FullVram".to_owned(),
+                max_concurrent_streams: 4,
+                temperature: 0.0,
+            },
+            sandbox: SharedSandboxPrefs {
+                default_profile: "Standard".to_owned(),
+                network: "LoopbackOnly".to_owned(),
+                filesystem: "WorkspaceAndCaches".to_owned(),
+                cow_overlay_enabled: true,
+                auto_worktree_per_thread: true,
+                secret_redaction: true,
+                hash_chained_audit: true,
+                cpu_limit_pct: 400,
+                memory_limit_gib: 4,
+                max_pids: 256,
+                command_timeout_secs: 120,
+                blocked_globs: vec![
+                    "~/.ssh/**".to_owned(),
+                    "~/.aws/**".to_owned(),
+                    "**/.env*".to_owned(),
+                    "**/*.pem".to_owned(),
+                ],
+            },
+            projects: vec![SharedProjectEntry {
+                name,
+                monogram: if mono.is_empty() {
+                    "SN".to_owned()
+                } else {
+                    mono
+                },
+                path: workspace.display().to_string(),
+                default_branch: "main".to_owned(),
+                sandbox_override: "Standard".to_owned(),
+                worktree_isolation: true,
+                read_only_paths: Vec::new(),
+            }],
+            font_scale_pct: 100,
+        }
+    }
+}
+
+fn config_file_path(home_dir: Option<&Path>) -> PathBuf {
+    let base = home_dir
+        .map(Path::to_path_buf)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".sonic").join("config.toml")
+}
+
+fn load_shared_config(workspace: &Path, home_dir: Option<&Path>) -> SharedSonicConfig {
+    let path = config_file_path(home_dir);
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(parsed) = toml::from_str::<SharedSonicConfig>(&raw)
+    {
+        return parsed;
+    }
+    SharedSonicConfig::default_for(workspace)
+}
+
+fn save_shared_config(
+    cfg: &SharedSonicConfig,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf, CliError> {
+    let path = config_file_path(home_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = toml::to_string_pretty(cfg)
+        .map_err(|e| CliError::Message(format!("failed to serialize config: {e}")))?;
+    std::fs::write(&path, body)?;
+    Ok(path)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Display the active local LLM, sandbox, and workspace configuration.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a local LLM or sandbox configuration key (e.g. `engine.kv_quant`, `sandbox.memory_limit_gib`).
+    Set {
+        key: String,
+        value: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset `~/.sonic/config.toml` back to local-only high-performance defaults.
+    Reset {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn run_config_command(
+    workspace: &Path,
+    home_dir: Option<PathBuf>,
+    cmd: ConfigCommand,
+) -> Result<(), CliError> {
+    match cmd {
+        ConfigCommand::Show { json } => {
+            let cfg = load_shared_config(workspace, home_dir.as_deref());
+            let path = config_file_path(home_dir.as_deref());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "path": path,
+                        "config": cfg,
+                    }))?
+                );
+            } else {
+                println!("Sonic Configuration ({})", path.display());
+                println!(
+                    "  Engine:  {} | KV={} | MTP-Tree={} | Context={}k | Streams={}",
+                    cfg.engine.default_model,
+                    cfg.engine.kv_quant,
+                    cfg.engine.speculative_mtp_tree,
+                    cfg.engine.context_window_k,
+                    cfg.engine.max_concurrent_streams
+                );
+                println!(
+                    "  Sandbox: {} | Net={} | FS={} | {}GiB RAM | {}% CPU",
+                    cfg.sandbox.default_profile,
+                    cfg.sandbox.network,
+                    cfg.sandbox.filesystem,
+                    cfg.sandbox.memory_limit_gib,
+                    cfg.sandbox.cpu_limit_pct
+                );
+                println!("  Projects: {}", cfg.projects.len());
+            }
+        }
+        ConfigCommand::Set { key, value, json } => {
+            let mut cfg = load_shared_config(workspace, home_dir.as_deref());
+            match key.as_str() {
+                "engine.default_model" => cfg.engine.default_model = value.clone(),
+                "engine.kv_quant" => cfg.engine.kv_quant = value.clone(),
+                "engine.gpu_offload" => cfg.engine.gpu_offload = value.clone(),
+                "engine.speculative_mtp_tree" => {
+                    cfg.engine.speculative_mtp_tree = value
+                        .parse::<bool>()
+                        .map_err(|e| CliError::Message(format!("invalid bool: {e}")))?;
+                }
+                "engine.context_window_k" => {
+                    cfg.engine.context_window_k = value
+                        .parse::<u32>()
+                        .map_err(|e| CliError::Message(format!("invalid u32: {e}")))?;
+                }
+                "engine.max_concurrent_streams" => {
+                    cfg.engine.max_concurrent_streams = value
+                        .parse::<u8>()
+                        .map_err(|e| CliError::Message(format!("invalid u8: {e}")))?;
+                }
+                "sandbox.default_profile" => cfg.sandbox.default_profile = value.clone(),
+                "sandbox.network" => cfg.sandbox.network = value.clone(),
+                "sandbox.filesystem" => cfg.sandbox.filesystem = value.clone(),
+                "sandbox.memory_limit_gib" => {
+                    cfg.sandbox.memory_limit_gib = value
+                        .parse::<u32>()
+                        .map_err(|e| CliError::Message(format!("invalid u32: {e}")))?;
+                }
+                "sandbox.cpu_limit_pct" => {
+                    cfg.sandbox.cpu_limit_pct = value
+                        .parse::<u32>()
+                        .map_err(|e| CliError::Message(format!("invalid u32: {e}")))?;
+                }
+                other => {
+                    return Err(CliError::Message(format!("unknown config key `{other}`")));
+                }
+            }
+            let path = save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "updated": key,
+                        "value": value,
+                        "path": path,
+                    }))?
+                );
+            } else {
+                println!("Updated `{key}` = `{value}` in {}", path.display());
+            }
+        }
+        ConfigCommand::Reset { json } => {
+            let cfg = SharedSonicConfig::default_for(workspace);
+            let path = save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "reset": true,
+                        "path": path,
+                    }))?
+                );
+            } else {
+                println!("Reset Sonic configuration at {}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectsCommand {
+    /// List registered local project directories and their sandbox overrides.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register a local directory with optional sandbox profile override.
+    Add {
+        path: PathBuf,
+        #[arg(long, default_value = "Standard")]
+        sandbox: String,
+        #[arg(long)]
+        no_worktree: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a registered project by name.
+    Remove {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn run_projects_command(
+    workspace: &Path,
+    home_dir: Option<PathBuf>,
+    cmd: ProjectsCommand,
+) -> Result<(), CliError> {
+    let mut cfg = load_shared_config(workspace, home_dir.as_deref());
+    match cmd {
+        ProjectsCommand::List { json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg.projects)?);
+            } else {
+                for p in &cfg.projects {
+                    println!(
+                        "[{}] {:<16} sandbox={:<8} worktree={:<5} {}",
+                        p.monogram, p.name, p.sandbox_override, p.worktree_isolation, p.path
+                    );
+                }
+            }
+        }
+        ProjectsCommand::Add {
+            path,
+            sandbox,
+            no_worktree,
+            json,
+        } => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("workspace")
+                .to_owned();
+            if cfg.projects.iter().any(|p| p.name == name) {
+                return Err(CliError::Message(format!(
+                    "project `{name}` is already registered"
+                )));
+            }
+            let mono: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(2)
+                .collect::<String>()
+                .to_uppercase();
+            let entry = SharedProjectEntry {
+                name: name.clone(),
+                monogram: if mono.is_empty() {
+                    "WS".to_owned()
+                } else {
+                    mono
+                },
+                path: path.display().to_string(),
+                default_branch: "main".to_owned(),
+                sandbox_override: sandbox,
+                worktree_isolation: !no_worktree,
+                read_only_paths: Vec::new(),
+            };
+            cfg.projects.push(entry.clone());
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else {
+                println!("Registered project `{name}` ({})", entry.path);
+            }
+        }
+        ProjectsCommand::Remove { name, json } => {
+            let before = cfg.projects.len();
+            cfg.projects.retain(|p| p.name != name);
+            if cfg.projects.len() == before {
+                return Err(CliError::Message(format!("project `{name}` not found")));
+            }
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "removed": name }))?
+                );
+            } else {
+                println!("Removed project `{name}`");
+            }
+        }
+    }
+    Ok(())
+}
