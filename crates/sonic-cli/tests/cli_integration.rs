@@ -513,7 +513,65 @@ fn cli_unified_binary_desktop_check_plain_models_and_default_repl() {
         "smart",
         "--json",
     ]));
-    assert_eq!(mem["gpu_offload"], "Hybrid3Tier");
+    assert_eq!(mem["gpu_offload"], "RamGpu");
+    assert_eq!(mem["engine_tier"], "gpu_ram");
+
+    // Verify all 4 explicit offload tiers via CLI
+    for (cli_arg, expected_cfg, expected_tier) in [
+        ("cuda-only", "CudaOnly", "gpu_only"),
+        ("ram-gpu", "RamGpu", "gpu_ram"),
+        ("gpu-nvme", "GpuNvme", "gpu_nvme"),
+        ("gpu-ram-nvme", "GpuRamNvme", "gpu_ram_nvme"),
+    ] {
+        let tier_json = parse_stdout_json(&run_sonic(&[
+            "--workspace",
+            &ws_str,
+            "--home",
+            &home_str,
+            "models",
+            "memory",
+            cli_arg,
+            "--json",
+        ]));
+        assert_eq!(tier_json["gpu_offload"], expected_cfg);
+        assert_eq!(tier_json["engine_tier"], expected_tier);
+    }
+
+    // Verify thinking defaults to OFF and respects --thinking / --no-thinking
+    let run_default = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "run",
+        "Ping",
+        "--json",
+    ]));
+    assert_eq!(run_default["enable_thinking"], false);
+
+    let run_think_on = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "run",
+        "Ping",
+        "--thinking",
+        "--json",
+    ]));
+    assert_eq!(run_think_on["enable_thinking"], true);
+
+    let run_think_off = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "run",
+        "Ping",
+        "--no-thinking",
+        "--json",
+    ]));
+    assert_eq!(run_think_off["enable_thinking"], false);
 
     let unloaded = parse_stdout_json(&run_sonic(&[
         "--workspace",

@@ -495,6 +495,10 @@ pub struct TimelineEntry {
     pub collapsed: bool,
 }
 
+fn default_context_window_k() -> u32 {
+    128
+}
+
 /// A flat Inbox Sidebar V2 thread card & its full session timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboxThread {
@@ -512,6 +516,10 @@ pub struct InboxThread {
     pub policy: ThreadSandboxPolicy,
     pub tokens_used: u64,
     pub token_budget: u64,
+    #[serde(default = "default_context_window_k")]
+    pub context_window_k: u32,
+    #[serde(default)]
+    pub enable_thinking: bool,
     pub cost_usd: f64,
     pub pr: PrBadge,
     pub next_action: String,
@@ -535,12 +543,32 @@ impl InboxThread {
         self.status == ThreadStatus::Settled
     }
 
+    /// Unique isolated KV-cache prefix slot identifier for this session.
+    #[must_use]
+    pub fn kv_prefix_slot(&self) -> String {
+        format!("sonic-thread-{}", self.id)
+    }
+
+    /// Effective token capacity derived from this session's unique `context_window_k`.
+    #[must_use]
+    pub fn effective_token_budget(&self) -> u64 {
+        u64::from(self.context_window_k.max(4)) * 1024
+    }
+
+    /// Updates this session's independent context window size (in K tokens).
+    pub fn set_context_window_k(&mut self, size_k: u32) {
+        let clamped = size_k.clamp(4, 256);
+        self.context_window_k = clamped;
+        self.token_budget = u64::from(clamped) * 1024;
+    }
+
     #[must_use]
     pub fn token_ratio(&self) -> f32 {
-        if self.token_budget == 0 {
+        let budget = self.effective_token_budget();
+        if budget == 0 {
             return 0.0;
         }
-        (self.tokens_used as f32 / self.token_budget as f32).clamp(0.0, 1.0)
+        (self.tokens_used as f32 / budget as f32).clamp(0.0, 1.0)
     }
 
     #[must_use]
@@ -709,7 +737,9 @@ impl InboxState {
                 sandbox: SandboxProfile::Standard,
                 policy: ThreadSandboxPolicy::default(),
                 tokens_used: 18_420,
-                token_budget: 128_000,
+                token_budget: 131_072,
+                context_window_k: 128,
+                enable_thinking: false,
                 cost_usd: 0.0,
                 pr: PrBadge::Open {
                     number: 142,
@@ -802,7 +832,9 @@ impl InboxState {
                 sandbox: SandboxProfile::Strict,
                 policy: ThreadSandboxPolicy::default(),
                 tokens_used: 31_100,
-                token_budget: 128_000,
+                token_budget: 131_072,
+                context_window_k: 128,
+                enable_thinking: false,
                 cost_usd: 0.0,
                 pr: PrBadge::Open {
                     number: 139,
@@ -856,7 +888,9 @@ impl InboxState {
                 sandbox: SandboxProfile::Standard,
                 policy: ThreadSandboxPolicy::default(),
                 tokens_used: 64_900,
-                token_budget: 128_000,
+                token_budget: 131_072,
+                context_window_k: 128,
+                enable_thinking: false,
                 cost_usd: 0.0,
                 pr: PrBadge::Open {
                     number: 137,
@@ -901,7 +935,9 @@ impl InboxState {
                 sandbox: SandboxProfile::Relaxed,
                 policy: ThreadSandboxPolicy::default(),
                 tokens_used: 12_300,
-                token_budget: 64_000,
+                token_budget: 65_536,
+                context_window_k: 64,
+                enable_thinking: false,
                 cost_usd: 0.0,
                 pr: PrBadge::Draft { number: 144 },
                 next_action: "Settle thread".to_owned(),
@@ -938,7 +974,9 @@ impl InboxState {
                 sandbox: SandboxProfile::Standard,
                 policy: ThreadSandboxPolicy::default(),
                 tokens_used: 42_100,
-                token_budget: 128_000,
+                token_budget: 131_072,
+                context_window_k: 128,
+                enable_thinking: false,
                 cost_usd: 0.0,
                 pr: PrBadge::Merged { number: 128 },
                 next_action: "Merged to main".to_owned(),
@@ -975,7 +1013,9 @@ impl InboxState {
                 sandbox: SandboxProfile::Standard,
                 policy: ThreadSandboxPolicy::default(),
                 tokens_used: 9_800,
-                token_budget: 64_000,
+                token_budget: 65_536,
+                context_window_k: 64,
+                enable_thinking: false,
                 cost_usd: 0.0,
                 pr: PrBadge::None,
                 next_action: "Archived after 3d inactivity".to_owned(),
@@ -1340,6 +1380,20 @@ impl InboxState {
         title_override: Option<&str>,
         policy: ThreadSandboxPolicy,
     ) -> String {
+        self.create_new_session_configured(project, model, title_override, policy, 128, false)
+    }
+
+    /// Creates a new active local session with explicit policy, independent context window,
+    /// and per-session thinking mode preference.
+    pub fn create_new_session_configured(
+        &mut self,
+        project: Option<&str>,
+        model: &str,
+        title_override: Option<&str>,
+        policy: ThreadSandboxPolicy,
+        context_window_k: u32,
+        enable_thinking: bool,
+    ) -> String {
         let seq = self.next_seq;
         self.next_seq += 1;
         let id = format!("thr-local-{seq}");
@@ -1349,6 +1403,7 @@ impl InboxState {
             .to_owned();
         let now = Utc::now();
         self.now = now;
+        let ctx_k = context_window_k.clamp(4, 256);
         let title = title_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1375,7 +1430,9 @@ impl InboxState {
             sandbox: SandboxProfile::Custom,
             policy,
             tokens_used: 0,
-            token_budget: 128_000,
+            token_budget: u64::from(ctx_k) * 1024,
+            context_window_k: ctx_k,
+            enable_thinking,
             cost_usd: 0.0,
             pr: PrBadge::None,
             next_action: "Ready for prompt".to_owned(),
@@ -1863,6 +1920,12 @@ impl InboxState {
                 "MTP-Tree speculative decode",
             ),
             (
+                "act:thinking",
+                "Action",
+                "Toggle Thinking / Reasoning Mode",
+                "Turn model thinking Off or On for this session",
+            ),
+            (
                 "act:fork",
                 "Action",
                 "Fork Active Session",
@@ -1939,6 +2002,18 @@ impl InboxState {
                 "View",
                 "Open Skills Manager",
                 "~/.agents symlinks, npx skills & SKILL.md",
+            ),
+            (
+                "view:soul",
+                "View",
+                "Open SOUL.md Persona Editor",
+                "Edit ~/.sonic/SOUL.md & project overlay",
+            ),
+            (
+                "view:history",
+                "View",
+                "Open Session History & Cross-Session Inspector",
+                "Search sessions, preview timelines & attach @session:",
             ),
             (
                 "view:swarm",

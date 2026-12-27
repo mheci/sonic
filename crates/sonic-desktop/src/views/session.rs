@@ -660,7 +660,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .fill(Color::TRANSPARENT)
         .color(t.text)
         .placeholder(
-            "Ask anything. / skills & commands, @ files, $ subagents",
+            "Ask anything. / skills & commands, @ files or @session:, $ subagents",
             t.text_faint,
         )
         .on_edit(edit_access(|app: &mut SonicLinuxApp| {
@@ -791,6 +791,51 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 ),
         );
 
+    let thinking_on = s.active_enable_thinking();
+    let thinking_pill = row()
+        .key("composer-thinking-pill")
+        .role("button")
+        .label("Toggle Thinking / Reasoning Mode for this session")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .shrink_by(0.0)
+        .px(6.5)
+        .py(3.5)
+        .gap(4.0)
+        .radius(6.0)
+        .continuous_corners()
+        .fill(if thinking_on {
+            t.accent_subtle
+        } else {
+            t.panel_subtle
+        })
+        .border(
+            t.hairline_width,
+            if thinking_on {
+                t.accent.alpha(0.55)
+            } else {
+                t.border_subtle
+            },
+        )
+        .hover(t.hover)
+        .center_y()
+        .on_press(|app: &mut SonicLinuxApp| app.toggle_active_thinking())
+        .child(svg_icon(
+            &icons::BRAIN,
+            11.5,
+            if thinking_on { t.accent } else { t.text_faint },
+        ))
+        .child(
+            text(if thinking_on {
+                "Think: On"
+            } else {
+                "Think: Off"
+            })
+            .font(t.mono_xs_bold())
+            .color(if thinking_on { t.accent } else { t.text_muted })
+            .nowrap(),
+        );
+
     let has_text = !s.composer.text.trim().is_empty();
     let mut model_pill = row()
         .key("picker-model")
@@ -802,7 +847,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         })
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .max_w(188.0)
+        .max_w(156.0)
         .min_w(0.0)
         .shrink()
         .px(8.0)
@@ -865,7 +910,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         )));
     }
 
-    let ctx_budget_k = u64::from(s.config.engine.context_window_k).max(4);
+    let ctx_budget_k = u64::from(s.active_context_window_k()).max(4);
     let ctx_budget_tokens = ctx_budget_k * 1024;
     let base_used = if s.home_landing {
         0
@@ -948,9 +993,10 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .grow(1.0)
         .min_w(0.0)
         .justify_end()
-        .gap(5.0)
+        .gap(4.0)
         .center_y()
         .child(model_pill)
+        .child(thinking_pill)
         .child(context_pill)
         .child(
             row()
@@ -1035,7 +1081,9 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 "Skills & commands · {} installed · Tab/Click to insert",
                 s.harness.skills.len()
             ),
-            ComposerTriggerKind::File => "Workspace files · Tab/Click to attach".to_owned(),
+            ComposerTriggerKind::File => {
+                "Workspace files & @session:<id> references · Tab/Click to attach".to_owned()
+            }
             ComposerTriggerKind::AgentOrMacro => {
                 "Sub-agents & prompt macros · Tab/Click to insert".to_owned()
             }
@@ -1077,6 +1125,8 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                             .child(svg_icon(
                                 if item.is_skill {
                                     &icons::POST_SKILL
+                                } else if item.badge == "session" {
+                                    &icons::WORKSPACE
                                 } else if trig_kind == ComposerTriggerKind::File {
                                     &icons::CODE
                                 } else {

@@ -1404,8 +1404,8 @@ fn render_bottom_icon_strip(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             .label(view.title())
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .size(28.0, 28.0)
-            .radius(7.0)
+            .size(24.0, 26.0)
+            .radius(6.0)
             .continuous_corners()
             .fill(if active {
                 t.surface_active
@@ -1417,7 +1417,7 @@ fn render_bottom_icon_strip(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             .on_press(move |app: &mut SonicLinuxApp| app.set_center_view(view))
             .child(svg_icon(
                 ic,
-                14.5,
+                13.5,
                 if active { t.accent } else { t.text_muted },
             ))
     };
@@ -1461,9 +1461,11 @@ fn render_bottom_icon_strip(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .center_y()
         .child(
             row()
-                .gap(2.0)
+                .gap(1.5)
                 .center_y()
                 .child(nav_icon(CenterView::Settings, &icons::SETTINGS_GEAR))
+                .child(nav_icon(CenterView::Soul, &icons::BRAIN))
+                .child(nav_icon(CenterView::History, &icons::CLOCK_ICON))
                 .child(nav_icon(CenterView::Swarm, &icons::MODELS))
                 .child(nav_icon(CenterView::Diagnostics, &icons::WINDOW_ANALYTICS))
                 .child(nav_icon(CenterView::Sandbox, &icons::SHIELD))

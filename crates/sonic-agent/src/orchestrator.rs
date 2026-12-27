@@ -908,6 +908,7 @@ async fn single_shot_llm(
         stop: None,
         seed: None,
         kv_prefix_slot: None,
+        enable_thinking: Some(false),
     };
     let mut stream = backend.stream_chat(req).await?;
     let mut acc = String::new();

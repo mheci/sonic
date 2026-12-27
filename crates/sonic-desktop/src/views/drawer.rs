@@ -212,6 +212,7 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     let body = match s.drawer_tab {
         DrawerTab::Swarm => render_lineage_section(s, t),
+        DrawerTab::Sessions => render_drawer_sessions(s, t),
         DrawerTab::Diff => render_drawer_diff(s, t),
         DrawerTab::Terminal => render_drawer_terminal(s, t),
         DrawerTab::Diagnostics => render_drawer_diagnostics(s, t),
@@ -417,6 +418,200 @@ fn render_lineage_section(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         })
                         .nowrap(),
                 ),
+        );
+    }
+
+    out
+}
+
+fn render_drawer_sessions(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let current_id = s.inbox.selected_id.as_str();
+    let other_threads: Vec<&crate::inbox::InboxThread> = s
+        .inbox
+        .threads
+        .iter()
+        .filter(|thr| thr.id != current_id)
+        .collect();
+
+    let mut out = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(
+                text(format!("Cross-Session Inspector ({})", other_threads.len()))
+                    .font(t.text_xs_bold())
+                    .color(t.text),
+            )
+            .child(pill_button(
+                t,
+                "drawer-sessions-open-history",
+                "Full History",
+                false,
+                false,
+                |app: &mut SonicLinuxApp| app.set_center_view(CenterView::History),
+            )),
+    );
+
+    if other_threads.is_empty() {
+        return out.child(
+            text("Start another session to inspect, search, and reference it here with @session:<id>.")
+                .font(t.text_xs())
+                .color(t.text_faint)
+                .wrap(),
+        );
+    }
+
+    let preview_id = s
+        .inspector_session_id
+        .as_deref()
+        .filter(|id| other_threads.iter().any(|thr| thr.id == *id))
+        .unwrap_or_else(|| other_threads[0].id.as_str());
+
+    let mut list_col = col().w_full().gap(3.0);
+    for thr in other_threads.iter().take(3) {
+        let tid = thr.id.clone();
+        let active = thr.id == preview_id;
+        list_col = list_col.child(
+            row()
+                .key(format!("drawer-sess-item-{tid}"))
+                .role("button")
+                .label(thr.title.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .radius(7.0)
+                .fill(if active { t.surface_active } else { t.code_bg })
+                .border(
+                    t.hairline_width,
+                    if active {
+                        t.accent.alpha(0.45)
+                    } else {
+                        t.border_subtle
+                    },
+                )
+                .hover(t.hover)
+                .justify_between()
+                .center_y()
+                .on_press(move |app: &mut SonicLinuxApp| {
+                    app.inspector_session_id = Some(tid.clone());
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(thr.title.clone())
+                                .font(t.text_xs_bold())
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {}k ctx · {} turns",
+                                thr.project,
+                                thr.context_window_k,
+                                thr.timeline.len()
+                            ))
+                            .font(t.mono_xs())
+                            .color(t.text_faint)
+                            .truncate(),
+                        ),
+                )
+                .child(micro_badge(t, thr.status.label(), thr.status.tone())),
+        );
+    }
+    out = out.child(list_col);
+
+    if let Some(preview_thr) = other_threads.iter().find(|thr| thr.id == preview_id) {
+        let ref_id = preview_thr.id.clone();
+        let open_id = preview_thr.id.clone();
+        let mut turns_col = col().w_full().gap(5.0);
+        for entry in preview_thr.timeline.iter().rev().take(4).rev() {
+            let role_lbl = match &entry.kind {
+                crate::inbox::TimelineEntryKind::UserPrompt => "User",
+                crate::inbox::TimelineEntryKind::AssistantReply { .. } => "Assistant",
+                crate::inbox::TimelineEntryKind::ToolCall { tool_name, .. } => tool_name.as_str(),
+                _ => "Note",
+            };
+            let snippet: String = entry.body.chars().take(180).collect();
+            turns_col = turns_col.child(
+                col()
+                    .key(format!("drawer-sess-turn-{}", entry.id))
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(2.0)
+                    .radius(6.0)
+                    .fill(t.panel)
+                    .border(t.hairline_width, t.border_subtle)
+                    .child(
+                        text(format!("{} · {role_lbl}", entry.timestamp))
+                            .font(t.mono_xs_bold())
+                            .color(t.text_faint),
+                    )
+                    .child(text(snippet).font(t.text_xs()).color(t.text_muted).wrap()),
+            );
+        }
+
+        out = out.child(
+            col()
+                .key("drawer-session-preview-card")
+                .w_full()
+                .padding(9.0)
+                .gap(7.0)
+                .radius(9.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, t.border_strong)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(format!("@session:{}", preview_thr.id))
+                                .font(t.mono_xs_bold())
+                                .color(t.accent)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{}k ctx", preview_thr.context_window_k))
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .justify_between()
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            "drawer-sess-reference-btn",
+                            "Reference in current session",
+                            false,
+                            true,
+                            move |app: &mut SonicLinuxApp| {
+                                app.reference_session_in_current(&ref_id);
+                            },
+                        ))
+                        .child(pill_button(
+                            t,
+                            "drawer-sess-switch-btn",
+                            "Open",
+                            false,
+                            false,
+                            move |app: &mut SonicLinuxApp| app.select_thread(&open_id),
+                        )),
+                )
+                .child(turns_col),
         );
     }
 

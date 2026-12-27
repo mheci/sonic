@@ -23,7 +23,10 @@ use tokio::sync::{Mutex, mpsc as tokio_mpsc};
 
 use crate::harness::{DiagSeverity, DiagnosticItem};
 use crate::inbox::ThreadSandboxPolicy;
-use crate::sandbox_tools::{ParsedToolCall, execute_sandboxed_tool, parse_tool_call};
+use crate::sandbox_tools::{
+    ParsedToolCall, SessionSnapshot, ToolExecutionContext, execute_sandboxed_tool,
+    execute_sandboxed_tool_with_context, parse_tool_call,
+};
 
 /// Default local `sonic-agentd` daemon endpoint.
 pub const DEFAULT_AGENTD_URL: &str = "http://127.0.0.1:11436";
@@ -186,7 +189,11 @@ pub struct PendingChatTurn {
     pub prompt: String,
     pub policy: ThreadSandboxPolicy,
     pub speed_mode: bool,
+    pub enable_thinking: bool,
     pub generate_title: bool,
+    pub sessions_snapshot: Vec<SessionSnapshot>,
+    pub sessions_path: PathBuf,
+    pub soul_global_path: PathBuf,
 }
 
 /// Specification for spawning/loading a real local model into `sonic-server`.
@@ -215,7 +222,11 @@ pub enum DaemonCommand {
         policy: ThreadSandboxPolicy,
         workspace_root: PathBuf,
         speed_mode: bool,
+        enable_thinking: bool,
         generate_title: bool,
+        sessions_snapshot: Vec<SessionSnapshot>,
+        sessions_path: PathBuf,
+        soul_global_path: PathBuf,
     },
     LoadModelInEngine {
         spec: Box<LoadEngineModelSpec>,
@@ -290,6 +301,9 @@ pub enum DaemonEvent {
         exit_ok: bool,
         output: String,
         duration_ms: u64,
+    },
+    SoulUpdated {
+        path: PathBuf,
     },
     ChatEngineOffline {
         thread_id: String,
@@ -464,7 +478,11 @@ impl DaemonBridge {
                                 policy,
                                 workspace_root,
                                 speed_mode,
+                                enable_thinking,
                                 generate_title,
+                                sessions_snapshot,
+                                sessions_path,
+                                soul_global_path,
                             } => {
                                 cancel_gen.store(false, Ordering::SeqCst);
                                 let c = client.clone();
@@ -482,7 +500,11 @@ impl DaemonBridge {
                                         policy,
                                         workspace_root,
                                         speed_mode,
+                                        enable_thinking,
                                         generate_title,
+                                        sessions_snapshot,
+                                        sessions_path,
+                                        soul_global_path,
                                         cancel,
                                     };
                                     run_agentic_chat_turn(&c, turn, &tx, &w).await;
@@ -1297,7 +1319,11 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             policy: pending.policy,
             workspace_root: spec.workspace_root,
             speed_mode: pending.speed_mode,
+            enable_thinking: pending.enable_thinking,
             generate_title: pending.generate_title,
+            sessions_snapshot: pending.sessions_snapshot,
+            sessions_path: pending.sessions_path,
+            soul_global_path: pending.soul_global_path,
             cancel,
         };
         run_agentic_chat_turn(client, turn, evt_tx, waker).await;
@@ -1313,7 +1339,11 @@ struct AgenticTurnInput {
     policy: ThreadSandboxPolicy,
     workspace_root: PathBuf,
     speed_mode: bool,
+    enable_thinking: bool,
     generate_title: bool,
+    sessions_snapshot: Vec<SessionSnapshot>,
+    sessions_path: PathBuf,
+    soul_global_path: PathBuf,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1373,9 +1403,23 @@ async fn run_agentic_chat_turn(
                     });
                     waker();
 
-                    let outcome =
-                        execute_sandboxed_tool(&call, &turn.policy, &turn.workspace_root, client)
-                            .await;
+                    let tool_ctx = ToolExecutionContext {
+                        current_session_id: turn.thread_id.clone(),
+                        sessions_snapshot: turn.sessions_snapshot.clone(),
+                        sessions_path: turn.sessions_path.clone(),
+                        soul_global_path: turn.soul_global_path.clone(),
+                    };
+                    let outcome = execute_sandboxed_tool_with_context(
+                        &call,
+                        &turn.policy,
+                        &turn.workspace_root,
+                        client,
+                        &tool_ctx,
+                    )
+                    .await;
+                    let updated_soul =
+                        (outcome.tool_name == "update_soul" && outcome.allowed && outcome.exit_ok)
+                            .then(|| PathBuf::from(&outcome.target));
                     let _ = evt_tx.send(DaemonEvent::ToolExecuted {
                         thread_id: turn.thread_id.clone(),
                         tool_name: outcome.tool_name.clone(),
@@ -1385,6 +1429,9 @@ async fn run_agentic_chat_turn(
                         output: outcome.output.clone(),
                         duration_ms: outcome.duration_ms,
                     });
+                    if let Some(path) = updated_soul {
+                        let _ = evt_tx.send(DaemonEvent::SoulUpdated { path });
+                    }
                     waker();
 
                     turn.messages.push(ChatMessage {
@@ -1476,11 +1523,16 @@ async fn dispatch_streaming_chat_messages(
 ) -> Result<(String, u64, f64, bool), String> {
     const MAX_TOKENS: u32 = 1024;
     let t0 = Instant::now();
+    let initial_phase = if turn.enable_thinking {
+        GenerationPhase::Thinking
+    } else {
+        GenerationPhase::Writing
+    };
     let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
         state: Box::new(LiveGenerationState {
             active: true,
             thread_id: turn.thread_id.clone(),
-            phase: GenerationPhase::Thinking,
+            phase: initial_phase,
             partial_text: String::new(),
             tokens_generated: 0,
             max_tokens: u64::from(MAX_TOKENS),
@@ -1502,6 +1554,7 @@ async fn dispatch_streaming_chat_messages(
         stop: None,
         seed: None,
         kv_prefix_slot: Some(format!("sonic-thread-{}", turn.thread_id)),
+        enable_thinking: Some(turn.enable_thinking),
     };
 
     let resp = client
@@ -1519,7 +1572,7 @@ async fn dispatch_streaming_chat_messages(
     let mut accumulated = String::new();
     let mut tokens_generated: u64 = 0;
     let mut last_emit = Instant::now();
-    let mut last_phase = GenerationPhase::Thinking;
+    let mut last_phase = initial_phase;
 
     let mut was_cancelled = false;
     while let Some(chunk_res) = stream.next().await {
@@ -1551,7 +1604,7 @@ async fn dispatch_streaming_chat_messages(
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 let elapsed_secs = (elapsed_ms as f64 / 1000.0).max(0.05);
                 let tok_per_sec = tokens_generated as f64 / elapsed_secs;
-                let phase = infer_generation_phase(&accumulated);
+                let phase = infer_generation_phase(&accumulated, turn.enable_thinking);
 
                 if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(60) {
                     last_phase = phase;
@@ -1580,11 +1633,14 @@ async fn dispatch_streaming_chat_messages(
     Ok((accumulated, final_tok, final_tps, was_cancelled))
 }
 
-fn infer_generation_phase(acc: &str) -> GenerationPhase {
+fn infer_generation_phase(acc: &str, enable_thinking: bool) -> GenerationPhase {
     if (acc.contains("<tool_call>") && !acc.contains("</tool_call>"))
         || (acc.contains("<|call>") && !acc.contains("<call|>"))
     {
         return GenerationPhase::CallingTool;
+    }
+    if !enable_thinking {
+        return GenerationPhase::Writing;
     }
     let in_thought = (acc.contains("<|thought>") && !acc.contains("<thought|>"))
         || (acc.contains("<think>") && !acc.contains("</think>"))
@@ -1651,6 +1707,7 @@ async fn generate_concise_session_title(
         stop: None,
         seed: None,
         kv_prefix_slot: None,
+        enable_thinking: Some(false),
     };
     let resp = client
         .post(format!("{server_url}/v1/chat/completions"))

@@ -13,9 +13,7 @@ use sonic_agentd::{
     inspect_local_model_path, scan_local_models,
 };
 
-use crate::config::{
-    ConfiguredLocalModel, GpuOffloadTier, KvQuantMode, SettingsSection, SonicConfig,
-};
+use crate::config::{ConfiguredLocalModel, KvQuantMode, SettingsSection, SonicConfig};
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
     EngineLoadPhase, EngineLoadProgress, LiveGenerationState, LoadEngineModelSpec,
@@ -28,14 +26,17 @@ use crate::inbox::{
     fuzzy_score,
 };
 use crate::sandbox_tools::{
-    TurnPromptContext, build_thread_chat_messages, build_thread_chat_messages_with_context,
+    SessionSnapshot, TurnPromptContext, build_thread_chat_messages_with_context,
 };
+use crate::soul::{SoulDocument, SoulScope};
 use crate::theme::{Locale, SonicTokens, ThemeMode};
 
 /// Center workspace view mode (accessible from the bottom harness nav bar or `Ctrl+K`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CenterView {
     Session,
+    History,
+    Soul,
     Skills,
     Swarm,
     Diagnostics,
@@ -46,8 +47,10 @@ pub enum CenterView {
 }
 
 impl CenterView {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Session,
+        Self::History,
+        Self::Soul,
         Self::Skills,
         Self::Swarm,
         Self::Diagnostics,
@@ -61,6 +64,8 @@ impl CenterView {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Session => "session",
+            Self::History => "history",
+            Self::Soul => "soul",
             Self::Skills => "skills",
             Self::Swarm => "swarm",
             Self::Diagnostics => "diagnostics",
@@ -75,6 +80,8 @@ impl CenterView {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Session => "Home",
+            Self::History => "History",
+            Self::Soul => "SOUL.md",
             Self::Skills => "Skills",
             Self::Swarm => "Swarm",
             Self::Diagnostics => "Checks",
@@ -89,6 +96,8 @@ impl CenterView {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Session => "Session Timeline",
+            Self::History => "Session History & Cross-Session Inspector",
+            Self::Soul => "SOUL.md Persona & Preferences",
             Self::Skills => "Skills Manager",
             Self::Swarm => "Sub-Agent Swarm",
             Self::Diagnostics => "Diagnostics & Checks",
@@ -106,16 +115,18 @@ pub enum DrawerTab {
     Diff,
     Terminal,
     Swarm,
+    Sessions,
     Diagnostics,
     Skills,
     Sandbox,
 }
 
 impl DrawerTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Diff,
         Self::Terminal,
         Self::Swarm,
+        Self::Sessions,
         Self::Diagnostics,
         Self::Skills,
         Self::Sandbox,
@@ -127,6 +138,7 @@ impl DrawerTab {
             Self::Diff => "diff",
             Self::Terminal => "terminal",
             Self::Swarm => "swarm",
+            Self::Sessions => "sessions",
             Self::Diagnostics => "diagnostics",
             Self::Skills => "skills",
             Self::Sandbox => "sandbox",
@@ -139,6 +151,7 @@ impl DrawerTab {
             Self::Diff => "Diff",
             Self::Terminal => "PTY",
             Self::Swarm => "Swarm",
+            Self::Sessions => "Sessions",
             Self::Diagnostics => "Diag",
             Self::Skills => "Skills",
             Self::Sandbox => "Sandbox",
@@ -363,6 +376,11 @@ pub struct SonicLinuxApp {
     pub working_expanded: bool,
     pub subagents_expanded: bool,
     pub config: SonicConfig,
+    pub soul: SoulDocument,
+    pub soul_scope: SoulScope,
+    pub soul_editor: TextEdit,
+    pub history_search_input: TextEdit,
+    pub inspector_session_id: Option<String>,
     pub inbox: InboxState,
     pub harness: HarnessState,
     pub runtime: LocalRuntimeStatus,
@@ -385,6 +403,8 @@ impl SonicLinuxApp {
         let inbox = InboxState::seeded(now);
         let harness = HarnessState::initialize(&workspace_root);
         let config = SonicConfig::seeded(&workspace_root);
+        let soul = SoulDocument::in_memory(&workspace_root);
+        let soul_editor = TextEdit::new(&soul.global_content);
         let default_thread_policy = ThreadSandboxPolicy::for_workspace(&workspace_root);
         let workspace_files = scan_workspace_file_index(&workspace_root, 240);
 
@@ -442,6 +462,11 @@ impl SonicLinuxApp {
             working_expanded: true,
             subagents_expanded: true,
             config,
+            soul,
+            soul_scope: SoulScope::Global,
+            soul_editor,
+            history_search_input: TextEdit::new(""),
+            inspector_session_id: None,
             inbox,
             harness,
             runtime: LocalRuntimeStatus::default(),
@@ -483,6 +508,8 @@ impl SonicLinuxApp {
         app.inbox =
             InboxState::load_or_empty(&InboxState::default_sessions_path(), &ws, Utc::now());
         app.live_session_persistence = true;
+        app.soul = SoulDocument::load_for_workspace(&ws);
+        app.soul_editor = TextEdit::new(&app.soul.global_content);
         app.harness = HarnessState::initialize_live(&ws);
         app.runtime = LocalRuntimeStatus::offline();
         app.engine_load = EngineLoadProgress::default();
@@ -636,6 +663,19 @@ impl SonicLinuxApp {
                             collapsed: false,
                         });
                     }
+                }
+                DaemonEvent::SoulUpdated { path } => {
+                    let _ = self.soul.reload();
+                    self.soul_editor = TextEdit::new(self.soul.content_for_scope(self.soul_scope));
+                    self.harness.audit_log.append(
+                        "soul.update",
+                        &path.display().to_string(),
+                        "ALLOW",
+                    );
+                    self.last_notice = Some(format!(
+                        "SOUL.md updated by assistant and reloaded ({}).",
+                        path.display()
+                    ));
                 }
                 DaemonEvent::ChatEngineOffline {
                     thread_id,
@@ -1424,9 +1464,16 @@ impl SonicLinuxApp {
             .unwrap_or("workspace")
             .to_owned();
         let policy = self.default_thread_policy.clone();
-        let id = self
-            .inbox
-            .create_new_session_with_policy(Some(&proj), &model, None, policy);
+        let ctx_k = self.config.engine.context_window_k;
+        let enable_thinking = self.config.engine.enable_thinking;
+        let id = self.inbox.create_new_session_configured(
+            Some(&proj),
+            &model,
+            None,
+            policy,
+            ctx_k,
+            enable_thinking,
+        );
         self.center_view = CenterView::Session;
         self.home_landing = false;
         self.thread_menu_id = None;
@@ -1434,6 +1481,170 @@ impl SonicLinuxApp {
         self.harness
             .audit_log
             .append("session.create", &id, "ALLOW (custom-sandbox)");
+    }
+
+    /// Returns whether Thinking / Reasoning Mode is enabled for the active session (default OFF).
+    #[must_use]
+    pub fn active_enable_thinking(&self) -> bool {
+        if self.home_landing {
+            return self.config.engine.enable_thinking;
+        }
+        self.inbox
+            .selected()
+            .map(|t| t.enable_thinking)
+            .unwrap_or(self.config.engine.enable_thinking)
+    }
+
+    /// Toggles Thinking / Reasoning Mode for the active session (or global default on Home).
+    pub fn toggle_active_thinking(&mut self) {
+        let next = !self.active_enable_thinking();
+        if self.home_landing {
+            self.config.engine.enable_thinking = next;
+        } else if let Some(thr) = self.inbox.selected_mut() {
+            thr.enable_thinking = next;
+        } else {
+            self.config.engine.enable_thinking = next;
+        }
+        self.persist_sessions();
+        self.harness
+            .audit_log
+            .append("engine.thinking", if next { "ON" } else { "OFF" }, "ALLOW");
+        self.last_notice = Some(format!(
+            "Thinking / Reasoning Mode: {}",
+            if next { "On" } else { "Off" }
+        ));
+    }
+
+    /// Sets the global default Thinking / Reasoning Mode and syncs the active session.
+    pub fn set_default_enable_thinking(&mut self, enabled: bool) {
+        self.config.engine.enable_thinking = enabled;
+        if let Some(thr) = self.inbox.selected_mut() {
+            thr.enable_thinking = enabled;
+        }
+        self.persist_sessions();
+        self.harness.audit_log.append(
+            "engine.thinking.default",
+            if enabled { "ON" } else { "OFF" },
+            "ALLOW",
+        );
+    }
+
+    /// Returns the active session's independent context window in K tokens.
+    #[must_use]
+    pub fn active_context_window_k(&self) -> u32 {
+        if self.home_landing {
+            return self.config.engine.context_window_k.clamp(4, 256);
+        }
+        self.inbox
+            .selected()
+            .map(|t| t.context_window_k.clamp(4, 256))
+            .unwrap_or_else(|| self.config.engine.context_window_k.clamp(4, 256))
+    }
+
+    /// Independently adjusts the active session's context window (without altering other sessions).
+    pub fn set_active_context_window_k(&mut self, size_k: u32) {
+        let clamped = size_k.clamp(4, 256);
+        if self.home_landing {
+            self.config.engine.context_window_k = clamped;
+        } else if let Some(thr) = self.inbox.selected_mut() {
+            thr.set_context_window_k(clamped);
+            self.persist_sessions();
+        } else {
+            self.config.engine.context_window_k = clamped;
+        }
+        self.harness
+            .audit_log
+            .append("session.context_window", &format!("{clamped}k"), "ALLOW");
+    }
+
+    /// Builds a live snapshot of every session for cross-session tools and prompt awareness.
+    #[must_use]
+    pub fn sessions_snapshot(&self) -> Vec<SessionSnapshot> {
+        self.inbox
+            .threads
+            .iter()
+            .map(SessionSnapshot::from_thread)
+            .collect()
+    }
+
+    /// Attaches another session (`@session:<id>`) to the current session's composer context pills.
+    pub fn reference_session_in_current(&mut self, session_id: &str) {
+        let clean = session_id.trim().trim_start_matches("@session:");
+        if clean.is_empty() {
+            return;
+        }
+        let pill = format!("@session:{clean}");
+        self.add_context_pill(&pill);
+        let title = self
+            .inbox
+            .threads
+            .iter()
+            .find(|t| t.id == clean)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| clean.to_owned());
+        self.last_notice = Some(format!(
+            "Referenced session `{title}` ({pill}) in current session."
+        ));
+    }
+
+    /// Switches the SOUL.md editor between Global (`~/.sonic/SOUL.md`) and Project overlay.
+    pub fn set_soul_scope(&mut self, scope: SoulScope) {
+        self.soul_scope = scope;
+        self.soul_editor = TextEdit::new(self.soul.content_for_scope(scope));
+    }
+
+    /// Saves edits from the SOUL.md editor to disk and logs to the SHA-256 audit chain.
+    pub fn save_soul_from_editor(&mut self) {
+        let content = self.soul_editor.text.clone();
+        let res = match self.soul_scope {
+            SoulScope::Global => self.soul.save_global(&content),
+            SoulScope::Project => self.soul.save_project(&content),
+        };
+        match res {
+            Ok(path) => {
+                let ts = self.soul.last_saved_at.as_deref().unwrap_or("now");
+                self.harness
+                    .audit_log
+                    .append("soul.save", &path.display().to_string(), "ALLOW");
+                self.last_notice = Some(format!("Saved {} at {ts}.", path.display()));
+            }
+            Err(err) => {
+                self.last_notice = Some(format!("Could not save SOUL.md: {err}"));
+            }
+        }
+    }
+
+    /// Reloads global & project SOUL.md from disk into the editor.
+    pub fn reload_soul_from_disk(&mut self) {
+        match self.soul.reload() {
+            Ok(()) => {
+                self.soul_editor = TextEdit::new(self.soul.content_for_scope(self.soul_scope));
+                self.last_notice = Some(format!(
+                    "Reloaded SOUL.md from {}.",
+                    self.soul.path_for_scope(self.soul_scope).display()
+                ));
+            }
+            Err(err) => {
+                self.last_notice = Some(format!("Reload failed: {err}"));
+            }
+        }
+    }
+
+    /// Resets global `~/.sonic/SOUL.md` back to the clean model-agnostic starter template.
+    pub fn reset_soul_to_starter(&mut self) {
+        match self.soul.reset_global_to_starter() {
+            Ok(path) => {
+                self.soul_scope = SoulScope::Global;
+                self.soul_editor = TextEdit::new(&self.soul.global_content);
+                self.harness
+                    .audit_log
+                    .append("soul.reset", &path.display().to_string(), "ALLOW");
+                self.last_notice = Some(format!("Reset {} to starter template.", path.display()));
+            }
+            Err(err) => {
+                self.last_notice = Some(format!("Reset failed: {err}"));
+            }
+        }
     }
 
     pub fn cycle_model(&mut self) {
@@ -1865,6 +2076,21 @@ impl SonicLinuxApp {
                         "cmd",
                     ),
                     (
+                        "/soul",
+                        "Open SOUL.md persona & user preferences editor",
+                        "cmd",
+                    ),
+                    (
+                        "/history",
+                        "Open Session History & Cross-Session Inspector",
+                        "cmd",
+                    ),
+                    (
+                        "/thinking",
+                        "Toggle Thinking / Reasoning Mode (Off / On)",
+                        "cmd",
+                    ),
+                    (
                         "/skills-sync",
                         "Rescan ~/.agents symlinks & workspace skills",
                         "cmd",
@@ -1924,6 +2150,47 @@ impl SonicLinuxApp {
                 }
             }
             ComposerTriggerKind::File => {
+                let q_low = query.to_ascii_lowercase();
+                let wants_session = q_low.starts_with("session");
+                let session_needle = q_low
+                    .strip_prefix("session:")
+                    .or_else(|| q_low.strip_prefix("session"))
+                    .unwrap_or(&q_low)
+                    .trim();
+                for thr in &self.inbox.threads {
+                    if !self.home_landing && thr.id == self.inbox.selected_id {
+                        continue;
+                    }
+                    let hay = format!("session:{} {} {}", thr.id, thr.title, thr.project);
+                    let score = if query.is_empty() {
+                        65
+                    } else if wants_session && session_needle.is_empty() {
+                        220
+                    } else if let Some(s) =
+                        fuzzy_score(if wants_session { session_needle } else { query }, &hay)
+                    {
+                        s + if wants_session { 120 } else { 15 }
+                    } else {
+                        continue;
+                    };
+                    let short_id: String = thr.id.chars().take(24).collect();
+                    items.push((
+                        score,
+                        ComposerSuggestion {
+                            kind,
+                            insert_text: format!("@session:{}", thr.id),
+                            title: format!("@session:{short_id}"),
+                            subtitle: format!(
+                                "{} · {} ({} turns)",
+                                thr.title,
+                                thr.project,
+                                thr.timeline.len()
+                            ),
+                            badge: "session".to_owned(),
+                            is_skill: false,
+                        },
+                    ));
+                }
                 for path in &self.workspace_files {
                     let score = if query.is_empty() {
                         50
@@ -2181,6 +2448,18 @@ impl SonicLinuxApp {
                 self.set_center_view(CenterView::Skills);
                 return;
             }
+            "/soul" => {
+                self.set_center_view(CenterView::Soul);
+                return;
+            }
+            "/history" => {
+                self.set_center_view(CenterView::History);
+                return;
+            }
+            "/thinking" => {
+                self.toggle_active_thinking();
+                return;
+            }
             "/skills-sync" => {
                 self.rescan_skills();
                 return;
@@ -2232,9 +2511,17 @@ impl SonicLinuxApp {
             None
         };
 
-        // Read real contents of any attached `@file` context pills (best-effort)
+        // Read real contents of attached `@file` pills & resolve `@session:<id>` attachments
         let mut attached_files = Vec::new();
+        let mut referenced_session_ids: Vec<String> = Vec::new();
         for pill in &self.context_pills {
+            if let Some(sid) = pill.strip_prefix("@session:") {
+                let clean = sid.trim();
+                if !clean.is_empty() && !referenced_session_ids.iter().any(|x| x == clean) {
+                    referenced_session_ids.push(clean.to_owned());
+                }
+                continue;
+            }
             let rel = pill.trim_start_matches('@').trim();
             let candidate = Path::new(rel);
             let full = if candidate.is_absolute() {
@@ -2248,6 +2535,32 @@ impl SonicLinuxApp {
                 attached_files.push((rel.to_owned(), content));
             }
         }
+        for word in prompt.split_whitespace() {
+            if let Some(sid) = word.strip_prefix("@session:") {
+                let clean = sid.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ')' | ']'));
+                if !clean.is_empty() && !referenced_session_ids.iter().any(|x| x == clean) {
+                    referenced_session_ids.push(clean.to_owned());
+                }
+            }
+        }
+        let referenced_sessions: Vec<SessionSnapshot> = referenced_session_ids
+            .iter()
+            .filter_map(|rid| {
+                let low = rid.to_ascii_lowercase();
+                self.inbox
+                    .threads
+                    .iter()
+                    .find(|t| {
+                        t.id.eq_ignore_ascii_case(rid)
+                            || t.id.to_ascii_lowercase().starts_with(&low)
+                    })
+                    .map(SessionSnapshot::from_thread)
+            })
+            .collect();
+        let all_sessions_snapshot = self.sessions_snapshot();
+        let soul_prompt = self.soul.render_for_system_prompt();
+        let soul_global_path = self.soul.global_path.clone();
+        let sessions_path = InboxState::default_sessions_path();
         let available_skill_index: Vec<(String, String)> = self
             .harness
             .skills
@@ -2270,16 +2583,31 @@ impl SonicLinuxApp {
                 .unwrap_or("workspace")
                 .to_owned();
             let policy = self.default_thread_policy.clone();
-            let _ = self.inbox.create_new_session_with_policy(
+            let ctx_k = self.config.engine.context_window_k;
+            let enable_thinking = self.config.engine.enable_thinking;
+            let _ = self.inbox.create_new_session_configured(
                 Some(&proj),
                 &model,
                 Some(&prompt),
                 policy,
+                ctx_k,
+                enable_thinking,
             );
         }
         self.home_landing = false;
 
+        let active_enable_thinking = self.active_enable_thinking();
+        let current_sid = self
+            .inbox
+            .selected()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         let turn_ctx = TurnPromptContext {
+            soul_prompt,
+            enable_thinking: active_enable_thinking,
+            current_session_id: current_sid,
+            other_sessions: all_sessions_snapshot.clone(),
+            referenced_sessions,
             activated_skills: activated_skills.clone(),
             available_skill_index,
             attached_files,
@@ -2391,7 +2719,11 @@ impl SonicLinuxApp {
                 policy,
                 workspace_root: self.workspace_root.clone(),
                 speed_mode: speed,
+                enable_thinking: active_enable_thinking,
                 generate_title,
+                sessions_snapshot: all_sessions_snapshot,
+                sessions_path,
+                soul_global_path,
             });
         } else if let Some(thr) = self.inbox.selected_mut() {
             // Deterministic immediate response in headless test mode
@@ -2425,14 +2757,14 @@ impl SonicLinuxApp {
             KvQuantMode::Q8_0 | KvQuantMode::Q4_0 => "q8",
         }
         .to_owned();
-        let tier_arg = match self.config.engine.gpu_offload {
-            GpuOffloadTier::FullVram => "gpu_only",
-            GpuOffloadTier::Hybrid3Tier => "gpu_ram",
-            GpuOffloadTier::AutoFit => "auto",
-        }
-        .to_owned();
-        let ctx_tokens = self.config.engine.context_window_k.clamp(4, 128) * 1024;
+        let tier_arg = self.config.engine.gpu_offload.engine_tier_arg().to_owned();
+        let ctx_tokens = self.active_context_window_k().clamp(4, 256) * 1024;
         let speed = self.speed_mode;
+        let soul_prompt = self.soul.render_for_system_prompt();
+        let soul_global_path = self.soul.global_path.clone();
+        let sessions_snapshot = self.sessions_snapshot();
+        let sessions_path = InboxState::default_sessions_path();
+        let default_thinking = self.config.engine.enable_thinking;
 
         self.engine_load = EngineLoadProgress {
             phase: EngineLoadPhase::Spawning,
@@ -2450,25 +2782,46 @@ impl SonicLinuxApp {
 
         if let Some(ref bridge) = self.bridge {
             let pending_turn = pending_chat.map(|(tid, prompt)| {
-                let (messages, policy) = self
+                let (messages, policy, enable_thinking) = self
                     .inbox
                     .threads
                     .iter()
                     .find(|t| t.id == tid)
                     .map(|t| {
+                        let ctx = TurnPromptContext {
+                            soul_prompt: soul_prompt.clone(),
+                            enable_thinking: t.enable_thinking,
+                            current_session_id: t.id.clone(),
+                            other_sessions: sessions_snapshot.clone(),
+                            ..TurnPromptContext::default()
+                        };
                         (
-                            build_thread_chat_messages(
+                            build_thread_chat_messages_with_context(
                                 &t.timeline,
                                 &t.policy,
                                 &self.workspace_root,
+                                &ctx,
                             ),
                             t.policy.clone(),
+                            t.enable_thinking,
                         )
                     })
                     .unwrap_or_else(|| {
                         let p = self.default_thread_policy.clone();
-                        let m = build_thread_chat_messages(&[], &p, &self.workspace_root);
-                        (m, p)
+                        let ctx = TurnPromptContext {
+                            soul_prompt: soul_prompt.clone(),
+                            enable_thinking: default_thinking,
+                            current_session_id: tid.clone(),
+                            other_sessions: sessions_snapshot.clone(),
+                            ..TurnPromptContext::default()
+                        };
+                        let m = build_thread_chat_messages_with_context(
+                            &[],
+                            &p,
+                            &self.workspace_root,
+                            &ctx,
+                        );
+                        (m, p, default_thinking)
                     });
                 Box::new(PendingChatTurn {
                     thread_id: tid,
@@ -2476,7 +2829,11 @@ impl SonicLinuxApp {
                     prompt,
                     policy,
                     speed_mode: speed,
+                    enable_thinking,
                     generate_title: true,
+                    sessions_snapshot: sessions_snapshot.clone(),
+                    sessions_path: sessions_path.clone(),
+                    soul_global_path: soul_global_path.clone(),
                 })
             });
             let spec = LoadEngineModelSpec {
@@ -2578,9 +2935,12 @@ impl SonicLinuxApp {
             "act:stop-model" => self.stop_local_engine(),
             "act:settle-done" => self.settle_all_done_threads(),
             "act:speed" => self.toggle_speed_mode(),
+            "act:thinking" => self.toggle_active_thinking(),
             "act:drawer" => self.toggle_drawer(),
             "act:theme" => self.cycle_theme(),
             "act:locale" => self.toggle_locale(),
+            "view:soul" => self.set_center_view(CenterView::Soul),
+            "view:history" => self.set_center_view(CenterView::History),
             "view:skills" => self.set_center_view(CenterView::Skills),
             "view:swarm" => self.set_center_view(CenterView::Swarm),
             "view:diagnostics" => self.set_center_view(CenterView::Diagnostics),

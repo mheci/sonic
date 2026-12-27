@@ -9,11 +9,16 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sonic_protocol::{ChatMessage, ChatRole, MessageContent};
 
 use crate::harness::{ActivatedSkill, discover_real_skills};
-use crate::inbox::{ThreadNetworkPolicy, ThreadSandboxPolicy, TimelineEntry, TimelineEntryKind};
+use crate::inbox::{
+    InboxState, InboxThread, ThreadNetworkPolicy, ThreadSandboxPolicy, TimelineEntry,
+    TimelineEntryKind,
+};
+use crate::soul::{SoulDocument, default_global_soul_path};
 
 const PACKAGE_REGISTRY_HOSTS: [&str; 12] = [
     "crates.io",
@@ -38,6 +43,111 @@ pub struct ParsedToolCall {
     pub raw_block: String,
 }
 
+/// Lightweight read-only snapshot of a single timeline turn for cross-session tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTurnSnapshot {
+    pub id: String,
+    pub timestamp: String,
+    pub role: String,
+    pub body: String,
+}
+
+/// Live snapshot of an `InboxThread` passed into `TurnPromptContext` and cross-session tools
+/// (`list_sessions`, `read_session`, `search_sessions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+    pub branch: String,
+    pub status: String,
+    pub model: String,
+    pub context_window_k: u32,
+    pub tokens_used: u64,
+    pub updated_at: String,
+    pub preview_snippet: String,
+    pub turns: Vec<SessionTurnSnapshot>,
+}
+
+impl SessionSnapshot {
+    #[must_use]
+    pub fn from_thread(thr: &InboxThread) -> Self {
+        let turns = thr
+            .timeline
+            .iter()
+            .filter_map(|e| {
+                let role = match &e.kind {
+                    TimelineEntryKind::UserPrompt => "user".to_owned(),
+                    TimelineEntryKind::AssistantReply { .. } => "assistant".to_owned(),
+                    TimelineEntryKind::ToolCall {
+                        tool_name, target, ..
+                    } => format!("tool:{tool_name}({target})"),
+                    TimelineEntryKind::SkillActivated { skill_id, .. } => {
+                        format!("skill:/{skill_id}")
+                    }
+                    TimelineEntryKind::DiffSummary {
+                        files_changed,
+                        insertions,
+                        deletions,
+                    } => format!("diff:{files_changed}f +{insertions}/-{deletions}"),
+                    _ => return None,
+                };
+                if e.body.trim().is_empty() {
+                    return None;
+                }
+                Some(SessionTurnSnapshot {
+                    id: e.id.clone(),
+                    timestamp: e.timestamp.clone(),
+                    role,
+                    body: e.body.chars().take(2000).collect(),
+                })
+            })
+            .collect();
+        Self {
+            id: thr.id.clone(),
+            title: thr.title.clone(),
+            project: thr.project.clone(),
+            branch: thr.branch.clone(),
+            status: thr.status.label().to_owned(),
+            model: thr.model.clone(),
+            context_window_k: thr.context_window_k,
+            tokens_used: thr.tokens_used,
+            updated_at: thr.updated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            preview_snippet: thr.preview_snippet.clone(),
+            turns,
+        }
+    }
+
+    #[must_use]
+    pub fn format_transcript(&self, max_turns: usize) -> String {
+        let mut out = format!(
+            "Session `{}` — \"{}\"\nProject: {} | Branch: {} | Status: {} | Model: {} | Context: {}k ({} tok used) | Updated: {}\n",
+            self.id,
+            self.title,
+            self.project,
+            self.branch,
+            self.status,
+            self.model,
+            self.context_window_k,
+            self.tokens_used,
+            self.updated_at
+        );
+        if self.turns.is_empty() {
+            out.push_str("(No conversation turns recorded yet.)\n");
+            return out;
+        }
+        let start = self.turns.len().saturating_sub(max_turns.max(1));
+        for turn in &self.turns[start..] {
+            let clipped: String = turn.body.chars().take(1200).collect();
+            out.push_str(&format!(
+                "\n[{} · {}]\n{}\n",
+                turn.timestamp, turn.role, clipped
+            ));
+        }
+        out
+    }
+}
+
 /// Execution outcome of a sandbox-enforced tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecutionOutcome {
@@ -49,10 +159,35 @@ pub struct ToolExecutionOutcome {
     pub duration_ms: u64,
 }
 
-/// Extra turn context injected into the system prompt (activated skills, catalog index,
-/// attached file snippets, and active mode).
+/// Runtime context supplied to sandboxed tools for cross-session inspection and `SOUL.md` access.
+#[derive(Debug, Clone)]
+pub struct ToolExecutionContext {
+    pub current_session_id: String,
+    pub sessions_snapshot: Vec<SessionSnapshot>,
+    pub sessions_path: PathBuf,
+    pub soul_global_path: PathBuf,
+}
+
+impl Default for ToolExecutionContext {
+    fn default() -> Self {
+        Self {
+            current_session_id: String::new(),
+            sessions_snapshot: Vec::new(),
+            sessions_path: InboxState::default_sessions_path(),
+            soul_global_path: default_global_soul_path(),
+        }
+    }
+}
+
+/// Extra turn context injected into the system prompt (SOUL.md persona, thinking toggle,
+/// activated skills, catalog index, attached files, cross-session snapshots, and active mode).
 #[derive(Debug, Clone, Default)]
 pub struct TurnPromptContext {
+    pub soul_prompt: String,
+    pub enable_thinking: bool,
+    pub current_session_id: String,
+    pub other_sessions: Vec<SessionSnapshot>,
+    pub referenced_sessions: Vec<SessionSnapshot>,
     pub activated_skills: Vec<ActivatedSkill>,
     pub available_skill_index: Vec<(String, String)>,
     pub attached_files: Vec<(String, String)>,
@@ -86,13 +221,60 @@ pub fn build_thread_chat_messages_with_context(
     ctx: &TurnPromptContext,
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
-    let mut sys = build_system_prompt(policy, workspace_root);
+    let mut sys = String::new();
+
+    // 1. Inject Hermes-style SOUL.md persona & preferences at the very top of every session
+    if !ctx.soul_prompt.trim().is_empty() {
+        sys.push_str(ctx.soul_prompt.trim());
+        sys.push_str("\n\n---\n\n");
+    }
+
+    sys.push_str(&build_system_prompt(policy, workspace_root));
+
+    // 2. Explicit model-agnostic reasoning/thinking directive (default OFF)
+    if !ctx.enable_thinking {
+        sys.push_str(
+            "\n\nReasoning / thinking mode is OFF. Respond directly with your final answer or tool call. Do NOT emit <think>, <thought>, or <|thought> blocks or internal chain-of-thought monologues.",
+        );
+    } else {
+        sys.push_str(
+            "\n\nReasoning / thinking mode is ON. You may think step-by-step before giving your final answer.",
+        );
+    }
 
     if !ctx.mode_label.is_empty() {
         sys.push_str(&format!("\n\nActive session mode: {}", ctx.mode_label));
     }
     if let Some(ref role) = ctx.subagent_focus {
         sys.push_str(&format!("\nActive specialist focus: {role}"));
+    }
+
+    if !ctx.other_sessions.is_empty() {
+        sys.push_str(
+            "\n\n# Other Local Sessions (use `list_sessions`, `read_session`, or `search_sessions` to inspect or cite them)\n",
+        );
+        for sess in ctx.other_sessions.iter().take(16) {
+            if sess.id == ctx.current_session_id {
+                continue;
+            }
+            sys.push_str(&format!(
+                "- `{}` ({} · {} · {}k ctx · {} turns): {}\n",
+                sess.id,
+                sess.project,
+                sess.status,
+                sess.context_window_k,
+                sess.turns.len(),
+                sess.title
+            ));
+        }
+    }
+
+    if !ctx.referenced_sessions.is_empty() {
+        sys.push_str("\n\n# User-Referenced Sessions (@session attachments)\n");
+        for sess in &ctx.referenced_sessions {
+            let excerpt: String = sess.format_transcript(12).chars().take(4500).collect();
+            sys.push_str(&format!("\n### @session:{}\n{}\n", sess.id, excerpt));
+        }
     }
 
     if !ctx.activated_skills.is_empty() {
@@ -243,7 +425,9 @@ pub fn build_system_prompt(policy: &ThreadSandboxPolicy, workspace_root: &Path) 
          7. search_files: {{\"query\": \"...\", \"path\": \".\"}} — searches file contents inside allowed folders.\n\
          8. git_status: {{}} / git_diff: {{}} — inspects git status or unified diff in an allowed repo.\n\
          9. run_command: {{\"command\": \"...\", \"cwd\": \"...\"}} — runs a local shell command subject to folder & internet rules.\n\
-         10. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\n\
+         10. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\
+         11. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
+         12. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED, tell the user clearly which thread permission blocked it so they can adjust it in the header pill.",
         workspace_root.display(),
         if policy.block_secrets {
@@ -530,7 +714,33 @@ pub async fn execute_sandboxed_tool(
     workspace_root: &Path,
     http: &reqwest::Client,
 ) -> ToolExecutionOutcome {
+    execute_sandboxed_tool_with_context(
+        call,
+        policy,
+        workspace_root,
+        http,
+        &ToolExecutionContext::default(),
+    )
+    .await
+}
+
+/// Executes a single parsed tool call with full cross-session & `SOUL.md` runtime context.
+pub async fn execute_sandboxed_tool_with_context(
+    call: &ParsedToolCall,
+    policy: &ThreadSandboxPolicy,
+    workspace_root: &Path,
+    http: &reqwest::Client,
+    ctx: &ToolExecutionContext,
+) -> ToolExecutionOutcome {
     let t0 = Instant::now();
+    match call.name.as_str() {
+        "list_sessions" => return exec_list_sessions(call, workspace_root, ctx, t0),
+        "read_session" => return exec_read_session(call, workspace_root, ctx, t0),
+        "search_sessions" => return exec_search_sessions(call, workspace_root, ctx, t0),
+        "read_soul" => return exec_read_soul(call, workspace_root, ctx, t0),
+        "update_soul" => return exec_update_soul(call, workspace_root, ctx, t0),
+        _ => {}
+    }
     match call.name.as_str() {
         "network_check" => {
             let host = call
@@ -1180,6 +1390,385 @@ pub async fn execute_sandboxed_tool(
     }
 }
 
+fn load_merged_sessions(workspace_root: &Path, ctx: &ToolExecutionContext) -> Vec<SessionSnapshot> {
+    let mut merged: Vec<SessionSnapshot> = ctx.sessions_snapshot.clone();
+    if ctx.sessions_path.is_file() {
+        let disk_inbox =
+            InboxState::load_or_empty(&ctx.sessions_path, workspace_root, chrono::Utc::now());
+        for thr in &disk_inbox.threads {
+            if !merged.iter().any(|s| s.id == thr.id) {
+                merged.push(SessionSnapshot::from_thread(thr));
+            }
+        }
+    }
+    merged
+}
+
+fn exec_list_sessions(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let query = call
+        .arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let sessions = load_merged_sessions(workspace_root, ctx);
+    let mut lines = Vec::new();
+    for s in &sessions {
+        let hay = format!(
+            "{} {} {} {} {}",
+            s.id, s.title, s.project, s.branch, s.preview_snippet
+        )
+        .to_ascii_lowercase();
+        if !query.is_empty() && !hay.contains(&query) {
+            continue;
+        }
+        let marker = if s.id == ctx.current_session_id {
+            " (current)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- `{}`{marker} | \"{}\" | project={} | branch={} | status={} | ctx={}k ({} tok) | {} turns",
+            s.id,
+            s.title,
+            s.project,
+            s.branch,
+            s.status,
+            s.context_window_k,
+            s.tokens_used,
+            s.turns.len()
+        ));
+    }
+    ToolExecutionOutcome {
+        tool_name: "list_sessions".to_owned(),
+        target: if query.is_empty() {
+            "all".to_owned()
+        } else {
+            query
+        },
+        allowed: true,
+        exit_ok: true,
+        output: if lines.is_empty() {
+            "No sessions found.".to_owned()
+        } else {
+            lines.join("\n")
+        },
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn exec_read_session(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let raw_id = call
+        .arguments
+        .get("id")
+        .or_else(|| call.arguments.get("session_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("@session:")
+        .to_owned();
+    let max_turns = call
+        .arguments
+        .get("max_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 60) as usize;
+
+    if raw_id.is_empty() {
+        return ToolExecutionOutcome {
+            tool_name: "read_session".to_owned(),
+            target: "<empty>".to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: "Missing `id` argument. Call `list_sessions` to discover session IDs."
+                .to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let sessions = load_merged_sessions(workspace_root, ctx);
+    let q_low = raw_id.to_ascii_lowercase();
+    let found = sessions
+        .iter()
+        .find(|s| s.id.eq_ignore_ascii_case(&raw_id))
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| s.id.to_ascii_lowercase().contains(&q_low))
+        })
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| s.title.to_ascii_lowercase().contains(&q_low))
+        });
+
+    if let Some(sess) = found {
+        let transcript: String = sess
+            .format_transcript(max_turns)
+            .chars()
+            .take(6000)
+            .collect();
+        ToolExecutionOutcome {
+            tool_name: "read_session".to_owned(),
+            target: sess.id.clone(),
+            allowed: true,
+            exit_ok: true,
+            output: transcript,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        }
+    } else {
+        ToolExecutionOutcome {
+            tool_name: "read_session".to_owned(),
+            target: raw_id.clone(),
+            allowed: true,
+            exit_ok: false,
+            output: format!(
+                "Session `{raw_id}` not found. Call `list_sessions` to see available sessions."
+            ),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        }
+    }
+}
+
+fn exec_search_sessions(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let query = call
+        .arguments
+        .get("query")
+        .or_else(|| call.arguments.get("pattern"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if query.is_empty() {
+        return ToolExecutionOutcome {
+            tool_name: "search_sessions".to_owned(),
+            target: "<empty>".to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: "Missing `query` argument.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let q_low = query.to_ascii_lowercase();
+    let sessions = load_merged_sessions(workspace_root, ctx);
+    let mut hits = Vec::new();
+    for s in &sessions {
+        if hits.len() >= 30 {
+            break;
+        }
+        let header_hay = format!(
+            "{} {} {} {}",
+            s.title, s.project, s.branch, s.preview_snippet
+        )
+        .to_ascii_lowercase();
+        if header_hay.contains(&q_low) {
+            hits.push(format!(
+                "[`{}` · {}] title match: \"{}\"",
+                s.id, s.project, s.title
+            ));
+        }
+        for turn in &s.turns {
+            if hits.len() >= 30 {
+                break;
+            }
+            if turn.body.to_ascii_lowercase().contains(&q_low) {
+                let snippet: String = turn
+                    .body
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().contains(&q_low))
+                    .unwrap_or(&turn.body)
+                    .trim()
+                    .chars()
+                    .take(140)
+                    .collect();
+                hits.push(format!(
+                    "[`{}` · {} · {} {}] {}",
+                    s.id, s.title, turn.timestamp, turn.role, snippet
+                ));
+            }
+        }
+    }
+
+    ToolExecutionOutcome {
+        tool_name: "search_sessions".to_owned(),
+        target: query.clone(),
+        allowed: true,
+        exit_ok: true,
+        output: if hits.is_empty() {
+            format!("No session matches for `{query}`.")
+        } else {
+            hits.join("\n")
+        },
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn exec_read_soul(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let scope = call
+        .arguments
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let doc = SoulDocument::load_or_init(ctx.soul_global_path.clone(), workspace_root);
+    let output = match scope.as_str() {
+        "global" => format!(
+            "Global SOUL.md ({}):\n\n{}",
+            doc.global_path.display(),
+            doc.global_content
+        ),
+        "project" => match &doc.project_content {
+            Some(proj) => format!(
+                "Project overlay ({}):\n\n{proj}",
+                doc.project_path.display()
+            ),
+            None => format!(
+                "No project overlay present at {}.",
+                doc.project_path.display()
+            ),
+        },
+        _ => {
+            let mut combined = format!(
+                "Global SOUL.md ({}):\n\n{}",
+                doc.global_path.display(),
+                doc.global_content
+            );
+            if let Some(ref proj) = doc.project_content {
+                combined.push_str(&format!(
+                    "\n\n---\nProject overlay ({}):\n\n{proj}",
+                    doc.project_path.display()
+                ));
+            }
+            combined
+        }
+    };
+    ToolExecutionOutcome {
+        tool_name: "read_soul".to_owned(),
+        target: doc.global_path.display().to_string(),
+        allowed: true,
+        exit_ok: true,
+        output,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn exec_update_soul(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let content = call
+        .arguments
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mode = call
+        .arguments
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("append")
+        .trim()
+        .to_ascii_lowercase();
+    let scope = call
+        .arguments
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("global")
+        .trim()
+        .to_ascii_lowercase();
+
+    if content.trim().is_empty() {
+        return ToolExecutionOutcome {
+            tool_name: "update_soul".to_owned(),
+            target: ctx.soul_global_path.display().to_string(),
+            allowed: true,
+            exit_ok: false,
+            output: "Refused empty `content` for update_soul.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let mut doc = SoulDocument::load_or_init(ctx.soul_global_path.clone(), workspace_root);
+    let res = if scope == "project" {
+        let next = if mode == "replace" {
+            content
+        } else {
+            let mut cur = doc.project_content.clone().unwrap_or_default();
+            if !cur.is_empty() && !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            cur.push_str(&content);
+            if !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            cur
+        };
+        doc.save_project(&next)
+    } else {
+        let next = if mode == "replace" {
+            content
+        } else {
+            let mut cur = doc.global_content.clone();
+            if !cur.is_empty() && !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            cur.push_str(&content);
+            if !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            cur
+        };
+        doc.save_global(&next)
+    };
+
+    match res {
+        Ok(saved_path) => ToolExecutionOutcome {
+            tool_name: "update_soul".to_owned(),
+            target: saved_path.display().to_string(),
+            allowed: true,
+            exit_ok: true,
+            output: format!(
+                "Updated SOUL.md ({scope}, mode={mode}) at {}.",
+                saved_path.display()
+            ),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+        Err(err) => ToolExecutionOutcome {
+            tool_name: "update_soul".to_owned(),
+            target: ctx.soul_global_path.display().to_string(),
+            allowed: true,
+            exit_ok: false,
+            output: format!("Failed to update SOUL.md: {err}"),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    }
+}
+
 fn search_dir_recursive(dir: &Path, query_lower: &str, depth: usize, out: &mut Vec<String>) {
     if depth > 5 || out.len() >= 40 || query_lower.is_empty() {
         return;
@@ -1318,5 +1907,181 @@ mod tests {
         assert_eq!(gemma_call.name, "network_check");
         assert_eq!(gemma_call.arguments["host"], "1.1.1.1");
         assert_eq!(gemma_call.arguments["port"], 443);
+    }
+
+    #[test]
+    fn injects_soul_at_top_and_thinking_off_guidance_and_referenced_sessions() {
+        let policy = ThreadSandboxPolicy::default();
+        let ref_session = SessionSnapshot {
+            id: "thr-beta".to_owned(),
+            title: "CUDA 128K KV Optimization".to_owned(),
+            project: "sonic-cuda".to_owned(),
+            branch: "perf/128k".to_owned(),
+            status: "ready".to_owned(),
+            model: "gemma-4".to_owned(),
+            context_window_k: 128,
+            tokens_used: 4096,
+            updated_at: "2026-12-27 10:00 UTC".to_owned(),
+            preview_snippet: "Measured 195 tok/s".to_owned(),
+            turns: vec![SessionTurnSnapshot {
+                id: "t1".to_owned(),
+                timestamp: "10:00".to_owned(),
+                role: "assistant".to_owned(),
+                body: "Vectorized uint4 FP8 KV loads hit 195 tok/s at 128K.".to_owned(),
+            }],
+        };
+        let ctx = TurnPromptContext {
+            soul_prompt: "User Persona (SOUL.md): Be ultra-concise and idiomatic.".to_owned(),
+            enable_thinking: false,
+            current_session_id: "thr-alpha".to_owned(),
+            other_sessions: vec![ref_session.clone()],
+            referenced_sessions: vec![ref_session],
+            ..TurnPromptContext::default()
+        };
+        let msgs = build_thread_chat_messages_with_context(&[], &policy, Path::new("."), &ctx);
+        let sys_text = msgs[0]
+            .content
+            .as_ref()
+            .map(MessageContent::text_lossy)
+            .unwrap_or_default();
+        assert!(
+            sys_text.starts_with("User Persona (SOUL.md): Be ultra-concise"),
+            "SOUL.md must be injected at the very top of the system prompt"
+        );
+        assert!(sys_text.contains("Reasoning / thinking mode is OFF"));
+        assert!(sys_text.contains("list_sessions"));
+        assert!(sys_text.contains("read_soul"));
+        assert!(sys_text.contains("### @session:thr-beta"));
+        assert!(sys_text.contains("Vectorized uint4 FP8 KV loads hit 195 tok/s"));
+    }
+
+    #[tokio::test]
+    async fn cross_session_and_soul_tools_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sonic_cross_soul_tools_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("repo");
+        std::fs::create_dir_all(&ws).expect("mkdir repo");
+        let global_soul = tmp.join("home").join(".sonic").join("SOUL.md");
+        let sessions_path = tmp.join("home").join(".sonic").join("sessions.json");
+
+        let seeded = InboxState::seeded(chrono::Utc::now());
+        seeded.save_to_disk(&sessions_path).expect("save sessions");
+
+        let live_extra = SessionSnapshot {
+            id: "thr-live-memory".to_owned(),
+            title: "Live Session Beta".to_owned(),
+            project: "sonic".to_owned(),
+            branch: "feat/live".to_owned(),
+            status: "running".to_owned(),
+            model: "gemma-4".to_owned(),
+            context_window_k: 64,
+            tokens_used: 1200,
+            updated_at: "2026-12-27 11:00 UTC".to_owned(),
+            preview_snippet: "Unique alpha-omega token".to_owned(),
+            turns: vec![SessionTurnSnapshot {
+                id: "tl-1".to_owned(),
+                timestamp: "11:00".to_owned(),
+                role: "assistant".to_owned(),
+                body: "Found secret benchmark needle: ZETA-9001.".to_owned(),
+            }],
+        };
+
+        let ctx = ToolExecutionContext {
+            current_session_id: "thr-desktop-shell".to_owned(),
+            sessions_snapshot: vec![live_extra],
+            sessions_path,
+            soul_global_path: global_soul.clone(),
+        };
+        let policy = ThreadSandboxPolicy::default();
+        let http = reqwest::Client::new();
+
+        // 1. list_sessions merges live snapshot + sessions.json
+        let list_out = execute_sandboxed_tool_with_context(
+            &ParsedToolCall {
+                name: "list_sessions".to_owned(),
+                arguments: serde_json::json!({}),
+                raw_block: String::new(),
+            },
+            &policy,
+            &ws,
+            &http,
+            &ctx,
+        )
+        .await;
+        assert!(list_out.allowed && list_out.exit_ok);
+        assert!(list_out.output.contains("thr-live-memory"));
+        assert!(list_out.output.contains("thr-seccomp-audit"));
+
+        // 2. read_session inspects another session's transcript
+        let read_out = execute_sandboxed_tool_with_context(
+            &ParsedToolCall {
+                name: "read_session".to_owned(),
+                arguments: serde_json::json!({"id": "thr-live-memory"}),
+                raw_block: String::new(),
+            },
+            &policy,
+            &ws,
+            &http,
+            &ctx,
+        )
+        .await;
+        assert!(read_out.allowed && read_out.exit_ok);
+        assert!(read_out.output.contains("ZETA-9001"));
+
+        // 3. search_sessions finds matches across live + disk sessions
+        let search_out = execute_sandboxed_tool_with_context(
+            &ParsedToolCall {
+                name: "search_sessions".to_owned(),
+                arguments: serde_json::json!({"query": "ZETA-9001"}),
+                raw_block: String::new(),
+            },
+            &policy,
+            &ws,
+            &http,
+            &ctx,
+        )
+        .await;
+        assert!(search_out.allowed && search_out.exit_ok);
+        assert!(search_out.output.contains("thr-live-memory"));
+
+        // 4. read_soul auto-creates starter SOUL.md and update_soul appends cleanly
+        let soul_read = execute_sandboxed_tool_with_context(
+            &ParsedToolCall {
+                name: "read_soul".to_owned(),
+                arguments: serde_json::json!({"scope": "global"}),
+                raw_block: String::new(),
+            },
+            &policy,
+            &ws,
+            &http,
+            &ctx,
+        )
+        .await;
+        assert!(soul_read.allowed && soul_read.exit_ok);
+        assert!(soul_read.output.contains("Identity & Role"));
+
+        let soul_upd = execute_sandboxed_tool_with_context(
+            &ParsedToolCall {
+                name: "update_soul".to_owned(),
+                arguments: serde_json::json!({
+                    "scope": "global",
+                    "mode": "append",
+                    "content": "- Prefer Bun over npm for JS projects."
+                }),
+                raw_block: String::new(),
+            },
+            &policy,
+            &ws,
+            &http,
+            &ctx,
+        )
+        .await;
+        assert!(soul_upd.allowed && soul_upd.exit_ok);
+        let saved_text = std::fs::read_to_string(&global_soul).expect("read updated soul");
+        assert!(saved_text.contains("Prefer Bun over npm for JS projects."));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

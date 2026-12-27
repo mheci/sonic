@@ -160,6 +160,8 @@ fn render_center_stage(
 
     let main_body = match s.center_view {
         CenterView::Session => session::render_session_view(s, t),
+        CenterView::History => panels::render_history_view(s, t),
+        CenterView::Soul => panels::render_soul_view(s, t),
         CenterView::Skills => panels::render_skills_view(s, t),
         CenterView::Swarm => panels::render_swarm_view(s, t),
         CenterView::Diagnostics => panels::render_diagnostics_view(s, t),
@@ -178,6 +180,7 @@ fn render_center_stage(
                 s.config.font_scale_pct,
                 s.drawer_tab,
                 s.inbox.selected_id.as_str(),
+                s.inspector_session_id.as_deref(),
                 s.active_thread_policy().summary_badge(),
             ),
             (
@@ -187,6 +190,7 @@ fn render_center_stage(
                 s.terminal_input.text.as_str(),
                 s.git_commit_input.text.as_str(),
                 s.harness.skills.len(),
+                s.inbox.threads.len(),
                 s.runtime.decode_tok_per_sec.to_bits(),
                 s.config.engine.kv_quant,
                 s.harness.audit_log.entries().len(),
@@ -1213,14 +1217,18 @@ fn render_command_palette_modal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(row().w_full().center().child(dialog))
 }
 
-/// Anchored T3 Code / Codex Context Window Breakdown & Compaction Popover.
+/// Anchored T3 Code / Codex Per-Session Context Window Breakdown & Compaction Popover.
 fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let budget_k = u64::from(s.config.engine.context_window_k).max(4);
+    let active_ctx_k = s.active_context_window_k();
+    let budget_k = u64::from(active_ctx_k).max(4);
     let budget_tokens = budget_k * 1024;
-    let history_tokens = if s.home_landing {
-        0
+    let (history_tokens, kv_slot_label) = if s.home_landing {
+        (0, "default (new session)".to_owned())
     } else {
-        s.inbox.selected().map(|thr| thr.tokens_used).unwrap_or(0)
+        s.inbox
+            .selected()
+            .map(|thr| (thr.tokens_used, thr.kv_prefix_slot()))
+            .unwrap_or_else(|| (0, "default".to_owned()))
     };
     let live_tokens = if s.live_gen.active {
         s.live_gen.tokens_generated
@@ -1234,10 +1242,12 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .filter(|sk| sk.enabled && sk.pinned)
         .map(|sk| sk.token_estimate as u64)
         .sum();
+    let soul_tokens = s.soul.estimated_tokens() as u64;
     let attached_tokens = (s.context_pills.len() as u64) * 350;
     let used = history_tokens
         .saturating_add(live_tokens)
         .saturating_add(pinned_skill_tokens)
+        .saturating_add(soul_tokens)
         .saturating_add(attached_tokens);
     let free = budget_tokens.saturating_sub(used);
     let ratio = (used as f32 / budget_tokens as f32).clamp(0.0, 1.0);
@@ -1252,7 +1262,7 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     let mut size_row = row().w_full().gap(4.0).center_y();
     for size_k in [32u32, 64, 128, 256] {
-        let active = s.config.engine.context_window_k == size_k;
+        let active = active_ctx_k == size_k;
         size_row = size_row.child(pill_button(
             t,
             format!("ctx-win-{size_k}k"),
@@ -1260,7 +1270,7 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             active,
             false,
             move |app: &mut SonicLinuxApp| {
-                app.config.engine.context_window_k = size_k;
+                app.set_active_context_window_k(size_k);
             },
         ));
     }
@@ -1269,7 +1279,7 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         t,
         col()
             .key("context-window-popover")
-            .w(340.0)
+            .w(352.0)
             .padding(12.0)
             .gap(10.0)
             .radius(12.0)
@@ -1282,7 +1292,11 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .child(text("Context window").font(t.text_sm_bold()).color(t.text))
+                    .child(
+                        text("Session context window")
+                            .font(t.text_sm_bold())
+                            .color(t.text),
+                    )
                     .child(micro_badge(t, format!("{pct}% used"), tone)),
             )
             .child(crate::theme::progress_meter(t, ratio, tone))
@@ -1292,20 +1306,26 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     .gap(4.0)
                     .child(crate::theme::kv_pair(
                         t,
+                        "Isolated KV slot",
+                        &kv_slot_label,
+                        Tone::Info,
+                    ))
+                    .child(crate::theme::kv_pair(
+                        t,
                         "Conversation history",
                         &format!("{history_tokens} tok"),
                         Tone::Neutral,
                     ))
                     .child(crate::theme::kv_pair(
                         t,
-                        "Pinned skills",
-                        &format!("{pinned_skill_tokens} tok"),
+                        "SOUL.md + pinned skills",
+                        &format!("~{} tok", soul_tokens + pinned_skill_tokens),
                         Tone::Accent,
                     ))
                     .child(crate::theme::kv_pair(
                         t,
-                        "Attached files",
-                        &format!("{} file(s) (~{attached_tokens} tok)", s.context_pills.len()),
+                        "Attachments (@file/@session)",
+                        &format!("{} item(s) (~{attached_tokens} tok)", s.context_pills.len()),
                         Tone::Info,
                     ))
                     .child(crate::theme::kv_pair(
@@ -1320,7 +1340,11 @@ fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 col()
                     .w_full()
                     .gap(5.0)
-                    .child(text("Window budget").font(t.text_2xs()).color(t.text_faint))
+                    .child(
+                        text("This session's window budget")
+                            .font(t.text_2xs())
+                            .color(t.text_faint),
+                    )
                     .child(size_row),
             )
             .child(hairline_h(t))

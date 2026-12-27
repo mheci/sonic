@@ -19,8 +19,9 @@ use crate::config::{
     FilesystemJailMode, GpuOffloadTier, KvQuantMode, NetworkIsolation, SettingsSection,
 };
 use crate::harness::{AgentRoleStatus, SkillOriginFilter};
-use crate::inbox::{SandboxProfile, ThreadNetworkPolicy};
-use crate::state::{OnboardingTab, SonicLinuxApp};
+use crate::inbox::{SandboxProfile, ThreadNetworkPolicy, TimelineEntryKind};
+use crate::soul::SoulScope;
+use crate::state::{CenterView, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     Locale, SonicTokens, ThemeMode, Tone, code_block, icon_pill_button, icons, keycap, kv_pair,
     micro_badge, pill_button, progress_meter, project_badge, render_markdown, status_dot,
@@ -30,12 +31,20 @@ use crate::theme::{
 fn view_header(t: &SonicTokens, title: &str, subtitle: &str, trailing: Option<El>) -> El {
     let mut hdr = row().w_full().justify_between().center_y().gap(16.0).child(
         col()
+            .grow(1.0)
+            .min_w(0.0)
             .gap(3.0)
-            .child(text(title.to_owned()).font(t.text_heading()).color(t.text))
+            .child(
+                text(title.to_owned())
+                    .font(t.text_heading())
+                    .color(t.text)
+                    .truncate(),
+            )
             .child(
                 text(subtitle.to_owned())
                     .font(t.text_xs())
-                    .color(t.text_muted),
+                    .color(t.text_muted)
+                    .wrap(),
             ),
     );
     if let Some(tr) = trailing {
@@ -1431,20 +1440,48 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         );
     }
 
-    nav_col = nav_col.child(
-        col()
-            .w_full()
-            .pt(16.0)
-            .px(8.0)
-            .gap(4.0)
-            .child(text("Config file").font(t.text_2xs()).color(t.text_faint))
-            .child(
-                text("~/.sonic/config.toml")
-                    .font(t.mono_xs())
-                    .color(t.text_muted)
-                    .truncate(),
-            ),
-    );
+    nav_col = nav_col
+        .child(
+            row()
+                .key("settings-open-soul-editor")
+                .role("button")
+                .label("Open SOUL.md Persona Editor")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .mt(6.0)
+                .px(9.0)
+                .py(7.5)
+                .gap(8.5)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_subtle)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|app: &mut SonicLinuxApp| app.set_center_view(CenterView::Soul))
+                .child(svg_icon(&icons::BRAIN, 14.0, t.accent))
+                .child(
+                    text("SOUL.md Persona")
+                        .font(t.text_sm_bold())
+                        .color(t.text)
+                        .truncate(),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .pt(16.0)
+                .px(8.0)
+                .gap(4.0)
+                .child(text("Config file").font(t.text_2xs()).color(t.text_faint))
+                .child(
+                    text("~/.sonic/config.toml")
+                        .font(t.mono_xs())
+                        .color(t.text_muted)
+                        .truncate(),
+                ),
+        );
 
     let detail = match s.settings_section {
         SettingsSection::LocalLlm => render_settings_local_llm(s, t),
@@ -1828,17 +1865,55 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ));
     }
 
-    // Plain-English Where Models Run (Offloading) selector
-    let mut offload_row = row().gap(4.0).center_y();
+    // Explicit 4-tier GPU / RAM / NVMe offload & streaming selector
+    let mut offload_row = row().gap(4.0).flex_wrap().center_y();
     for tier in GpuOffloadTier::ALL {
         offload_row = offload_row.child(pill_button(
             t,
-            format!("cfg-offload-{}", tier.label()),
+            format!("cfg-offload-{}", tier.engine_tier_arg()),
             tier.label(),
             eng.gpu_offload == tier,
             false,
             move |app: &mut SonicLinuxApp| app.config.engine.gpu_offload = tier,
         ));
+    }
+
+    let mut tier_guide = col()
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(5.0)
+        .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_subtle);
+    for tier in GpuOffloadTier::ALL {
+        let selected = eng.gpu_offload == tier;
+        tier_guide = tier_guide.child(
+            row()
+                .key(format!("cfg-tier-desc-{}", tier.engine_tier_arg()))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(micro_badge(
+                    t,
+                    format!("--tier {}", tier.engine_tier_arg()),
+                    if selected {
+                        Tone::Accent
+                    } else {
+                        Tone::Neutral
+                    },
+                ))
+                .child(
+                    text(format!("{} — {}", tier.label(), tier.description()))
+                        .font(if selected {
+                            t.text_xs_bold()
+                        } else {
+                            t.text_xs()
+                        })
+                        .color(if selected { t.text } else { t.text_faint })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
     }
 
     let style_label = if eng.temperature < 0.1 {
@@ -1849,13 +1924,28 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         "Creative"
     };
 
-    // Plain-English Speed & Memory controls table
+    // Plain-English Speed, Thinking & 4-Tier Memory controls table
     let perf_card = col()
         .w_full()
         .radius(10.0)
         .continuous_corners()
         .fill(t.panel_subtle)
         .border(t.hairline_width, t.border_subtle)
+        .child(setting_row(
+            t,
+            "Thinking / Reasoning Mode",
+            "Default Off for direct, fast replies with zero thought-tag leakage; toggle On per session anytime",
+            toggle_pill(
+                t,
+                "cfg-thinking-toggle",
+                eng.enable_thinking,
+                |app: &mut SonicLinuxApp| {
+                    let next = !app.config.engine.enable_thinking;
+                    app.set_default_enable_thinking(next);
+                },
+            ),
+            false,
+        ))
         .child(setting_row(
             t,
             "Fast Mode",
@@ -1873,11 +1963,12 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "Where models run (offloading)",
-            "Keep models entirely on your graphics card or share system RAM for larger ones",
+            "Offload / Streaming Tier",
+            "Choose explicitly where weights & KV cache live and stream",
             offload_row,
             false,
         ))
+        .child(tier_guide)
         .child(setting_row(
             t,
             "Memory compression",
@@ -2870,5 +2961,679 @@ fn render_settings_appearance(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .color(t.text),
                 )
                 .child(shortcut_list),
+        )
+}
+
+/// First-class Hermes-style `SOUL.md` Editor (Global `~/.sonic/SOUL.md` + Project `.sonic/SOUL.md`).
+#[must_use]
+pub fn render_soul_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let active_path = s.soul.path_for_scope(s.soul_scope).to_path_buf();
+    let open_path = active_path.clone();
+    let save_label = match &s.soul.last_saved_at {
+        Some(ts) => format!("Saved ({ts})"),
+        None => "Save SOUL.md".to_owned(),
+    };
+    let has_project_overlay = s
+        .soul
+        .project_content
+        .as_deref()
+        .is_some_and(|c| !c.trim().is_empty());
+    let est_tokens = s.soul.estimated_tokens();
+
+    let header = view_header(
+        t,
+        "SOUL.md — Persona & Preferences",
+        "Injected cleanly in plain model-agnostic prose at the top of every session's system prompt (Gemma 4, Qwen, Llama, DeepSeek)",
+        Some(
+            row()
+                .shrink_by(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon_pill_button(
+                    t,
+                    "soul-reload-btn",
+                    "Reload",
+                    &icons::REFRESH,
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.reload_soul_from_disk(),
+                ))
+                .child(icon_pill_button(
+                    t,
+                    "soul-reset-btn",
+                    "Reset",
+                    &icons::RESET,
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.reset_soul_to_starter(),
+                ))
+                .child(
+                    row()
+                        .key("soul-open-os-btn")
+                        .role("button")
+                        .label("Open SOUL.md in OS editor")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(9.0)
+                        .py(5.5)
+                        .gap(5.0)
+                        .radius(7.0)
+                        .continuous_corners()
+                        .fill(t.panel_subtle)
+                        .border(t.hairline_width, t.border_strong)
+                        .hover(t.hover)
+                        .center_y()
+                        .on_press(move |_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                            let _ = tx.open_path(&open_path);
+                        })
+                        .child(svg_icon(&icons::FOLDER, 13.0, t.text_muted))
+                        .child(
+                            text("Open file")
+                                .font(t.text_xs_bold())
+                                .color(t.text)
+                                .nowrap(),
+                        ),
+                )
+                .child(icon_pill_button(
+                    t,
+                    "soul-save-btn",
+                    save_label,
+                    &icons::CHECK,
+                    false,
+                    true,
+                    |app: &mut SonicLinuxApp| app.save_soul_from_editor(),
+                )),
+        ),
+    );
+
+    let scope_bar = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(10.0)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(pill_button(
+                    t,
+                    "soul-scope-global",
+                    SoulScope::Global.label(),
+                    s.soul_scope == SoulScope::Global,
+                    false,
+                    |app: &mut SonicLinuxApp| app.set_soul_scope(SoulScope::Global),
+                ))
+                .child(pill_button(
+                    t,
+                    "soul-scope-project",
+                    SoulScope::Project.label(),
+                    s.soul_scope == SoulScope::Project,
+                    false,
+                    |app: &mut SonicLinuxApp| app.set_soul_scope(SoulScope::Project),
+                )),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(micro_badge(
+                    t,
+                    format!("~{est_tokens} tok injected"),
+                    Tone::Accent,
+                ))
+                .child(micro_badge(
+                    t,
+                    if has_project_overlay {
+                        "Project overlay active"
+                    } else {
+                        "Global only"
+                    },
+                    if has_project_overlay {
+                        Tone::Success
+                    } else {
+                        Tone::Neutral
+                    },
+                )),
+        );
+
+    let editor_box = col()
+        .key("soul-editor-card")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(380.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.code_bg)
+        .border(t.hairline_width, t.border_strong)
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .justify_between()
+                .center_y()
+                .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_subtle)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(svg_icon(&icons::BRAIN, 13.5, t.accent))
+                        .child(
+                            text(active_path.display().to_string())
+                                .font(t.mono_xs_bold())
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!("{} chars", s.soul_editor.text.len()))
+                        .font(t.mono_xs())
+                        .color(t.text_faint)
+                        .nowrap(),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(14.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text_input(&s.soul_editor, t.mono_sm())
+                        .key("soul-editor-input")
+                        .label("SOUL.md multi-line editor")
+                        .w_full()
+                        .min_h(340.0)
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text)
+                        .placeholder(
+                            "Describe your identity, coding preferences, communication style, and rules...",
+                            t.text_faint,
+                        )
+                        .on_edit(edit_access(|app: &mut SonicLinuxApp| &mut app.soul_editor)),
+                ),
+        );
+
+    let sidebar_info = col()
+        .w(290.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(12.0)
+        .child(
+            surface_card(t)
+                .child(
+                    text("How SOUL.md works")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                )
+                .child(
+                    text("Every new and active session prepends your global ~/.sonic/SOUL.md plus any project-local .sonic/SOUL.md overlay in plain, model-agnostic prose.")
+                        .font(t.text_xs())
+                        .color(t.text_muted)
+                        .wrap(),
+                )
+                .child(kv_pair(
+                    t,
+                    "Global file",
+                    "~/.sonic/SOUL.md",
+                    Tone::Accent,
+                ))
+                .child(kv_pair(
+                    t,
+                    "Project overlay",
+                    if has_project_overlay {
+                        ".sonic/SOUL.md (active)"
+                    } else {
+                        ".sonic/SOUL.md (optional)"
+                    },
+                    if has_project_overlay {
+                        Tone::Success
+                    } else {
+                        Tone::Neutral
+                    },
+                ))
+                .child(kv_pair(
+                    t,
+                    "Last saved",
+                    s.soul.last_saved_at.as_deref().unwrap_or("not modified yet"),
+                    Tone::Info,
+                )),
+        )
+        .child(
+            surface_card(t)
+                .child(
+                    text("Model-accessible tools")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                )
+                .child(
+                    text("Any local model can inspect or evolve your persona with full SHA-256 audit logging:")
+                        .font(t.text_xs())
+                        .color(t.text_muted)
+                        .wrap(),
+                )
+                .child(kv_pair(t, "read_soul", "Read global/project SOUL.md", Tone::Accent))
+                .child(kv_pair(
+                    t,
+                    "update_soul",
+                    "Append/replace + auto-reload UI",
+                    Tone::Success,
+                ))
+                .child(kv_pair(t, "Slash command", "/soul", Tone::Neutral)),
+        );
+
+    let mut root = col()
+        .key("view-soul")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(24.0)
+        .gap(14.0)
+        .child(header)
+        .child(scope_bar);
+
+    if let Some(ref notice) = s.last_notice {
+        root = root.child(
+            row()
+                .key("soul-notice-banner")
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.accent.alpha(0.35))
+                .justify_between()
+                .center_y()
+                .child(text(notice.clone()).font(t.text_xs()).color(t.text))
+                .child(pill_button(
+                    t,
+                    "soul-dismiss-notice",
+                    "Dismiss",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.last_notice = None,
+                )),
+        );
+    }
+
+    root.child(
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(16.0)
+            .child(editor_box)
+            .child(sidebar_info),
+    )
+}
+
+/// Searchable Session History & Cross-Session Inspector view.
+#[must_use]
+pub fn render_history_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let query = s.history_search_input.text.trim().to_ascii_lowercase();
+    let matching: Vec<&crate::inbox::InboxThread> = s
+        .inbox
+        .threads
+        .iter()
+        .filter(|thr| {
+            if query.is_empty() {
+                return true;
+            }
+            let hdr = format!(
+                "{} {} {} {} {}",
+                thr.id, thr.title, thr.project, thr.branch, thr.model
+            )
+            .to_ascii_lowercase();
+            hdr.contains(&query)
+                || thr
+                    .timeline
+                    .iter()
+                    .any(|e| e.body.to_ascii_lowercase().contains(&query))
+        })
+        .collect();
+
+    let preview_id = s
+        .inspector_session_id
+        .as_deref()
+        .filter(|id| matching.iter().any(|thr| thr.id == *id))
+        .or_else(|| {
+            matching
+                .iter()
+                .find(|thr| thr.id != s.inbox.selected_id)
+                .map(|thr| thr.id.as_str())
+        })
+        .or_else(|| matching.first().map(|thr| thr.id.as_str()))
+        .unwrap_or("");
+
+    let header = view_header(
+        t,
+        "Session History & Cross-Session Inspector",
+        "Every session keeps an isolated KV slot & context window. Search history, preview other sessions, and attach them via @session:<id>.",
+        Some(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(micro_badge(
+                    t,
+                    format!("{} sessions stored", s.inbox.threads.len()),
+                    Tone::Accent,
+                ))
+                .child(pill_button(
+                    t,
+                    "history-new-session",
+                    "New session",
+                    false,
+                    true,
+                    |app: &mut SonicLinuxApp| app.new_session(),
+                )),
+        ),
+    );
+
+    let search_bar = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.composer_bg)
+        .border(t.hairline_width, t.border_strong)
+        .center_y()
+        .child(svg_icon(&icons::MAGNIFYING_GLASS, 14.0, t.text_muted))
+        .child(
+            text_input(&s.history_search_input, t.text_sm())
+                .key("history-search-input")
+                .label("Search across all session history")
+                .grow(1.0)
+                .fill(Color::TRANSPARENT)
+                .color(t.text)
+                .placeholder(
+                    "Search titles, messages, tool logs, branches, or session IDs...",
+                    t.text_faint,
+                )
+                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                    &mut app.history_search_input
+                })),
+        )
+        .child(
+            text(format!("{} match(es)", matching.len()))
+                .font(t.mono_xs())
+                .color(t.text_faint)
+                .nowrap(),
+        );
+
+    let mut list_col = col().w_full().gap(6.0);
+    for thr in &matching {
+        let tid = thr.id.clone();
+        let selected = thr.id == preview_id;
+        let is_current = thr.id == s.inbox.selected_id;
+        list_col = list_col.child(
+            col()
+                .key(format!("hist-row-{tid}"))
+                .role("button")
+                .label(thr.title.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .padding(11.0)
+                .gap(5.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(if selected {
+                    t.surface_active
+                } else {
+                    t.panel_subtle
+                })
+                .border(
+                    t.hairline_width,
+                    if selected {
+                        t.accent.alpha(0.55)
+                    } else {
+                        t.border_subtle
+                    },
+                )
+                .hover(t.hover)
+                .on_press(move |app: &mut SonicLinuxApp| {
+                    app.inspector_session_id = Some(tid.clone());
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(thr.title.clone())
+                                .font(t.text_sm_bold())
+                                .color(t.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(micro_badge(
+                            t,
+                            if is_current {
+                                "current"
+                            } else {
+                                thr.status.label()
+                            },
+                            if is_current {
+                                Tone::Accent
+                            } else {
+                                thr.status.tone()
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(format!(
+                                "@session:{} · {} · {}",
+                                thr.id, thr.project, thr.branch
+                            ))
+                            .font(t.mono_xs())
+                            .color(t.text_faint)
+                            .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{}k ctx · {} turns",
+                                thr.context_window_k,
+                                thr.timeline.len()
+                            ))
+                            .font(t.mono_xs())
+                            .color(t.text_muted)
+                            .nowrap(),
+                        ),
+                ),
+        );
+    }
+
+    let detail_pane = if let Some(thr) = matching.iter().find(|x| x.id == preview_id) {
+        let ref_id = thr.id.clone();
+        let open_id = thr.id.clone();
+        let is_current = thr.id == s.inbox.selected_id;
+
+        let mut turns = col().w_full().gap(8.0);
+        if thr.timeline.is_empty() {
+            turns = turns.child(
+                text("No messages in this session yet.")
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            );
+        } else {
+            for entry in &thr.timeline {
+                let role_label = match &entry.kind {
+                    TimelineEntryKind::UserPrompt => "User".to_owned(),
+                    TimelineEntryKind::AssistantReply { .. } => "Assistant".to_owned(),
+                    TimelineEntryKind::ToolCall {
+                        tool_name, target, ..
+                    } => format!("Tool · {tool_name} ({target})"),
+                    TimelineEntryKind::SkillActivated { skill_id, .. } => {
+                        format!("Skill · /{skill_id}")
+                    }
+                    TimelineEntryKind::DiffSummary {
+                        files_changed,
+                        insertions,
+                        deletions,
+                    } => format!("Diff · {files_changed} files (+{insertions}/-{deletions})"),
+                    _ => "Event".to_owned(),
+                };
+                turns = turns.child(
+                    col()
+                        .key(format!("hist-turn-{}", entry.id))
+                        .w_full()
+                        .padding(10.0)
+                        .gap(4.0)
+                        .radius(8.0)
+                        .fill(t.code_bg)
+                        .border(t.hairline_width, t.border_subtle)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(text(role_label).font(t.mono_xs_bold()).color(t.accent))
+                                .child(
+                                    text(entry.timestamp.clone())
+                                        .font(t.mono_xs())
+                                        .color(t.text_faint),
+                                ),
+                        )
+                        .child(
+                            text(entry.body.clone())
+                                .font(t.text_xs())
+                                .color(t.text_muted)
+                                .wrap(),
+                        ),
+                );
+            }
+        }
+
+        col()
+            .key("history-inspector-detail")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .padding(16.0)
+            .gap(12.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(t.panel_subtle)
+            .border(t.hairline_width, t.border_strong)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(thr.title.clone())
+                                    .font(t.text_sm_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "KV slot: {} · Context: {}k ({} tok used) · Thinking: {}",
+                                    thr.kv_prefix_slot(),
+                                    thr.context_window_k,
+                                    thr.tokens_used,
+                                    if thr.enable_thinking { "On" } else { "Off" }
+                                ))
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(if !is_current {
+                                pill_button(
+                                    t,
+                                    "history-reference-btn",
+                                    "Reference in current session",
+                                    false,
+                                    true,
+                                    move |app: &mut SonicLinuxApp| {
+                                        app.reference_session_in_current(&ref_id);
+                                        app.set_center_view(CenterView::Session);
+                                    },
+                                )
+                            } else {
+                                micro_badge(t, "Active session", Tone::Accent)
+                            })
+                            .child(pill_button(
+                                t,
+                                "history-open-btn",
+                                "Open session",
+                                false,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.select_thread(&open_id),
+                            )),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(turns),
+            )
+    } else {
+        col()
+            .key("history-inspector-empty")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .center()
+            .child(
+                text("No sessions match your search.")
+                    .font(t.text_sm())
+                    .color(t.text_faint),
+            )
+    };
+
+    col()
+        .key("view-history")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(24.0)
+        .gap(14.0)
+        .child(header)
+        .child(search_bar)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(16.0)
+                .child(
+                    col()
+                        .w(340.0)
+                        .h_full()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .child(list_col),
+                )
+                .child(detail_pane),
         )
 }

@@ -579,6 +579,7 @@ impl AgentSession {
                 stop: None,
                 seed: None,
                 kv_prefix_slot: self.config.kv_prefix_slot.clone(),
+                enable_thinking: Some(false),
             };
 
             let mut stream = self.backend.stream_chat(req).await?;

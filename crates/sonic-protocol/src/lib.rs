@@ -168,6 +168,7 @@ mod tests {
             stop: None,
             seed: Some(42),
             kv_prefix_slot: Some("agent-main".to_owned()),
+            enable_thinking: Some(false),
         };
 
         let raw = serde_json::to_string(&req).expect("serialize openai req");

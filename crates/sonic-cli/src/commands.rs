@@ -1165,11 +1165,15 @@ pub fn run_sessions_command(
 
 pub async fn run_headless_turn(
     workspace: &Path,
+    home_dir: Option<&Path>,
     prompt: &str,
     model: Option<&str>,
     sandbox_arg: Option<SandboxProfileArg>,
+    thinking_override: Option<bool>,
     json_output: bool,
 ) -> Result<(), CliError> {
+    let cfg = load_shared_config(workspace, home_dir);
+    let enable_thinking = thinking_override.unwrap_or(cfg.engine.enable_thinking);
     let mut providers = ProviderRegistry::with_defaults();
     let probe = providers
         .probe_provider_health("sonic-local", Duration::from_millis(200))
@@ -1198,14 +1202,14 @@ pub async fn run_headless_turn(
             base_url: SONIC_LOCAL_BASE_URL.to_owned(),
             ..EngineClientConfig::default()
         })?;
+        let sys_prompt = if enable_thinking {
+            "You are Sonic, a high-speed local coding harness. Answer concisely."
+        } else {
+            "You are Sonic, a high-speed local coding harness. Thinking mode is OFF: respond directly without <think>, <thought>, or <|thought> blocks."
+        };
         let req = ChatCompletionRequest {
             model: chosen_model.clone(),
-            messages: vec![
-                ChatMessage::system(
-                    "You are Sonic, a high-speed local coding harness. Answer concisely.",
-                ),
-                ChatMessage::user(prompt),
-            ],
+            messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(prompt)],
             tools: None,
             tool_choice: None,
             temperature: Some(0.2),
@@ -1215,6 +1219,7 @@ pub async fn run_headless_turn(
             stop: None,
             seed: None,
             kv_prefix_slot: None,
+            enable_thinking: Some(enable_thinking),
         };
         if let Ok(mut stream) = client.chat_completions_stream(&req).await {
             let mut reply = String::new();
@@ -1233,6 +1238,7 @@ pub async fn run_headless_turn(
                         "mode": "live_local",
                         "provider": "sonic-local",
                         "model": chosen_model,
+                        "enable_thinking": enable_thinking,
                         "sandbox_profile": capabilities.profile_kind,
                         "matched_skills": matched_skills,
                         "response": reply,
@@ -1260,6 +1266,7 @@ pub async fn run_headless_turn(
         "mode": "offline_summary",
         "prompt": prompt,
         "requested_model": chosen_model,
+        "enable_thinking": enable_thinking,
         "recommended_route": route.map(|r| format!("{}/{}", r.provider_id, r.model.id)),
         "sandbox_profile": capabilities.profile_kind,
         "matched_skills": matched_skills,
@@ -1272,6 +1279,7 @@ pub async fn run_headless_turn(
         println!("Sonic headless turn (offline summary)");
         println!("  Prompt:   {prompt}");
         println!("  Model:    {chosen_model}");
+        println!("  Thinking: {}", if enable_thinking { "on" } else { "off" });
         println!("  Sandbox:  {:?}", capabilities.profile_kind);
         if !matched_skills.is_empty() {
             println!("  Skills:   {}", matched_skills.join(", "));
@@ -1300,6 +1308,8 @@ struct SharedEngineConfig {
     gpu_offload: String,
     max_concurrent_streams: u8,
     temperature: f32,
+    #[serde(default)]
+    enable_thinking: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1372,9 +1382,10 @@ impl SharedSonicConfig {
                 flash_attention: true,
                 cuda_graphs: true,
                 context_window_k: 128,
-                gpu_offload: "FullVram".to_owned(),
+                gpu_offload: "CudaOnly".to_owned(),
                 max_concurrent_streams: 4,
                 temperature: 0.0,
+                enable_thinking: false,
             },
             sandbox: SharedSandboxPrefs {
                 default_profile: "Standard".to_owned(),
@@ -1495,8 +1506,13 @@ pub fn run_config_command(
                     }
                 );
                 println!(
-                    "  Fast mode:           {} | Memory compression: {} | Where models run: {}",
+                    "  Fast mode:           {} | Thinking: {} | Memory compression: {} | Offload tier: {}",
                     if cfg.engine.speculative_mtp_tree {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if cfg.engine.enable_thinking {
                         "on"
                     } else {
                         "off"
@@ -1535,13 +1551,20 @@ pub fn run_config_command(
                         _ => value.clone(),
                     };
                 }
-                "model-memory" | "offload" | "engine.gpu_offload" => {
+                "model-memory" | "offload" | "tier" | "engine.gpu_offload" => {
                     cfg.engine.gpu_offload = match low.as_str() {
-                        "gpu" | "all-gpu" | "fullvram" => "FullVram".to_owned(),
-                        "smart" | "share" | "hybrid" | "hybrid3tier" => "Hybrid3Tier".to_owned(),
-                        "auto" | "automatic" | "autofit" => "AutoFit".to_owned(),
+                        "cuda-only" | "cudaonly" | "gpu" | "gpu-only" | "gpu_only" | "all-gpu"
+                        | "fullvram" => "CudaOnly".to_owned(),
+                        "ram-gpu" | "ramgpu" | "gpu-ram" | "gpu_ram" | "smart" | "share"
+                        | "hybrid" | "hybrid3tier" => "RamGpu".to_owned(),
+                        "gpu-nvme" | "gpunvme" | "gpu_nvme" | "nvme" => "GpuNvme".to_owned(),
+                        "gpu-ram-nvme" | "gpuramnvme" | "gpu_ram_nvme" | "3tier" | "auto"
+                        | "automatic" | "autofit" => "GpuRamNvme".to_owned(),
                         _ => value.clone(),
                     };
+                }
+                "thinking" | "reasoning" | "engine.enable_thinking" => {
+                    cfg.engine.enable_thinking = parse_plain_bool(&low)?;
                 }
                 "fast-mode" | "engine.speculative_mtp_tree" => {
                     cfg.engine.speculative_mtp_tree = parse_plain_bool(&low)?;
@@ -1783,10 +1806,11 @@ fn plain_memory_saving_label(kv: &str) -> &'static str {
 
 fn plain_offload_label(tier: &str) -> &'static str {
     match tier {
-        "FullVram" => "All on GPU",
-        "Hybrid3Tier" => "Share GPU + RAM",
-        "AutoFit" => "Automatic",
-        _ => "All on GPU",
+        "CudaOnly" | "FullVram" | "gpu_only" => "CUDA-only (gpu_only)",
+        "RamGpu" | "Hybrid3Tier" | "AutoFit" | "gpu_ram" => "RAM + GPU (gpu_ram)",
+        "GpuNvme" | "gpu_nvme" => "GPU + NVMe (gpu_nvme)",
+        "GpuRamNvme" | "gpu_ram_nvme" => "GPU + RAM + NVMe (gpu_ram_nvme)",
+        _ => "CUDA-only (gpu_only)",
     }
 }
 
@@ -1818,34 +1842,67 @@ fn plain_fs_label(fs: &str) -> &'static str {
     }
 }
 
-/// Plain-English memory placement modes for `sonic models memory <mode>`.
+/// Explicit 4-tier memory offload modes for `sonic models memory <mode>`.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ModelMemoryMode {
-    /// Keep the entire model on your graphics card (fastest).
-    #[value(alias = "all-gpu")]
-    Gpu,
-    /// Share memory between your graphics card and system RAM for larger models.
-    #[value(alias = "share", alias = "hybrid")]
-    Smart,
-    /// Let Sonic automatically fit the model to your available memory.
-    #[value(alias = "automatic")]
-    Auto,
+    /// Keep all model weights and KV cache inside GPU VRAM (`--tier gpu_only`).
+    #[value(
+        name = "cuda-only",
+        alias = "gpu",
+        alias = "gpu-only",
+        alias = "gpu_only",
+        alias = "all-gpu"
+    )]
+    CudaOnly,
+    /// Stream overflow layers between system RAM and GPU VRAM (`--tier gpu_ram`).
+    #[value(
+        name = "ram-gpu",
+        alias = "gpu-ram",
+        alias = "gpu_ram",
+        alias = "smart",
+        alias = "share",
+        alias = "hybrid"
+    )]
+    RamGpu,
+    /// Stream large model layers directly from NVMe SSD into GPU VRAM (`--tier gpu_nvme`).
+    #[value(name = "gpu-nvme", alias = "gpu_nvme", alias = "nvme")]
+    GpuNvme,
+    /// Full 3-tier hierarchy: GPU VRAM + System RAM + NVMe SSD (`--tier gpu_ram_nvme`).
+    #[value(
+        name = "gpu-ram-nvme",
+        alias = "gpu_ram_nvme",
+        alias = "3tier",
+        alias = "auto",
+        alias = "automatic"
+    )]
+    GpuRamNvme,
 }
 
 impl ModelMemoryMode {
     const fn config_value(self) -> &'static str {
         match self {
-            Self::Gpu => "FullVram",
-            Self::Smart => "Hybrid3Tier",
-            Self::Auto => "AutoFit",
+            Self::CudaOnly => "CudaOnly",
+            Self::RamGpu => "RamGpu",
+            Self::GpuNvme => "GpuNvme",
+            Self::GpuRamNvme => "GpuRamNvme",
+        }
+    }
+
+    const fn engine_tier_arg(self) -> &'static str {
+        match self {
+            Self::CudaOnly => "gpu_only",
+            Self::RamGpu => "gpu_ram",
+            Self::GpuNvme => "gpu_nvme",
+            Self::GpuRamNvme => "gpu_ram_nvme",
         }
     }
 
     const fn friendly_label(self) -> &'static str {
         match self {
-            Self::Gpu => "All on GPU (fastest)",
-            Self::Smart => "Share GPU + RAM (fits larger models)",
-            Self::Auto => "Automatic (fits your hardware)",
+            Self::CudaOnly => "CUDA-only (--tier gpu_only)",
+            Self::RamGpu => "RAM + GPU (--tier gpu_ram)",
+            Self::GpuNvme => "GPU + NVMe (--tier gpu_nvme)",
+            Self::GpuRamNvme => "GPU + RAM + NVMe (--tier gpu_ram_nvme)",
         }
     }
 }
@@ -2120,6 +2177,7 @@ pub async fn run_models_command(
                     serde_json::to_string_pretty(&json!({
                         "memory_mode": mode.friendly_label(),
                         "gpu_offload": cfg.engine.gpu_offload,
+                        "engine_tier": mode.engine_tier_arg(),
                     }))?
                 );
             } else {
@@ -2266,11 +2324,20 @@ pub async fn run_interactive_cli_engine(
         }
         if let Some(mode_str) = trimmed.strip_prefix("/memory ") {
             let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
-                "gpu" | "all-gpu" => ModelMemoryMode::Gpu,
-                "smart" | "share" | "hybrid" => ModelMemoryMode::Smart,
-                "auto" | "automatic" => ModelMemoryMode::Auto,
+                "cuda-only" | "gpu" | "gpu-only" | "gpu_only" | "all-gpu" => {
+                    ModelMemoryMode::CudaOnly
+                }
+                "ram-gpu" | "gpu-ram" | "gpu_ram" | "smart" | "share" | "hybrid" => {
+                    ModelMemoryMode::RamGpu
+                }
+                "gpu-nvme" | "gpu_nvme" | "nvme" => ModelMemoryMode::GpuNvme,
+                "gpu-ram-nvme" | "gpu_ram_nvme" | "3tier" | "auto" | "automatic" => {
+                    ModelMemoryMode::GpuRamNvme
+                }
                 other => {
-                    println!("Unknown memory mode `{other}`. Choose: gpu, smart, or auto.");
+                    println!(
+                        "Unknown memory tier `{other}`. Choose: cuda-only, ram-gpu, gpu-nvme, or gpu-ram-nvme."
+                    );
                     continue;
                 }
             };
@@ -2282,6 +2349,19 @@ pub async fn run_interactive_cli_engine(
             .await?;
             continue;
         }
+        if let Some(think_str) = trimmed.strip_prefix("/thinking ") {
+            let val = think_str.trim().to_owned();
+            run_config_command(
+                workspace,
+                home_dir.clone(),
+                ConfigCommand::Set {
+                    key: "thinking".to_owned(),
+                    value: val,
+                    json: false,
+                },
+            )?;
+            continue;
+        }
 
         let current_cfg = load_shared_config(workspace, home_dir.as_deref());
         let chosen_model = if current_cfg.engine.default_model.is_empty() {
@@ -2289,7 +2369,16 @@ pub async fn run_interactive_cli_engine(
         } else {
             Some(current_cfg.engine.default_model.as_str())
         };
-        run_headless_turn(workspace, trimmed, chosen_model, None, false).await?;
+        run_headless_turn(
+            workspace,
+            home_dir.as_deref(),
+            trimmed,
+            chosen_model,
+            None,
+            None,
+            false,
+        )
+        .await?;
         let _ = stdout.flush();
     }
     Ok(())

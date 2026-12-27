@@ -315,6 +315,7 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     if let Some(ref err) = ob.search_error {
         content = content.child(
             row()
+                .key("ob-search-error")
                 .w_full()
                 .px(12.0)
                 .py(8.0)
@@ -337,16 +338,22 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let list_body = if let Some((src, ref repo)) = ob.selected_repo {
         render_repo_files_panel(s, t, src, repo)
     } else if ob.searching {
-        col().w_full().py(32.0).center().child(
-            text(format!(
-                "Searching {}...",
-                platform_display_name(ob.platform)
-            ))
-            .font(t.text_sm())
-            .color(t.text_muted),
-        )
+        col()
+            .key("ob-searching-state")
+            .w_full()
+            .py(32.0)
+            .center()
+            .child(
+                text(format!(
+                    "Searching {}...",
+                    platform_display_name(ob.platform)
+                ))
+                .font(t.text_sm())
+                .color(t.text_muted),
+            )
     } else if ob.search_results.is_empty() {
         col()
+            .key("ob-empty-state")
             .w_full()
             .py(28.0)
             .gap(6.0)
@@ -366,6 +373,7 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             )
     } else {
         let mut list = col()
+            .key("ob-results-list")
             .w_full()
             .radius(10.0)
             .continuous_corners()
@@ -430,8 +438,9 @@ fn render_download_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                             .center_y()
                             .child(if model.size_bytes > 0 {
                                 micro_badge(t, fit_label, fit_tone)
+                                    .key(format!("ob-result-fit-{idx}"))
                             } else {
-                                el()
+                                el().key(format!("ob-result-fit-empty-{idx}"))
                             })
                             .child(pill_button(
                                 t,
@@ -485,15 +494,24 @@ fn render_repo_files_panel(
             .child(micro_badge(t, platform_display_name(source), Tone::Accent)),
     );
 
-    let mut out = col().w_full().gap(10.0).child(top_bar);
+    let mut out = col()
+        .key("ob-repo-files-panel")
+        .w_full()
+        .gap(10.0)
+        .child(top_bar);
 
     if ob.loading_files {
         return out.child(
-            col().w_full().py(28.0).center().child(
-                text("Fetching model files and checking for Vision, MTP & LoRA modules...")
-                    .font(t.text_sm())
-                    .color(t.text_muted),
-            ),
+            col()
+                .key("ob-files-loading")
+                .w_full()
+                .py(28.0)
+                .center()
+                .child(
+                    text("Fetching model files and checking for Vision, MTP & LoRA modules...")
+                        .font(t.text_sm())
+                        .color(t.text_muted),
+                ),
         );
     }
 
@@ -578,6 +596,7 @@ fn render_repo_files_panel(
         }
         out = out.child(
             row()
+                .key("ob-remote-companions-bar")
                 .w_full()
                 .px(12.0)
                 .py(9.0)
@@ -597,7 +616,12 @@ fn render_repo_files_panel(
 
     if weights.is_empty() {
         return out.child(
-            col().w_full().py(24.0).center().child(
+            col()
+                .key("ob-files-empty")
+                .w_full()
+                .py(24.0)
+                .center()
+                .child(
                 text(
                     "No downloadable .gguf or .safetensors weight files were listed for this repo.",
                 )
@@ -608,6 +632,7 @@ fn render_repo_files_panel(
     }
 
     let mut file_list = col()
+        .key("ob-files-list")
         .w_full()
         .radius(10.0)
         .continuous_corners()
@@ -756,7 +781,7 @@ fn render_download_progress_card(t: &SonicTokens, dl: &DownloadTaskInfo) -> El {
                             |app: &mut SonicLinuxApp| app.cancel_active_download(),
                         )
                     } else {
-                        el()
+                        el().key("ob-dl-cancel-empty")
                     },
                 ),
         )
@@ -901,6 +926,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     if let Some(ref err) = ob.local_scan_error {
         content = content.child(
             row()
+                .key("ob-local-scan-error")
                 .w_full()
                 .px(12.0)
                 .py(8.0)
@@ -916,6 +942,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     if let Some(ref det) = ob.detected_local {
         let footer = row()
+            .key("ob-local-footer")
             .w_full()
             .pt(10.0)
             .border_sides([t.hairline_width, 0.0, 0.0, 0.0], t.border_subtle)
@@ -938,6 +965,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         content = content
             .child(
                 col()
+                    .key("ob-local-detected-scroll")
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
@@ -948,6 +976,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     } else {
         content = content.child(
             col()
+                .key("ob-local-empty-state")
                 .w_full()
                 .grow(1.0)
                 .py(34.0)
@@ -1029,11 +1058,17 @@ fn render_detected_local_card(t: &SonicTokens, det: &DetectedLocalModel) -> El {
         );
 
     if !det.alternative_weights.is_empty() {
-        let mut alt_row = row().w_full().gap(6.0).flex_wrap().center_y().child(
-            text("Other weights in folder:")
-                .font(t.text_xs())
-                .color(t.text_faint),
-        );
+        let mut alt_row = row()
+            .key("ob-alt-weights-row")
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text("Other weights in folder:")
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            );
         for (idx, alt) in det.alternative_weights.iter().take(4).enumerate() {
             let label = alt
                 .file_name()
@@ -1116,10 +1151,22 @@ fn render_companion_row(
         CompanionKind::Lora => "Add LoRA...",
     };
 
-    let mut chips = row().w_full().gap(6.0).flex_wrap().center_y();
+    let mut chips = row()
+        .key(format!(
+            "ob-comp-chips-{}",
+            kind.short_badge().to_lowercase()
+        ))
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .center_y();
     if modules.is_empty() {
         chips = chips.child(
             text(builtin_hint.unwrap_or("Not found in folder"))
+                .key(format!(
+                    "ob-comp-empty-{}",
+                    kind.short_badge().to_lowercase()
+                ))
                 .font(t.text_xs())
                 .color(if builtin_hint.is_some() {
                     t.success
@@ -1160,6 +1207,10 @@ fn render_companion_row(
     };
 
     col()
+        .key(format!(
+            "ob-companion-row-{}",
+            kind.short_badge().to_lowercase()
+        ))
         .w_full()
         .px(14.0)
         .py(10.0)

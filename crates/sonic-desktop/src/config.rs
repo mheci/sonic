@@ -45,32 +45,74 @@ impl KvQuantMode {
     }
 }
 
-/// GPU / 3-tier memory offload policy for local CUDA inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Explicit 4-tier GPU / RAM / NVMe offload & streaming policy for local CUDA inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GpuOffloadTier {
-    FullVram,
-    Hybrid3Tier,
-    AutoFit,
+    #[serde(alias = "FullVram", alias = "gpu_only")]
+    CudaOnly,
+    #[serde(alias = "Hybrid3Tier", alias = "AutoFit", alias = "gpu_ram")]
+    RamGpu,
+    #[serde(alias = "gpu_nvme")]
+    GpuNvme,
+    #[serde(alias = "gpu_ram_nvme")]
+    GpuRamNvme,
 }
 
 impl GpuOffloadTier {
-    pub const ALL: [Self; 3] = [Self::FullVram, Self::Hybrid3Tier, Self::AutoFit];
+    pub const ALL: [Self; 4] = [
+        Self::CudaOnly,
+        Self::RamGpu,
+        Self::GpuNvme,
+        Self::GpuRamNvme,
+    ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::FullVram => "All on GPU",
-            Self::Hybrid3Tier => "Share GPU + RAM",
-            Self::AutoFit => "Automatic",
+            Self::CudaOnly => "CUDA-only",
+            Self::RamGpu => "RAM + GPU",
+            Self::GpuNvme => "GPU + NVMe",
+            Self::GpuRamNvme => "GPU + RAM + NVMe",
+        }
+    }
+
+    /// Exact `--tier` CLI flag passed to `sonic-server`.
+    #[must_use]
+    pub const fn engine_tier_arg(self) -> &'static str {
+        match self {
+            Self::CudaOnly => "gpu_only",
+            Self::RamGpu => "gpu_ram",
+            Self::GpuNvme => "gpu_nvme",
+            Self::GpuRamNvme => "gpu_ram_nvme",
+        }
+    }
+
+    /// Plain-English explanation surfaced in Settings UI.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CudaOnly => {
+                "Keep all weights and KV cache inside GPU VRAM (fastest, zero PCIe streaming)"
+            }
+            Self::RamGpu => {
+                "Stream overflow layers between system RAM and GPU VRAM for larger models"
+            }
+            Self::GpuNvme => {
+                "Stream model layers directly from NVMe SSD into GPU VRAM without saturating RAM"
+            }
+            Self::GpuRamNvme => {
+                "Full 3-tier hierarchy (GPU VRAM + System RAM + NVMe SSD) for massive models"
+            }
         }
     }
 
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::FullVram => Self::Hybrid3Tier,
-            Self::Hybrid3Tier => Self::AutoFit,
-            Self::AutoFit => Self::FullVram,
+            Self::CudaOnly => Self::RamGpu,
+            Self::RamGpu => Self::GpuNvme,
+            Self::GpuNvme => Self::GpuRamNvme,
+            Self::GpuRamNvme => Self::CudaOnly,
         }
     }
 }
@@ -89,6 +131,8 @@ pub struct LocalEngineConfig {
     pub gpu_offload: GpuOffloadTier,
     pub max_concurrent_streams: u8,
     pub temperature: f32,
+    #[serde(default)]
+    pub enable_thinking: bool,
 }
 
 impl Default for LocalEngineConfig {
@@ -102,9 +146,10 @@ impl Default for LocalEngineConfig {
             flash_attention: true,
             cuda_graphs: true,
             context_window_k: 128,
-            gpu_offload: GpuOffloadTier::FullVram,
+            gpu_offload: GpuOffloadTier::CudaOnly,
             max_concurrent_streams: 4,
             temperature: 0.0,
+            enable_thinking: false,
         }
     }
 }

@@ -145,6 +145,12 @@ pub enum Command {
         model: Option<String>,
         #[arg(long, alias = "safety", value_enum)]
         sandbox: Option<SandboxProfileArg>,
+        /// Enable model thinking / reasoning mode (default: off).
+        #[arg(long, conflicts_with = "no_thinking")]
+        thinking: bool,
+        /// Explicitly disable model thinking / reasoning mode (default).
+        #[arg(long = "no-thinking", conflicts_with = "thinking")]
+        no_thinking: bool,
         #[arg(long)]
         json: bool,
     },
@@ -266,8 +272,28 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             prompt,
             model,
             sandbox,
+            thinking,
+            no_thinking,
             json,
-        } => run_headless_turn(&workspace, &prompt, model.as_deref(), sandbox, json).await,
+        } => {
+            let enable_thinking = if thinking {
+                Some(true)
+            } else if no_thinking {
+                Some(false)
+            } else {
+                None
+            };
+            run_headless_turn(
+                &workspace,
+                cli.home.as_deref(),
+                &prompt,
+                model.as_deref(),
+                sandbox,
+                enable_thinking,
+                json,
+            )
+            .await
+        }
         Command::Doctor { json } => doctor::run_doctor(&workspace, json).await,
         Command::Check {
             paths,

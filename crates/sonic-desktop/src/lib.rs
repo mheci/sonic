@@ -11,6 +11,7 @@ pub mod daemon_client;
 pub mod harness;
 pub mod inbox;
 pub mod sandbox_tools;
+pub mod soul;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -339,6 +340,15 @@ fn scene_skills_manager(app: &mut SonicLinuxApp) {
     app.set_center_view(CenterView::Skills);
 }
 
+fn scene_soul_editor(app: &mut SonicLinuxApp) {
+    app.set_center_view(CenterView::Soul);
+}
+
+fn scene_session_history(app: &mut SonicLinuxApp) {
+    app.inspector_session_id = Some("thr-seccomp-audit".to_owned());
+    app.set_center_view(CenterView::History);
+}
+
 fn scene_slash_autocomplete(app: &mut SonicLinuxApp) {
     app.rescan_skills();
     app.select_thread("thr-desktop-shell");
@@ -369,6 +379,8 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("long-model-home", scene_long_model_home),
     ("engine-loading", scene_engine_loading),
     ("skills", scene_skills_manager),
+    ("soul", scene_soul_editor),
+    ("history", scene_session_history),
     ("slash-autocomplete", scene_slash_autocomplete),
 ];
 
@@ -843,8 +855,8 @@ mod tests {
         let report = run_headless_check().expect("headless check must pass");
         assert_eq!(report.status, "ok");
         assert_eq!(report.themes_verified, 3);
-        assert_eq!(report.views_verified, 8);
-        assert_eq!(report.drawer_tabs_verified, 6);
+        assert_eq!(report.views_verified, 10);
+        assert_eq!(report.drawer_tabs_verified, 7);
         assert_eq!(report.swarm_roles, 15);
         assert_eq!(report.lsp_servers, 18);
         assert!(report.checkers >= 30);
@@ -1317,5 +1329,250 @@ mod tests {
         );
         assert!(rt.presented("composer-autocomplete-popover").is_some());
         assert!(rt.presented("context-window-popover").is_some());
+    }
+
+    #[test]
+    fn reasoning_thinking_default_off_and_per_session_toggle_ui() {
+        // 1. Global config, per-thread default, and protocol default are all OFF
+        let cfg = crate::config::LocalEngineConfig::default();
+        assert!(!cfg.enable_thinking);
+
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        assert!(!app.config.engine.enable_thinking);
+        assert!(!app.active_enable_thinking());
+        app.select_thread("thr-desktop-shell");
+        assert!(!app.active_enable_thinking());
+
+        // 2. Clicking composer Think: Off pill toggles ONLY active session without affecting others
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (tx, ty) = rt
+            .find("composer-thinking-pill")
+            .expect("composer thinking pill");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_enable_thinking());
+        let other = rt
+            .state
+            .inbox
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-seccomp-audit")
+            .expect("other thread");
+        assert!(!other.enable_thinking);
+
+        // 3. `/thinking` slash command flips it back OFF
+        rt.state.composer.text = "/thinking".to_owned();
+        rt.state.submit_composer();
+        assert!(!rt.state.active_enable_thinking());
+
+        // 4. Click Settings bottom nav -> Models & Speed toggle updates default & renders cleanly
+        let (nx, ny) = rt.find("nav-settings").expect("nav-settings button");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        let (sx, sy) = rt
+            .find("cfg-thinking-toggle")
+            .expect("settings thinking toggle");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.config.engine.enable_thinking);
+    }
+
+    #[test]
+    fn all_four_explicit_offload_tiers_and_serde_backcompat() {
+        use crate::config::GpuOffloadTier;
+
+        let expected = [
+            (GpuOffloadTier::CudaOnly, "CUDA-only", "gpu_only"),
+            (GpuOffloadTier::RamGpu, "RAM + GPU", "gpu_ram"),
+            (GpuOffloadTier::GpuNvme, "GPU + NVMe", "gpu_nvme"),
+            (
+                GpuOffloadTier::GpuRamNvme,
+                "GPU + RAM + NVMe",
+                "gpu_ram_nvme",
+            ),
+        ];
+        assert_eq!(GpuOffloadTier::ALL.len(), 4);
+        for (tier, label, arg) in expected {
+            assert_eq!(tier.label(), label);
+            assert_eq!(tier.engine_tier_arg(), arg);
+            assert!(!tier.description().is_empty());
+        }
+
+        // Legacy serde alias compatibility
+        assert_eq!(
+            serde_json::from_str::<GpuOffloadTier>("\"FullVram\"").expect("FullVram alias"),
+            GpuOffloadTier::CudaOnly
+        );
+        assert_eq!(
+            serde_json::from_str::<GpuOffloadTier>("\"Hybrid3Tier\"").expect("Hybrid3Tier alias"),
+            GpuOffloadTier::RamGpu
+        );
+        assert_eq!(
+            serde_json::from_str::<GpuOffloadTier>("\"AutoFit\"").expect("AutoFit alias"),
+            GpuOffloadTier::RamGpu
+        );
+
+        // Click all 4 explicit tier pills in Settings UI
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        app.set_center_view(CenterView::Settings);
+        app.settings_section = crate::config::SettingsSection::LocalLlm;
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        for (tier, _, arg) in expected {
+            let key = format!("cfg-offload-{arg}");
+            let (x, y) = rt
+                .find(&key)
+                .unwrap_or_else(|| panic!("missing Settings tier button `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.config.engine.gpu_offload, tier);
+        }
+    }
+
+    #[test]
+    fn unique_per_session_context_windows_and_cross_session_interactivity() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        app.select_thread("thr-desktop-shell");
+        app.set_active_context_window_k(64);
+        assert_eq!(app.active_context_window_k(), 64);
+        assert_eq!(
+            app.inbox.selected().expect("sel").kv_prefix_slot(),
+            "sonic-thread-thr-desktop-shell"
+        );
+
+        app.select_thread("thr-seccomp-audit");
+        app.set_active_context_window_k(256);
+        assert_eq!(app.active_context_window_k(), 256);
+        assert_eq!(
+            app.inbox.selected().expect("sel").kv_prefix_slot(),
+            "sonic-thread-thr-seccomp-audit"
+        );
+
+        // Switching back proves each session retains its own independent context window
+        app.select_thread("thr-desktop-shell");
+        assert_eq!(app.active_context_window_k(), 64);
+
+        // `@session:` autocomplete suggests other sessions and attaches `@session:<id>` pill
+        app.composer.text = "@session:".to_owned();
+        let (kind, items) = app
+            .active_composer_completions()
+            .expect("@session completions");
+        assert_eq!(kind, crate::state::ComposerTriggerKind::File);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.badge == "session" && i.insert_text.starts_with("@session:"))
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.insert_text == "@session:thr-desktop-shell"),
+            "current session should not be suggested as another session"
+        );
+        app.accept_composer_completion(0);
+        assert!(app.context_pills.iter().any(|p| p.starts_with("@session:")));
+        app.context_pills.clear();
+
+        // Cross-Session Inspector in Right Drawer & Full Session History view
+        app.open_drawer_tab(DrawerTab::Sessions);
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.presented("drawer-session-preview-card").is_some());
+        let (rx, ry) = rt
+            .find("drawer-sess-reference-btn")
+            .expect("drawer reference button");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .context_pills
+                .iter()
+                .any(|p| p.starts_with("@session:"))
+        );
+
+        // Full Session History view renders cleanly when clicked from sidebar nav
+        let (hx, hy) = rt.find("nav-history").expect("nav-history button");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("view-history").is_some());
+        assert!(rt.presented("history-inspector-detail").is_some());
+    }
+
+    #[test]
+    fn soul_md_editor_save_reload_reset_and_slash_command() {
+        let tmp =
+            std::env::temp_dir().join(format!("sonic_ui_soul_{}", uuid::Uuid::new_v4().simple()));
+        let ws = tmp.join("workspace");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let global_soul = tmp.join("home").join(".sonic").join("SOUL.md");
+
+        let mut app = SonicLinuxApp::new_headless(ws.clone());
+        app.soul = crate::soul::SoulDocument::load_or_init(global_soul.clone(), &ws);
+        app.soul_editor = rune::TextEdit::new(&app.soul.global_content);
+
+        // `/soul` slash command opens the SOUL.md editor view
+        app.composer.text = "/soul".to_owned();
+        app.submit_composer();
+        assert_eq!(app.center_view, CenterView::Soul);
+
+        // Edit and save global SOUL.md
+        app.soul_editor.text = "# Custom Soul\nAlways write idiomatic Rust.\n".to_owned();
+        app.save_soul_from_editor();
+        assert!(app.soul.last_saved_at.is_some());
+        let on_disk = std::fs::read_to_string(&global_soul).expect("read saved soul");
+        assert!(on_disk.contains("Always write idiomatic Rust."));
+        assert!(app.harness.audit_log.verify_chain());
+
+        // Switch to Project overlay, save, and verify combined system prompt includes both
+        app.set_soul_scope(crate::soul::SoulScope::Project);
+        app.soul_editor.text = "# Repo Rules\nNever suppress clippy warnings.\n".to_owned();
+        app.save_soul_from_editor();
+        let injected = app.soul.render_for_system_prompt();
+        assert!(injected.contains("Always write idiomatic Rust."));
+        assert!(injected.contains("Never suppress clippy warnings."));
+
+        // Reset restores starter template
+        app.reset_soul_to_starter();
+        assert_eq!(app.soul.global_content, crate::soul::STARTER_SOUL_MD);
+
+        // Render full SOUL.md Editor view cleanly in Rune headless Runtime
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.presented("view-soul").is_some());
+        assert!(rt.presented("soul-editor-input").is_some());
+        assert!(rt.presented("soul-save-btn").is_some());
+        assert!(rt.presented("soul-reload-btn").is_some());
+        assert!(rt.presented("soul-reset-btn").is_some());
+        assert!(rt.presented("soul-open-os-btn").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
