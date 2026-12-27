@@ -252,9 +252,9 @@ New-SolidOrScaledPng -DestinationPath (Join-Path $StageAssetsDir "Square150x150L
 New-SolidOrScaledPng -DestinationPath (Join-Path $StageAssetsDir "Wide310x150Logo.png") -Width 310 -Height 150 -SourceLogoPath $primaryPng
 New-SolidOrScaledPng -DestinationPath (Join-Path $StageAssetsDir "SplashScreen.png") -Width 620 -Height 300 -SourceLogoPath $primaryPng
 
-# Stamp Package.appxmanifest with exact package version
+# Stamp AppxManifest.xml with exact package version (required filename by makeappx.exe)
 $ManifestTemplate = Join-Path $WindowsPkgDir "Package.appxmanifest"
-$StagedManifest = Join-Path $StageRoot "Package.appxmanifest"
+$StagedManifest = Join-Path $StageRoot "AppxManifest.xml"
 [xml]$manifestXml = Get-Content -Raw -Path $ManifestTemplate
 $manifestXml.Package.Identity.Version = $NumericVersion4
 $manifestXml.Save($StagedManifest)

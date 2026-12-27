@@ -99,6 +99,15 @@ public sealed class DslBenchAndCoreTests
     public void TokenCoalescerBatchesRapidTokenBursts()
     {
         TokenStreamCoalescer coalescer = new();
+        Assert.Null(coalescer.DrainBatch());
+
+        // Single-token tick fast path returns exact string reference with zero StringBuilder copy.
+        string single = new('x', 5);
+        coalescer.Enqueue(single);
+        string? drainedSingle = coalescer.DrainBatch();
+        Assert.Same(single, drainedSingle);
+        Assert.Null(coalescer.DrainBatch());
+
         for (int i = 0; i < 300; i++)
         {
             coalescer.Enqueue("tok");
@@ -107,6 +116,37 @@ public sealed class DslBenchAndCoreTests
         Assert.NotNull(batch);
         Assert.Equal(900, batch.Length);
         Assert.Null(coalescer.DrainBatch());
+
+        // Oversized burst (>8 KiB) drains intact and trims internal scratch buffer cleanly.
+        string chunk = new('y', 4096);
+        coalescer.Enqueue(chunk);
+        coalescer.Enqueue(chunk);
+        coalescer.Enqueue(chunk);
+        string? largeBatch = coalescer.DrainBatch();
+        Assert.NotNull(largeBatch);
+        Assert.Equal(12288, largeBatch.Length);
+    }
+
+    [Fact]
+    public void ResolveNodePreservesStaticSubtreeIdentityWithoutCloning()
+    {
+        TelemetrySnapshot tel = TelemetrySnapshot.CreateBaselinePreview();
+        ThemeSheet theme = ThemeAndDslService.ParseThemeToml("id = \"sonic-dark\"\nname = \"Sonic Dark\"", "sonic-dark");
+        Dictionary<string, string> empty = new(StringComparer.OrdinalIgnoreCase);
+
+        UiNodeSpec staticLeaf = new() { Kind = "button", Label = "Run Bench", ActionId = "run_bench" };
+        UiNodeSpec dynamicLeaf = new() { Kind = "metric", Label = "Decode", Text = "{{telemetry.decode_tok_per_sec}} tok/s" };
+        UiNodeSpec staticTree = new() { Kind = "row", Children = [staticLeaf] };
+        UiNodeSpec mixedTree = new() { Kind = "card", Title = "{{theme.name}}", Children = [staticLeaf, dynamicLeaf] };
+
+        UiNodeSpec resolvedStatic = ThemeAndDslService.ResolveNode(staticTree, tel, theme, empty);
+        Assert.Same(staticTree, resolvedStatic);
+
+        UiNodeSpec resolvedMixed = ThemeAndDslService.ResolveNode(mixedTree, tel, theme, empty);
+        Assert.Equal("Sonic Dark", resolvedMixed.Title);
+        Assert.NotNull(resolvedMixed.Children);
+        Assert.Same(staticLeaf, resolvedMixed.Children[0]);
+        Assert.Contains("tok/s", resolvedMixed.Children[1].Text, StringComparison.Ordinal);
     }
 
     [Fact]

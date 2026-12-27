@@ -25,6 +25,7 @@
 
           desktopRuntimeLibs = [
             pkgs.zstd
+            pkgs.sqlite
             pkgs.wayland
             pkgs.libxkbcommon
             pkgs.vulkan-loader
@@ -52,8 +53,13 @@
               pkgs.pkg-config
             ];
 
+            nativeCheckInputs = [
+              pkgs.git
+            ];
+
             buildInputs = [
               pkgs.zstd
+              pkgs.sqlite
             ];
 
             env.ZSTD_SYS_USE_PKG_CONFIG = true;
@@ -100,6 +106,10 @@
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.makeWrapper
+            ];
+
+            nativeCheckInputs = [
+              pkgs.git
             ];
 
             buildInputs = desktopRuntimeLibs;
@@ -202,6 +212,7 @@
               pkgs.rust-analyzer
               pkgs.pkg-config
               pkgs.zstd
+              pkgs.sqlite
               pkgs.bubblewrap
             ] ++ gpuLibs;
 

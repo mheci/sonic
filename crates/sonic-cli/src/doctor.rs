@@ -58,65 +58,79 @@ pub struct DoctorReport {
     pub bottlenecks: Vec<String>,
 }
 
-/// Runs all host, toolchain, LSP, checker, and local runtime probes.
+/// Runs all host, toolchain, LSP, checker, and local runtime probes concurrently.
 /// Always succeeds even when optional tools are absent (required for clean container smoke tests).
 pub async fn collect_doctor_report(workspace_root: &Path) -> DoctorReport {
     let cpu_cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
 
-    let toolchains = vec![
-        probe_tool("git", "--version"),
-        probe_tool("node", "--version"),
-        probe_tool("rustc", "--version"),
-        probe_tool("cargo", "--version"),
-        probe_tool("dotnet", "--version"),
-    ];
+    let host_probes = tokio::task::spawn_blocking(|| {
+        std::thread::scope(|s| {
+            let t_git = s.spawn(|| probe_tool("git", "--version"));
+            let t_node = s.spawn(|| probe_tool("node", "--version"));
+            let t_rustc = s.spawn(|| probe_tool("rustc", "--version"));
+            let t_cargo = s.spawn(|| probe_tool("cargo", "--version"));
+            let t_dotnet = s.spawn(|| probe_tool("dotnet", "--version"));
+            let t_wsl = s.spawn(detect_wsl_names);
+            let t_lsp = s.spawn(|| {
+                let lsp_catalog = ServerCatalog::new();
+                lsp_catalog
+                    .all()
+                    .iter()
+                    .map(|spec| {
+                        let found = spec
+                            .candidate_binaries()
+                            .into_iter()
+                            .find_map(find_binary_in_path);
+                        BinaryPresence {
+                            id: spec.id.to_owned(),
+                            binary: spec.binary.to_owned(),
+                            installed: found.is_some(),
+                            path: found.map(|p| p.display().to_string()),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let t_checkers = s.spawn(|| {
+                let checker_reg = CheckerRegistry::with_builtins();
+                checker_reg
+                    .all()
+                    .into_iter()
+                    .map(|spec| {
+                        let found = find_binary_in_path(&spec.binary).or_else(|| {
+                            spec.fallback_binaries
+                                .iter()
+                                .find_map(|b| find_binary_in_path(b))
+                        });
+                        BinaryPresence {
+                            id: spec.id.clone(),
+                            binary: spec.binary.clone(),
+                            installed: found.is_some(),
+                            path: found.map(|p| p.display().to_string()),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
 
-    let wsl_distros = detect_wsl_names();
-
-    let lsp_catalog = ServerCatalog::new();
-    let lsp_servers: Vec<BinaryPresence> = lsp_catalog
-        .all()
-        .iter()
-        .map(|spec| {
-            let found = spec
-                .candidate_binaries()
+            let toolchains = [t_git, t_node, t_rustc, t_cargo, t_dotnet]
                 .into_iter()
-                .find_map(find_binary_in_path);
-            BinaryPresence {
-                id: spec.id.to_owned(),
-                binary: spec.binary.to_owned(),
-                installed: found.is_some(),
-                path: found.map(|p| p.display().to_string()),
-            }
+                .filter_map(|h| h.join().ok())
+                .collect::<Vec<_>>();
+            let wsl_distros = t_wsl.join().unwrap_or_default();
+            let lsp_servers = t_lsp.join().unwrap_or_default();
+            let checkers = t_checkers.join().unwrap_or_default();
+            (toolchains, wsl_distros, lsp_servers, checkers)
         })
-        .collect();
+    });
+
+    let (host_res, local_runtimes) = tokio::join!(host_probes, probe_local_runtimes());
+    let (toolchains, wsl_distros, lsp_servers, checkers) = host_res.unwrap_or_default();
+
     let lsp_total = lsp_servers.len();
     let lsp_installed = lsp_servers.iter().filter(|s| s.installed).count();
-
-    let checker_reg = CheckerRegistry::with_builtins();
-    let checkers: Vec<BinaryPresence> = checker_reg
-        .all()
-        .into_iter()
-        .map(|spec| {
-            let found = find_binary_in_path(&spec.binary).or_else(|| {
-                spec.fallback_binaries
-                    .iter()
-                    .find_map(|b| find_binary_in_path(b))
-            });
-            BinaryPresence {
-                id: spec.id.clone(),
-                binary: spec.binary.clone(),
-                installed: found.is_some(),
-                path: found.map(|p| p.display().to_string()),
-            }
-        })
-        .collect();
     let checkers_total = checkers.len();
     let checkers_installed = checkers.iter().filter(|c| c.installed).count();
-
-    let local_runtimes = probe_local_runtimes().await;
 
     let mut bottlenecks = Vec::new();
     if !toolchains.iter().any(|t| t.name == "git" && t.installed) {

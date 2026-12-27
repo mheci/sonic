@@ -71,8 +71,7 @@ public sealed class SonicEngineClient
         {
             using HttpResponseMessage resp = await _http.GetAsync(new Uri(_baseUri, "sonic/v1/telemetry"), ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
-            string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            TelemetrySnapshot? snap = JsonSerializer.Deserialize<TelemetrySnapshot>(json);
+            TelemetrySnapshot? snap = await resp.Content.ReadFromJsonAsync<TelemetrySnapshot>(cancellationToken: ct).ConfigureAwait(false);
             return snap is null ? null : snap with { EngineConnected = true };
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
@@ -253,9 +252,9 @@ public sealed class SonicEngineClient
                 string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
                 if (line is null) break;
                 if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-                string data = line[5..].Trim();
-                if (data == "[DONE]") break;
-                if (string.IsNullOrEmpty(data)) continue;
+                ReadOnlyMemory<char> data = line.AsMemory(5).Trim();
+                if (data.IsEmpty) continue;
+                if (data.Span.SequenceEqual("[DONE]")) break;
 
                 try
                 {
