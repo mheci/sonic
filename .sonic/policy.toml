@@ -1,0 +1,70 @@
+# Sonic Project Permission Policy (.sonic/policy.toml)
+schema_version = 1
+name = "sonic-project-policy"
+description = "Project-level permission policy for the Sonic desktop agentic coding harness repository."
+approval_mode = "auto_safe"
+
+[network]
+mode = "allow_list"
+hosts = [
+    "127.0.0.1",
+    "localhost",
+    "crates.io",
+    "api.nuget.org",
+    "github.com",
+]
+
+[limits]
+max_execution_ms = 180000
+max_memory_bytes = 4294967296
+max_output_bytes = 2097152
+max_file_read_bytes = 4194304
+
+[paths]
+allow = [
+    "**/*",
+]
+deny = [
+    "**/.env",
+    "**/.env.*",
+    "**/*.pfx",
+    "**/*.p12",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/.git/config",
+    "**/.git/objects/**",
+    "**/.aws/**",
+    "**/.ssh/**",
+]
+
+[commands]
+safe = [
+    "^(git\\s+(status|diff|log|branch|show|rev-parse|worktree\\s+list)\\b)",
+    "^(cargo\\s+(check|test|clippy|fmt|metadata)\\b)",
+    "^(dotnet\\s+(build|test|format)\\b)",
+    "^(uv\\s+run\\b|ruff\\s+(check|format)\\b)",
+    "^(rg|fd|ls|dir|pwd|echo|cat|type)\\b",
+]
+require_approval = [
+    "^(git\\s+(commit|merge|rebase|cherry-pick|tag)\\b)",
+    "^(cargo\\s+(install|publish)\\b)",
+    "^(dotnet\\s+tool\\s+install\\b)",
+    "^(nix\\s+(flake\\s+update|profile)\\b)",
+]
+deny = [
+    "(?i)\\bgit\\s+push\\b",
+    "(?i)\\bgit\\s+reset\\s+--hard\\b",
+    "(?i)\\bgit\\s+clean\\s+-fd",
+    "(?i)\\brm\\s+-rf\\s+/",
+    "(?i)\\bformat\\s+[a-z]:",
+    "(?i)\\bshutdown\\b",
+]
+
+[guardrails]
+isolate_worktrees = true
+forbid_diagnostic_suppression = true
+require_tests_for_behavior_changes = true
+never_log_secrets = true
+require_explicit_push_approval = true

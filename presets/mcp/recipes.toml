@@ -1,0 +1,178 @@
+# Curated Desktop MCP Server Recipes (presets/mcp/recipes.toml)
+schema_version = 1
+
+[[recipes]]
+id = "filesystem"
+name = "Filesystem (Workspace Scoped)"
+description = "Read, search, and modify files strictly inside the active workspace root."
+category = "workspace"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "${WORKSPACE_ROOT}"]
+enabled_by_default = true
+sandbox_profile = "strict"
+network_mode = "disabled"
+network_allowlist = []
+default_tool_policy = "ask"
+
+[recipes.tool_policies]
+read_file = "always_allow"
+read_multiple_files = "always_allow"
+list_directory = "always_allow"
+search_files = "always_allow"
+get_file_info = "always_allow"
+write_file = "ask"
+edit_file = "ask"
+create_directory = "ask"
+move_file = "ask"
+
+[[recipes]]
+id = "git"
+name = "Git Local Repository"
+description = "Inspect status, diffs, commits, and branches locally without remote network access."
+category = "vcs"
+transport = "stdio"
+command = "uvx"
+args = ["mcp-server-git", "--repository", "${WORKSPACE_ROOT}"]
+enabled_by_default = true
+sandbox_profile = "strict"
+network_mode = "disabled"
+network_allowlist = []
+default_tool_policy = "ask"
+
+[recipes.tool_policies]
+git_status = "always_allow"
+git_diff_unstaged = "always_allow"
+git_diff_staged = "always_allow"
+git_diff = "always_allow"
+git_log = "always_allow"
+git_show = "always_allow"
+git_commit = "ask"
+git_checkout = "ask"
+git_create_branch = "ask"
+git_reset = "deny"
+
+[[recipes]]
+id = "github"
+name = "GitHub Issues & Pull Requests"
+description = "Query issues, pull requests, CI checks, and repository metadata via GitHub API."
+category = "vcs"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+required_env = ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+enabled_by_default = false
+sandbox_profile = "standard"
+network_mode = "allow_list"
+network_allowlist = ["api.github.com"]
+default_tool_policy = "ask"
+
+[recipes.tool_policies]
+get_issue = "always_allow"
+list_issues = "always_allow"
+get_pull_request = "always_allow"
+list_pull_requests = "always_allow"
+search_code = "always_allow"
+create_pull_request = "ask"
+merge_pull_request = "deny"
+push_files = "deny"
+
+[[recipes]]
+id = "playwright"
+name = "Playwright Browser Automation"
+description = "Inspect local dev servers, verify UI states, capture screenshots, and run accessibility audits."
+category = "testing"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest", "--headless"]
+enabled_by_default = false
+sandbox_profile = "standard"
+network_mode = "allow_list"
+network_allowlist = ["127.0.0.1", "localhost"]
+default_tool_policy = "ask"
+
+[recipes.tool_policies]
+browser_snapshot = "always_allow"
+browser_console_messages = "always_allow"
+browser_network_requests = "always_allow"
+browser_take_screenshot = "always_allow"
+browser_navigate = "ask"
+browser_click = "ask"
+browser_type = "ask"
+
+[[recipes]]
+id = "sqlite"
+name = "SQLite Local Database"
+description = "Inspect schemas and query local SQLite databases (such as inbox.db or app fixtures)."
+category = "database"
+transport = "stdio"
+command = "uvx"
+args = ["mcp-server-sqlite", "--db-path", "${SONIC_SQLITE_DB}"]
+enabled_by_default = false
+sandbox_profile = "strict"
+network_mode = "disabled"
+network_allowlist = []
+default_tool_policy = "ask"
+
+[recipes.tool_policies]
+list_tables = "always_allow"
+describe_table = "always_allow"
+read_query = "always_allow"
+write_query = "ask"
+create_table = "ask"
+
+[[recipes]]
+id = "context7"
+name = "Context7 Library Docs"
+description = "Fetch version-accurate up-to-date primary documentation for libraries and SDKs."
+category = "docs"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@upstash/context7-mcp@latest"]
+enabled_by_default = false
+sandbox_profile = "standard"
+network_mode = "allow_list"
+network_allowlist = ["context7.com", "mcp.context7.com"]
+default_tool_policy = "always_allow"
+
+[recipes.tool_policies]
+resolve-library-id = "always_allow"
+get-library-docs = "always_allow"
+
+[[recipes]]
+id = "brave-search"
+name = "Brave Web Search"
+description = "Privacy-respecting web search for primary-source documentation and issue research."
+category = "search"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-brave-search"]
+required_env = ["BRAVE_API_KEY"]
+enabled_by_default = false
+sandbox_profile = "standard"
+network_mode = "allow_list"
+network_allowlist = ["api.search.brave.com"]
+default_tool_policy = "always_allow"
+
+[recipes.tool_policies]
+brave_web_search = "always_allow"
+brave_local_search = "always_allow"
+
+[[recipes]]
+id = "exa-search"
+name = "Exa Semantic Search"
+description = "Semantic code and technical web search over primary documentation and papers."
+category = "search"
+transport = "stdio"
+command = "npx"
+args = ["-y", "exa-mcp-server"]
+required_env = ["EXA_API_KEY"]
+enabled_by_default = false
+sandbox_profile = "standard"
+network_mode = "allow_list"
+network_allowlist = ["api.exa.ai"]
+default_tool_policy = "always_allow"
+
+[recipes.tool_policies]
+web_search_exa = "always_allow"
+get_code_context_exa = "always_allow"
