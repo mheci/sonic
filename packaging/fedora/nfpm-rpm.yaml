@@ -1,0 +1,95 @@
+# Build with: SONIC_VERSION=0.1.0 nfpm package --config packaging/fedora/nfpm-rpm.yaml --packager rpm --target dist/fedora/
+name: sonic
+arch: amd64
+platform: linux
+version: "${SONIC_VERSION}"
+release: "1"
+section: devel
+priority: optional
+maintainer: "Sonic Contributors <maintainers@sonic.dev>"
+description: |
+  Local-first native desktop agentic coding harness.
+  Sonic bundles the sonic CLI, sonic-agentd local daemon, and sonic-linux
+  native GPU-rendered Rune desktop shell with built-in LSP, parallel code
+  checkers, skills.sh interop, and per-session Linux sandboxing.
+vendor: "Sonic Contributors"
+homepage: "https://github.com/mheci/sonic"
+license: "MIT"
+
+depends:
+  - glibc
+  - libgcc
+  - ca-certificates
+
+recommends:
+  - bubblewrap
+  - vulkan-loader
+  - wayland-client
+  - libxkbcommon
+  - libX11
+  - fontconfig
+
+rpm:
+  group: Development/Tools
+  compression: zstd
+
+contents:
+  - src: target/release/sonic
+    dst: /usr/bin/sonic
+    file_info:
+      mode: 0755
+
+  - src: target/release/sonic-agentd
+    dst: /usr/bin/sonic-agentd
+    file_info:
+      mode: 0755
+
+  - src: target/release/sonic-linux
+    dst: /usr/bin/sonic-linux
+    file_info:
+      mode: 0755
+
+  - src: packaging/fedora/sonic.desktop
+    dst: /usr/share/applications/sonic.desktop
+    file_info:
+      mode: 0644
+
+  - src: packaging/debian/sonic.1
+    dst: /usr/share/man/man1/sonic.1
+    file_info:
+      mode: 0644
+
+  - src: LICENSE
+    dst: /usr/share/licenses/sonic/LICENSE
+    file_info:
+      mode: 0644
+
+  - src: packaging/fedora/SELINUX.md
+    dst: /usr/share/doc/sonic/SELINUX.md
+    file_info:
+      mode: 0644
+
+  - src: assets/logo/sonic-mark.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/sonic.svg
+    file_info:
+      mode: 0644
+
+  - src: assets/logo/sonic-48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/sonic.png
+    file_info:
+      mode: 0644
+
+  - src: assets/logo/sonic-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/sonic.png
+    file_info:
+      mode: 0644
+
+  - src: assets/logo/sonic-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/sonic.png
+    file_info:
+      mode: 0644
+
+  - src: assets/logo/sonic-512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/sonic.png
+    file_info:
+      mode: 0644
