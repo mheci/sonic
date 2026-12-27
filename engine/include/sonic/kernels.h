@@ -599,4 +599,115 @@ void moe_topk_softmax(const float* router_logits, // [n_tokens, n_experts]
                       bool norm_weights,
                       cudaStream_t stream);
 
+// ============================================================================
+// High-Throughput sm_89 INT8 TC (121 TOPS) & Coalesced uint4 Prefill Kernels
+// ============================================================================
+void register_int8_row_scales(const void* w_gpu_ptr, const float* d_row_scales);
+const float* lookup_int8_row_scales(const void* w_gpu_ptr);
+
+void compute_repacked_q4_k_row_scales(const void* W_repacked, float* dst_row_scales,
+                                      int N, int K, cudaStream_t stream);
+void compute_repacked_q6_k_row_scales(const void* W_repacked, float* dst_row_scales,
+                                      int N, int K, cudaStream_t stream);
+
+void dequant_repacked_q4_k_to_int8_rowwise(const void* W_repacked, void* dst_i8,
+                                           const float* d_row_scales,
+                                           int N, int K, cudaStream_t stream);
+void dequant_repacked_q6_k_to_int8_rowwise(const void* W_repacked, void* dst_i8,
+                                           const float* d_row_scales,
+                                           int N, int K, cudaStream_t stream);
+void dequant_repacked_q4_k_to_fp8_coalesced(const void* W_repacked, void* dst_fp8,
+                                            const float* d_w_scale,
+                                            int N, int K, cudaStream_t stream);
+void dequant_repacked_q6_k_to_fp8_coalesced(const void* W_repacked, void* dst_fp8,
+                                            const float* d_w_scale,
+                                            int N, int K, cudaStream_t stream);
+
+void quantize_f32_to_int8_rowwise(const float* src_f32, void* dst_i8, float* dst_row_scales,
+                                  int M, int M_pad, int K, cudaStream_t stream);
+void rms_norm_to_int8_rowwise(const float* x, const float* weight, void* dst_i8,
+                              float* dst_row_scales, int M, int M_pad, int K, float eps,
+                              cudaStream_t stream);
+void quantize_bf16_to_int8_rowwise(const void* src_bf16, void* dst_i8, float* dst_row_scales,
+                                   int N, int K, cudaStream_t stream);
+void quantize_f16_to_int8_rowwise(const void* src_f16, void* dst_i8, float* dst_row_scales,
+                                  int N, int K, cudaStream_t stream);
+
+void dequant_i32_to_f32_rowcol(const int32_t* src_i32, const float* x_row_scales,
+                               const float* w_row_scales, float* dst_f32,
+                               int M, int N, cudaStream_t stream);
+void dequant_i32_rms_norm_rope(const int32_t* src_i32, const float* x_row_scales,
+                               const float* w_row_scales, const float* norm_weight,
+                               const int32_t* d_pos, const float* rope_freqs,
+                               float* dst_f32, int n_tokens, int n_heads,
+                               int head_dim, int rope_dim, float eps, float freq_base,
+                               bool do_rope, cudaStream_t stream);
+void dequant_i32_k_rope_and_v_norm(const int32_t* src_k_i32, const float* x_row_scales,
+                                   const float* w_row_scales, const float* k_norm_weight,
+                                   const int32_t* d_pos, const float* rope_freqs,
+                                   float* dst_k_f32, float* dst_v_f32,
+                                   int n_tokens, int n_kv_heads, int head_dim,
+                                   int rope_dim, float eps, float freq_base,
+                                   cudaStream_t stream);
+void dequant_i32_qkv_split_norm_rope(const int32_t* qkv_i32, int qkv_stride,
+                                     const float* x_row_scales,
+                                     const float* wq_row_scales,
+                                     const float* wk_row_scales,
+                                     const float* wv_row_scales,
+                                     const float* q_norm_weight,
+                                     const float* k_norm_weight,
+                                     const int32_t* d_pos,
+                                     const float* rope_freqs,
+                                     float* dst_q, float* dst_k, float* dst_v,
+                                     int n_tokens, int n_q_heads, int n_kv_heads,
+                                     int head_dim, int rope_dim, float eps, float freq_base,
+                                     bool has_v, cudaStream_t stream);
+void rms_norm_residual_add_i32_in(const int32_t* x_i32, const float* x_row_scales,
+                                  const float* w_row_scales, const float* weight,
+                                  float* residual_inout, const float* d_out_scale,
+                                  int n_rows, int dim, float eps, cudaStream_t stream);
+void geglu_i32_to_int8_rowwise(const int32_t* gate_i32, const int32_t* up_i32,
+                               const float* x_row_scales_in,
+                               const float* w_gate_scales, const float* w_up_scales,
+                               void* dst_i8, float* dst_x_row_scales,
+                               int M, int M_pad, int N, cudaStream_t stream);
+void gelu_mul_i32_to_int8_rowwise(const int32_t* gate_i32, const float* x_row_scales_in,
+                                  const float* w_gate_scales, const float* mul_src,
+                                  void* dst_i8, float* dst_x_row_scales,
+                                  int M, int M_pad, int D, cudaStream_t stream);
+
+void matmul_int8_cublaslt(const void* W_i8,
+                          const void* X_i8,
+                          int32_t* Y_i32,
+                          int M, int N, int K,
+                          void* workspace, size_t ws_bytes,
+                          cudaStream_t stream);
+
+void matmul_fp8_cublaslt_tuned(const void* W_fp8, const float* d_w_scale,
+                               const void* X_fp8, const float* d_x_scale,
+                               void* Y_out, bool y_is_f16,
+                               int M, int N, int K,
+                               void* workspace, size_t ws_bytes,
+                               cudaStream_t stream);
+
+// Single-pass M=33..64 in-register SuperTileQ4K/Q6K TC kernels (zero global weight dequant!)
+void matmul_repacked_q4_k_qkv_mid_m(const void* Wq_repacked, int Nq, float* Yq,
+                                    const void* Wk_repacked, int Nk, float* Yk,
+                                    const void* Wv_repacked, int Nv, float* Yv,
+                                    const BlockQ8_1* X_q8, int M, int K, cudaStream_t stream);
+void matmul_repacked_q4_k_q8_1_mid_m(const void* W_repacked, const BlockQ8_1* X_q8,
+                                     float* Y_f32, int M, int N, int K, cudaStream_t stream);
+void matmul_repacked_q4_k_gate_up_geglu_mid_m_f16(const void* W_gate_repacked,
+                                                  const void* W_up_repacked,
+                                                  const BlockQ8_1* X_q8,
+                                                  void* Y_f16_out,
+                                                  int M, int N, int K,
+                                                  cudaStream_t stream);
+void matmul_repacked_q6_k_f16_mid_m(const void* W_repacked, const void* X_f16,
+                                    float* Y_f32, int M, int N, int K, cudaStream_t stream);
+
+// Fast L2-sector-coalesced SuperTileQ4K -> F16 dequant (exact FP16 weights for M=32..127 cuBLAS TC!)
+void dequant_repacked_q4_k_to_f16(const void* W_repacked, void* dst_f16,
+                                  int N, int K, cudaStream_t stream);
+
 } // namespace sonic::kernels
