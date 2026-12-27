@@ -37,6 +37,17 @@ pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
     let trailing_inset = chrome.trailing;
 
     let left_rail = if s.sidebar_open {
+        let mut threads_sig: u64 = 0;
+        for thr in &s.inbox.threads {
+            threads_sig = threads_sig.wrapping_mul(31).wrapping_add(
+                (thr.title.len() as u64)
+                    ^ ((thr.pinned as u64) << 1)
+                    ^ ((thr.starred as u64) << 2)
+                    ^ ((thr.unread as u64) << 3)
+                    ^ ((thr.status as u64) << 4)
+                    ^ (thr.tokens_used << 8),
+            );
+        }
         let sidebar_ver = (
             (
                 s.theme_mode,
@@ -51,14 +62,26 @@ pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
             (
                 s.inbox.selected_id.as_str(),
                 s.inbox.filter,
+                s.inbox.sort,
+                s.inbox.group_by_project,
                 s.inbox.settled_expanded,
+                s.inbox.snoozed_expanded,
+                s.inbox.bulk_mode,
+                s.inbox.active_project.as_str(),
+            ),
+            (
                 s.inbox.search_query.as_str(),
                 s.search_input.text.as_str(),
                 s.inbox.threads.len(),
-                s.speed_mode,
-                s.config.projects.len(),
+                threads_sig,
+                s.thread_menu_id.as_deref(),
+                s.renaming_thread_id.as_deref(),
+                s.rename_input.text.as_str(),
+                s.inbox.deleted_undo.is_some(),
             ),
             (
+                s.speed_mode,
+                s.config.projects.len(),
                 s.model_loaded,
                 s.active_model_idx,
                 s.available_models.len(),
@@ -109,6 +132,11 @@ pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
         root = root.child(render_model_picker_popover(s, t));
     }
 
+    // Anchored floating Context Window breakdown & Compact popover
+    if s.context_popover_open {
+        root = root.child(render_context_popover_overlay(s, t));
+    }
+
     // Centered floating Ctrl+K Command Palette modal over dim scrim
     if s.palette_open {
         root = root.child(render_command_palette_modal(s, t));
@@ -157,6 +185,8 @@ fn render_center_stage(
                 s.harness.open_diagnostic_count(),
                 s.harness.terminal_lines.len(),
                 s.terminal_input.text.as_str(),
+                s.git_commit_input.text.as_str(),
+                s.harness.skills.len(),
                 s.runtime.decode_tok_per_sec.to_bits(),
                 s.config.engine.kv_quant,
                 s.harness.audit_log.entries().len(),
@@ -261,7 +291,29 @@ fn render_top_breadcrumb_header(
                         .child(text(proj).font(t.text_sm()).color(t.text_muted).nowrap()),
                 )
                 .child(text("/").font(t.text_sm()).color(t.text_faint).nowrap())
-                .child(text(title).font(t.text_sm_bold()).color(t.text).truncate());
+                .child(
+                    row()
+                        .key("hdr-thread-title-btn")
+                        .role("button")
+                        .label("Click to rename session")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .no_window_drag()
+                        .min_w(0.0)
+                        .shrink()
+                        .px(5.0)
+                        .py(3.0)
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .on_press(|app: &mut SonicLinuxApp, tx: &mut Tx| {
+                            if !app.home_landing {
+                                let sel = app.inbox.selected_id.clone();
+                                app.start_rename_thread(&sel);
+                                tx.focus_when_shown("thread-inline-rename-input", false);
+                            }
+                        })
+                        .child(text(title).font(t.text_sm_bold()).color(t.text).truncate()),
+                );
         }
         other => {
             left = left
@@ -999,14 +1051,17 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
 
 /// Centered floating `Ctrl+K` Command Palette modal over dim scrim.
 fn render_command_palette_modal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let items = s.inbox.palette_items(&s.palette_input.text);
+    let items = s
+        .inbox
+        .palette_items_with_skills(&s.palette_input.text, &s.harness.skills);
     let mut list = col().w_full().gap(2.0);
 
-    for (idx, item) in items.iter().take(9).enumerate() {
+    for (idx, item) in items.iter().take(12).enumerate() {
         let item_id = item.id.clone();
         let highlighted = idx == 0;
         let item_icon = match item.category.as_str() {
-            "Thread" => &icons::WORKSPACE,
+            "Session" | "Thread" => &icons::WORKSPACE,
+            "Skill" => &icons::POST_SKILL,
             "View" => &icons::SPLIT,
             _ => &icons::TERMINAL,
         };
@@ -1156,4 +1211,153 @@ fn render_command_palette_modal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .pt(88.0)
         .on_press(|app: &mut SonicLinuxApp| app.palette_open = false)
         .child(row().w_full().center().child(dialog))
+}
+
+/// Anchored T3 Code / Codex Context Window Breakdown & Compaction Popover.
+fn render_context_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let budget_k = u64::from(s.config.engine.context_window_k).max(4);
+    let budget_tokens = budget_k * 1024;
+    let history_tokens = if s.home_landing {
+        0
+    } else {
+        s.inbox.selected().map(|thr| thr.tokens_used).unwrap_or(0)
+    };
+    let live_tokens = if s.live_gen.active {
+        s.live_gen.tokens_generated
+    } else {
+        0
+    };
+    let pinned_skill_tokens: u64 = s
+        .harness
+        .skills
+        .iter()
+        .filter(|sk| sk.enabled && sk.pinned)
+        .map(|sk| sk.token_estimate as u64)
+        .sum();
+    let attached_tokens = (s.context_pills.len() as u64) * 350;
+    let used = history_tokens
+        .saturating_add(live_tokens)
+        .saturating_add(pinned_skill_tokens)
+        .saturating_add(attached_tokens);
+    let free = budget_tokens.saturating_sub(used);
+    let ratio = (used as f32 / budget_tokens as f32).clamp(0.0, 1.0);
+    let pct = (ratio * 100.0).round() as u32;
+    let tone = if pct >= 90 {
+        Tone::Danger
+    } else if pct >= 70 {
+        Tone::Warning
+    } else {
+        Tone::Accent
+    };
+
+    let mut size_row = row().w_full().gap(4.0).center_y();
+    for size_k in [32u32, 64, 128, 256] {
+        let active = s.config.engine.context_window_k == size_k;
+        size_row = size_row.child(pill_button(
+            t,
+            format!("ctx-win-{size_k}k"),
+            format!("{size_k}k"),
+            active,
+            false,
+            move |app: &mut SonicLinuxApp| {
+                app.config.engine.context_window_k = size_k;
+            },
+        ));
+    }
+
+    let card = apply_floating_elevation(
+        t,
+        col()
+            .key("context-window-popover")
+            .w(340.0)
+            .padding(12.0)
+            .gap(10.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(t.composer_bg)
+            .border(t.hairline_width, t.border_strong)
+            .on_press(|_app: &mut SonicLinuxApp| {})
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(text("Context window").font(t.text_sm_bold()).color(t.text))
+                    .child(micro_badge(t, format!("{pct}% used"), tone)),
+            )
+            .child(crate::theme::progress_meter(t, ratio, tone))
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(crate::theme::kv_pair(
+                        t,
+                        "Conversation history",
+                        &format!("{history_tokens} tok"),
+                        Tone::Neutral,
+                    ))
+                    .child(crate::theme::kv_pair(
+                        t,
+                        "Pinned skills",
+                        &format!("{pinned_skill_tokens} tok"),
+                        Tone::Accent,
+                    ))
+                    .child(crate::theme::kv_pair(
+                        t,
+                        "Attached files",
+                        &format!("{} file(s) (~{attached_tokens} tok)", s.context_pills.len()),
+                        Tone::Info,
+                    ))
+                    .child(crate::theme::kv_pair(
+                        t,
+                        "Remaining free",
+                        &format!("{free} / {budget_tokens} tok"),
+                        tone,
+                    )),
+            )
+            .child(hairline_h(t))
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(text("Window budget").font(t.text_2xs()).color(t.text_faint))
+                    .child(size_row),
+            )
+            .child(hairline_h(t))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(pill_button(
+                        t,
+                        "ctx-compact-btn",
+                        "Compact context",
+                        false,
+                        true,
+                        |app: &mut SonicLinuxApp| app.compact_active_context(),
+                    ))
+                    .child(pill_button(
+                        t,
+                        "ctx-open-settings-btn",
+                        "Engine settings",
+                        false,
+                        false,
+                        |app: &mut SonicLinuxApp| {
+                            app.context_popover_open = false;
+                            app.settings_section = SettingsSection::LocalLlm;
+                            app.set_center_view(CenterView::Settings);
+                        },
+                    )),
+            ),
+    )
+    .anchored("composer-context-pill", Side::Top, Align::End, 8.0);
+
+    col()
+        .key("context-popover-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|app: &mut SonicLinuxApp| app.context_popover_open = false)
+        .child(card)
 }

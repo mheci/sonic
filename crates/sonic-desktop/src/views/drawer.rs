@@ -6,7 +6,9 @@
 //! - Section 3: Segmented Inspector Tabs (`Swarm / Lineage`, `Diff`, `PTY`, `Diag`, `Skills`,
 //!   `Sandbox`) — defaults to the signature T3 Code `"Lineage · N running"` subagent monitor!
 
-use rune::{Align, Color, Cursor, El, Icon, ScrollSpec, col, edit_access, row, text, text_input};
+use rune::{
+    Align, Color, Cursor, El, Icon, ScrollSpec, Tx, col, edit_access, row, text, text_input,
+};
 use sonic_agent::DiffLineKind;
 
 use crate::config::SettingsSection;
@@ -50,21 +52,44 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         })
         .unwrap_or((0, 0));
 
-    // Section 1: Workspace / Directory & Per-Thread Folder/Network Controls
+    // Section 1: Workspace / Directory, Open in Explorer, Sandbox & Worktree controls
+    let ws_open_path = s.workspace_root.clone();
     let workspace_section = col()
         .w_full()
         .py(6.0)
-        .child(card_action_row(
-            t,
-            "card-project-dir",
-            &icons::MONITOR,
-            active_proj,
-            Some(svg_icon(&icons::FOLDER, 13.5, t.text_muted)),
-            |app: &mut SonicLinuxApp| {
-                app.settings_section = SettingsSection::Projects;
-                app.set_center_view(CenterView::Settings);
-            },
-        ))
+        .child(
+            row()
+                .key("card-project-dir")
+                .role("button")
+                .label("Open workspace folder in file manager")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(9.0)
+                .justify_between()
+                .center_y()
+                .hover(t.hover)
+                .on_press(move |_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let _ = tx.open_path(&ws_open_path);
+                })
+                .child(
+                    row()
+                        .gap(9.0)
+                        .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(svg_icon(&icons::MONITOR, 14.0, t.text_muted))
+                        .child(
+                            text(active_proj.to_owned())
+                                .font(t.text_sm())
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(svg_icon(&icons::FOLDER, 13.5, t.text_muted)),
+        )
         .child(card_action_row(
             t,
             "card-sandbox-cycle",
@@ -81,7 +106,10 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             &icons::OUTLINE_WORKTREE,
             "Setup Worktree",
             Some(svg_icon(&icons::CHEVRON_DOWN, 12.0, t.text_faint)),
-            |app: &mut SonicLinuxApp| app.set_center_view(CenterView::Worktrees),
+            |app: &mut SonicLinuxApp| {
+                app.refresh_git();
+                app.set_center_view(CenterView::Worktrees);
+            },
         ));
 
     // Section 2: Git Branch, Local Engine & Changes (`+N -M`)
@@ -396,7 +424,51 @@ fn render_lineage_section(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 }
 
 fn render_drawer_diff(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let mut out = col().w_full().gap(8.0);
+    let mut out = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .fill(t.composer_bg)
+                    .border(t.hairline_width, t.border_strong)
+                    .child(
+                        text_input(&s.git_commit_input, t.text_xs())
+                            .key("drawer-git-commit-input")
+                            .label("Git commit message")
+                            .w_full()
+                            .fill(Color::TRANSPARENT)
+                            .color(t.text)
+                            .placeholder("Commit message...", t.text_faint)
+                            .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                &mut app.git_commit_input
+                            }))
+                            .on_submit(|app: &mut SonicLinuxApp, _tx| app.commit_git_changes()),
+                    ),
+            )
+            .child(pill_button(
+                t,
+                "drawer-git-commit-btn",
+                "Commit",
+                false,
+                true,
+                |app: &mut SonicLinuxApp| app.commit_git_changes(),
+            ))
+            .child(pill_button(
+                t,
+                "drawer-git-refresh-btn",
+                "Sync",
+                false,
+                false,
+                |app: &mut SonicLinuxApp| app.refresh_git(),
+            )),
+    );
     if let Some(wt) = s.harness.worktrees.get(s.harness.selected_worktree_idx) {
         let split_rows = wt.split_rows_for(0);
         let file_path = wt
@@ -530,32 +602,71 @@ fn render_drawer_terminal(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         lines = lines.child(text(line.clone()).font(t.mono_xs()).color(col_fg).wrap());
     }
 
-    col().w_full().gap(8.0).child(lines).child(
-        row()
-            .w_full()
-            .px(9.0)
-            .py(7.0)
-            .gap(7.0)
-            .radius(8.0)
-            .continuous_corners()
-            .fill(t.composer_bg)
-            .border(t.hairline_width, t.border_strong)
-            .center_y()
-            .child(text("$").font(t.mono_xs_bold()).color(t.accent).nowrap())
-            .child(
-                text_input(&s.terminal_input, t.mono_xs())
-                    .key("drawer-pty-input")
-                    .label("Run command in sandbox")
-                    .grow(1.0)
-                    .fill(Color::TRANSPARENT)
-                    .color(t.text)
-                    .placeholder("Run command inside sandbox...", t.text_faint)
-                    .on_edit(edit_access(|app: &mut SonicLinuxApp| {
-                        &mut app.terminal_input
-                    }))
-                    .on_submit(|app: &mut SonicLinuxApp, _tx| app.submit_terminal_command()),
-            ),
-    )
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .flex_wrap()
+                .center_y()
+                .child(pill_button(
+                    t,
+                    "pty-preset-git",
+                    "git status",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| {
+                        app.run_terminal_command_str("git status --short".to_owned());
+                    },
+                ))
+                .child(pill_button(
+                    t,
+                    "pty-preset-skills",
+                    "npx skills list",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| {
+                        app.run_npx_skills_args(vec!["list".to_owned()]);
+                    },
+                ))
+                .child(pill_button(
+                    t,
+                    "pty-preset-clear",
+                    "Clear",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.harness.terminal_lines.clear(),
+                )),
+        )
+        .child(lines)
+        .child(
+            row()
+                .w_full()
+                .px(9.0)
+                .py(7.0)
+                .gap(7.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(t.composer_bg)
+                .border(t.hairline_width, t.border_strong)
+                .center_y()
+                .child(text("$").font(t.mono_xs_bold()).color(t.accent).nowrap())
+                .child(
+                    text_input(&s.terminal_input, t.mono_xs())
+                        .key("drawer-pty-input")
+                        .label("Run command in sandbox")
+                        .grow(1.0)
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text)
+                        .placeholder("Run command inside sandbox...", t.text_faint)
+                        .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                            &mut app.terminal_input
+                        }))
+                        .on_submit(|app: &mut SonicLinuxApp, _tx| app.submit_terminal_command()),
+                ),
+        )
 }
 
 fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
@@ -574,17 +685,34 @@ fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .font(t.text_xs_bold())
                 .color(t.text),
             )
-            .child(pill_button(
-                t,
-                "drawer-fix-all",
-                format!("Fix All ({open})"),
-                false,
-                open > 0,
-                |app: &mut SonicLinuxApp| {
-                    let n = app.harness.fix_all_diagnostics();
-                    app.last_notice = Some(format!("Fixed {n} diagnostics"));
-                },
-            )),
+            .child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(pill_button(
+                        t,
+                        "drawer-run-checks",
+                        if s.checks_running {
+                            "Running..."
+                        } else {
+                            "Run checks"
+                        },
+                        false,
+                        false,
+                        |app: &mut SonicLinuxApp| app.run_workspace_checks(),
+                    ))
+                    .child(pill_button(
+                        t,
+                        "drawer-fix-all",
+                        format!("Fix ({open})"),
+                        false,
+                        open > 0,
+                        |app: &mut SonicLinuxApp| {
+                            let n = app.harness.fix_all_diagnostics();
+                            app.last_notice = Some(format!("Fixed {n} diagnostics"));
+                        },
+                    )),
+            ),
     );
 
     for d in &s.harness.diagnostics {
@@ -630,14 +758,49 @@ fn render_drawer_diagnostics(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 }
 
 fn render_drawer_skills(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let mut out = col().w_full().gap(6.0);
-    for (idx, sk) in s.harness.skills.iter().enumerate() {
+    let mut out = col().w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(
+                text(format!(
+                    "{} skills (~/.agents + repo)",
+                    s.harness.skills.len()
+                ))
+                .font(t.text_2xs())
+                .color(t.text_faint),
+            )
+            .child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(pill_button(
+                        t,
+                        "drawer-skills-sync",
+                        "Sync",
+                        false,
+                        false,
+                        |app: &mut SonicLinuxApp| app.rescan_skills(),
+                    ))
+                    .child(pill_button(
+                        t,
+                        "drawer-skills-open-all",
+                        "Manage",
+                        false,
+                        false,
+                        |app: &mut SonicLinuxApp| app.set_center_view(CenterView::Skills),
+                    )),
+            ),
+    );
+    for (idx, sk) in s.harness.skills.iter().enumerate().take(24) {
+        let sk_id = sk.id.clone();
         out = out.child(
             row()
                 .w_full()
                 .px(8.0)
                 .py(7.0)
-                .gap(8.0)
+                .gap(6.0)
                 .radius(8.0)
                 .fill(t.code_bg)
                 .border(t.hairline_width, t.border_subtle)
@@ -650,15 +813,16 @@ fn render_drawer_skills(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .gap(2.0)
                         .child(
                             row()
-                                .gap(6.0)
+                                .gap(5.0)
                                 .center_y()
                                 .child(status_dot(t, sk.trust.tone(), 5.5))
                                 .child(
-                                    text(sk.name.clone())
-                                        .font(t.text_xs_bold())
+                                    text(format!("/{}", sk.id))
+                                        .font(t.mono_xs_bold())
                                         .color(t.text)
                                         .truncate(),
-                                ),
+                                )
+                                .child(micro_badge(t, sk.origin_badge.clone(), Tone::Neutral)),
                         )
                         .child(
                             text(sk.description.clone())
@@ -667,14 +831,28 @@ fn render_drawer_skills(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                 .truncate(),
                         ),
                 )
-                .child(pill_button(
-                    t,
-                    format!("drawer-skill-tog-{idx}"),
-                    if sk.enabled { "On" } else { "Off" },
-                    sk.enabled,
-                    false,
-                    move |app: &mut SonicLinuxApp| app.harness.toggle_skill(idx),
-                )),
+                .child(
+                    row()
+                        .gap(3.0)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            format!("drawer-skill-use-{idx}"),
+                            "/",
+                            false,
+                            false,
+                            move |app: &mut SonicLinuxApp| app.invoke_skill_in_composer(&sk_id),
+                        ))
+                        .child(pill_button(
+                            t,
+                            format!("drawer-skill-tog-{idx}"),
+                            if sk.enabled { "On" } else { "Off" },
+                            sk.enabled,
+                            false,
+                            move |app: &mut SonicLinuxApp| app.harness.toggle_skill(idx),
+                        )),
+                ),
         );
     }
     out

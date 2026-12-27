@@ -38,19 +38,27 @@ fn on_poll(s: &mut SonicLinuxApp, _secs: f64, _tx: &mut Tx) -> bool {
     s.on_poll()
 }
 
-fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
             if s.palette_open
                 || s.capabilities_popover_open
                 || s.model_picker_open
+                || s.context_popover_open
+                || s.thread_menu_id.is_some()
+                || s.renaming_thread_id.is_some()
                 || s.search_bar_open
                 || s.onboarding.open
+                || s.active_composer_completions().is_some()
             {
                 s.palette_open = false;
                 s.capabilities_popover_open = false;
                 s.model_picker_open = false;
+                s.context_popover_open = false;
+                s.thread_menu_id = None;
+                s.renaming_thread_id = None;
                 s.search_bar_open = false;
+                s.completion_dismissed = true;
                 if s.onboarding.open {
                     s.skip_onboarding();
                 }
@@ -58,7 +66,24 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             }
             false
         }
-        Key::Text(ch) => s.handle_key_shortcut(ch, ev.mods.ctrl, ev.mods.shift),
+        Key::Up if s.active_composer_completions().is_some() => s.step_composer_completion(-1),
+        Key::Down if s.active_composer_completions().is_some() => s.step_composer_completion(1),
+        Key::Tab if s.active_composer_completions().is_some() => {
+            let idx = s.completion_selected_idx;
+            s.accept_composer_completion(idx)
+        }
+        Key::Text(ch) => {
+            if ev.mods.ctrl && ch.eq_ignore_ascii_case("f") {
+                s.search_bar_open = true;
+                tx.focus_when_shown("sidebar-inline-search", false);
+                return true;
+            }
+            let handled = s.handle_key_shortcut(ch, ev.mods.ctrl, ev.mods.shift);
+            if handled && !ev.mods.ctrl && ch == "/" {
+                tx.focus_when_shown("sidebar-inline-search", false);
+            }
+            handled
+        }
         _ => false,
     }
 }
@@ -309,6 +334,21 @@ fn scene_engine_loading(app: &mut SonicLinuxApp) {
     };
 }
 
+fn scene_skills_manager(app: &mut SonicLinuxApp) {
+    app.rescan_skills();
+    app.set_center_view(CenterView::Skills);
+}
+
+fn scene_slash_autocomplete(app: &mut SonicLinuxApp) {
+    app.rescan_skills();
+    app.select_thread("thr-desktop-shell");
+    app.composer.text = "/".to_owned();
+    app.composer.focus = 1;
+    app.composer.anchor = 1;
+    app.completion_dismissed = false;
+    app.thread_menu_id = Some("thr-desktop-shell".to_owned());
+}
+
 type SceneInit = fn(&mut SonicLinuxApp);
 
 const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
@@ -328,6 +368,8 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("onboarding-download", scene_onboarding_download),
     ("long-model-home", scene_long_model_home),
     ("engine-loading", scene_engine_loading),
+    ("skills", scene_skills_manager),
+    ("slash-autocomplete", scene_slash_autocomplete),
 ];
 
 /// Launches the interactive GPU-rendered Sonic Desktop GUI window.
@@ -1046,11 +1088,14 @@ mod tests {
     fn diagnose_enterprise_gui_contract() {
         let app = SonicLinuxApp::new_live();
 
-        // 1. Live startup must have ZERO fake placeholder threads, fake running swarm jobs,
+        // 1. Live startup must have ZERO fake hardcoded placeholder threads, fake running swarm jobs,
         //    fake diagnostics, or fake VRAM/throughput numbers while sonic-server is offline.
         assert!(
-            app.inbox.threads.is_empty(),
-            "live startup had placeholder inbox threads"
+            !app.inbox
+                .threads
+                .iter()
+                .any(|t| matches!(t.id.as_str(), "thr-desktop-shell" | "thr-seccomp-audit")),
+            "live startup had hardcoded placeholder inbox threads"
         );
         if !app.runtime.server_online {
             assert_eq!(
@@ -1079,15 +1124,18 @@ mod tests {
             0,
             "live startup had fake placeholder diagnostics"
         );
-        let fake_dirty: usize = app.harness.worktrees.iter().map(|w| w.dirty_files).sum();
-        assert_eq!(
-            fake_dirty, 0,
-            "live startup had {fake_dirty} fake dirty files across placeholder worktrees"
+        assert!(
+            !app.harness.worktrees.iter().any(
+                |w| w.path == ".worktrees/sonic-desktop" || w.path == ".worktrees/core-sandbox"
+            ),
+            "live startup had fake placeholder worktrees"
         );
 
         // 2. Sending a prompt when a model is configured but sonic-server is offline must present
         //    an interactive inline Engine/Load card (NOT a passive dead-end text message).
         let mut live = SonicLinuxApp::new_live();
+        live.live_session_persistence = false;
+        live.inbox = InboxState::empty(&live.workspace_root, Utc::now());
         live.onboarding.open = false;
         live.config
             .local_models
@@ -1120,6 +1168,7 @@ mod tests {
         // 3. Multi-viewport layout bounds audit (1080x680, 1440x900, 1920x1080)
         for (w, h) in [(1080.0, 680.0), (1440.0, 900.0), (1920.0, 1080.0)] {
             let mut app_vp = SonicLinuxApp::new_live();
+            app_vp.live_session_persistence = false;
             app_vp.onboarding.open = false;
             let mut vp_rt = Runtime::new(app_vp, workbench_view, (w, h), Env::new(true, 1.0));
             vp_rt.frame(0.0);
@@ -1132,5 +1181,141 @@ mod tests {
                 "composer overflow at {w}x{h}: send={send:?} dock={dock:?}"
             );
         }
+    }
+
+    #[test]
+    fn qa_t3_inbox_controls_live_search_composer_autocomplete_and_agents_skills() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+
+        // 1. Live full-text search finds matches inside timeline message bodies, not just titles
+        let (p, a, sn, st) = app.inbox.visible_buckets_with_query("tamper-evident");
+        assert_eq!(p.len() + a.len() + sn.len() + st.len(), 1);
+        assert_eq!(a[0].id, "thr-seccomp-audit");
+
+        // 2. Thread rename, delete + undo, fork-at-message, bookmark, compact, and Markdown export
+        app.start_rename_thread("thr-desktop-shell");
+        app.rename_input.text = "Renamed Enterprise Shell".to_owned();
+        app.commit_rename_thread();
+        assert_eq!(
+            app.inbox.selected().expect("selected").title,
+            "Renamed Enterprise Shell"
+        );
+
+        let before_len = app.inbox.threads.len();
+        app.delete_thread_with_undo("thr-nix-flake");
+        assert_eq!(app.inbox.threads.len(), before_len - 1);
+        assert!(app.inbox.deleted_undo.is_some());
+        app.undo_delete_thread();
+        assert_eq!(app.inbox.threads.len(), before_len);
+
+        app.select_thread("thr-desktop-shell");
+        app.toggle_bookmark_entry("tl-6");
+        assert!(
+            app.inbox
+                .selected()
+                .expect("sel")
+                .bookmarked_entries
+                .contains(&"tl-6".to_owned())
+        );
+
+        let md = app
+            .inbox
+            .export_thread_markdown("thr-desktop-shell")
+            .expect("export md");
+        assert!(md.contains("Renamed Enterprise Shell"));
+        assert!(md.contains("134.2 tok/s"));
+
+        app.fork_from_message("tl-2");
+        assert_eq!(app.inbox.selected().expect("forked").timeline.len(), 2);
+
+        app.select_thread("thr-desktop-shell");
+        let saved_tokens = app.inbox.compact_thread_context("thr-desktop-shell");
+        assert!(saved_tokens.is_some());
+
+        // Session JSON persistence roundtrip
+        let tmp_sessions = std::env::temp_dir().join("sonic_qa_sessions_roundtrip.json");
+        app.inbox
+            .save_to_disk(&tmp_sessions)
+            .expect("save sessions");
+        let reloaded = InboxState::load_or_empty(&tmp_sessions, &app.workspace_root, Utc::now());
+        assert_eq!(reloaded.threads.len(), app.inbox.threads.len());
+        let _ = std::fs::remove_file(&tmp_sessions);
+
+        // 3. Composer `/`, `@`, `$` autocomplete + Tab acceptance
+        app.composer.text = "/".to_owned();
+        let (kind, slash_items) = app
+            .active_composer_completions()
+            .expect("slash completions");
+        assert_eq!(kind, crate::state::ComposerTriggerKind::Slash);
+        assert!(!slash_items.is_empty());
+        assert!(app.step_composer_completion(1));
+        assert!(app.accept_composer_completion(0));
+        assert!(app.composer.text.starts_with('/'));
+
+        app.composer.text = "@Cargo".to_owned();
+        if let Some((fkind, fitems)) = app.active_composer_completions() {
+            assert_eq!(fkind, crate::state::ComposerTriggerKind::File);
+            assert!(!fitems.is_empty());
+            app.accept_composer_completion(0);
+            assert!(!app.context_pills.is_empty());
+        }
+
+        app.composer.text = "$coder".to_owned();
+        let (akind, aitems) = app
+            .active_composer_completions()
+            .expect("agent completions");
+        assert_eq!(akind, crate::state::ComposerTriggerKind::AgentOrMacro);
+        assert!(aitems.iter().any(|i| i.title == "$coder"));
+
+        // 4. Smart skill discovery from temp ~/.agents/skills + explicit `/skill` + auto-recognition
+        let tmp_root = std::env::temp_dir().join("sonic_qa_skills_discovery");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let skill_dir = tmp_root.join(".agents").join("skills").join("perf-tuner");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: perf-tuner\ndescription: \"Optimize flamegraph bottlenecks and warp occupancy in CUDA kernels\"\ntriggers: [flamegraph, occupancy]\n---\n# Perf Tuner\nProfile before optimizing.\n",
+        )
+        .expect("write skill");
+
+        let mut mgr =
+            sonic_agent::SkillManager::with_full_interop_roots(&tmp_root, Some(&tmp_root), None);
+        let found = mgr.discover().expect("discover skills");
+        assert!(found >= 1);
+        assert!(mgr.get("perf-tuner").is_some());
+
+        // Explicit `/` invocation
+        let (invoked, rest) = mgr
+            .parse_slash_skill_invocation("/perf-tuner check my kernel")
+            .expect("slash parse");
+        assert_eq!(invoked.id, "perf-tuner");
+        assert_eq!(rest, "check my kernel");
+
+        // Smart auto-recognition from description & triggers without `/`
+        let smart = mgr.match_skills_scored(
+            "help me optimize flamegraph bottlenecks and warp occupancy",
+            3,
+        );
+        assert!(
+            smart
+                .iter()
+                .any(|m| m.id == "perf-tuner" && !m.explicit_slash),
+            "expected smart match for perf-tuner, got {smart:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        // 5. Render full UI with Thread Menu, Slash Autocomplete, and Context Popover open
+        app.select_thread("thr-desktop-shell");
+        app.thread_menu_id = Some("thr-desktop-shell".to_owned());
+        app.composer.text = "/".to_owned();
+        app.context_popover_open = true;
+        let mut rt = Runtime::new(app, workbench_view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.presented("thread-action-menu-thr-desktop-shell")
+                .is_some()
+        );
+        assert!(rt.presented("composer-autocomplete-popover").is_some());
+        assert!(rt.presented("context-window-popover").is_some());
     }
 }

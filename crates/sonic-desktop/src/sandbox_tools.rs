@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sonic_protocol::{ChatMessage, ChatRole, MessageContent};
 
+use crate::harness::{ActivatedSkill, discover_real_skills};
 use crate::inbox::{ThreadNetworkPolicy, ThreadSandboxPolicy, TimelineEntry, TimelineEntryKind};
 
 const PACKAGE_REGISTRY_HOSTS: [&str; 12] = [
@@ -48,6 +49,17 @@ pub struct ToolExecutionOutcome {
     pub duration_ms: u64,
 }
 
+/// Extra turn context injected into the system prompt (activated skills, catalog index,
+/// attached file snippets, and active mode).
+#[derive(Debug, Clone, Default)]
+pub struct TurnPromptContext {
+    pub activated_skills: Vec<ActivatedSkill>,
+    pub available_skill_index: Vec<(String, String)>,
+    pub attached_files: Vec<(String, String)>,
+    pub mode_label: String,
+    pub subagent_focus: Option<String>,
+}
+
 /// Builds the full multi-turn `Vec<ChatMessage>` for `sonic-server` from the thread's timeline
 /// plus a concise system prompt describing the thread's live sandbox rules and available tools.
 #[must_use]
@@ -56,13 +68,63 @@ pub fn build_thread_chat_messages(
     policy: &ThreadSandboxPolicy,
     workspace_root: &Path,
 ) -> Vec<ChatMessage> {
+    build_thread_chat_messages_with_context(
+        timeline,
+        policy,
+        workspace_root,
+        &TurnPromptContext::default(),
+    )
+}
+
+/// Builds multi-turn `Vec<ChatMessage>` including active `SKILL.md` instructions, skill catalog,
+/// attached files, and subagent role context.
+#[must_use]
+pub fn build_thread_chat_messages_with_context(
+    timeline: &[TimelineEntry],
+    policy: &ThreadSandboxPolicy,
+    workspace_root: &Path,
+    ctx: &TurnPromptContext,
+) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
+    let mut sys = build_system_prompt(policy, workspace_root);
+
+    if !ctx.mode_label.is_empty() {
+        sys.push_str(&format!("\n\nActive session mode: {}", ctx.mode_label));
+    }
+    if let Some(ref role) = ctx.subagent_focus {
+        sys.push_str(&format!("\nActive specialist focus: {role}"));
+    }
+
+    if !ctx.activated_skills.is_empty() {
+        sys.push_str("\n\n# Activated Skills (FOLLOW THESE INSTRUCTIONS STRICTLY)\n");
+        for sk in &ctx.activated_skills {
+            let clipped: String = sk.instructions.chars().take(6000).collect();
+            sys.push_str(&format!(
+                "\n## Skill `/{}` ({} · {})\nSource: {}\n{}\n",
+                sk.id, sk.origin_badge, sk.reason, sk.source_path, clipped
+            ));
+        }
+    }
+
+    if !ctx.available_skill_index.is_empty() {
+        sys.push_str("\n\n# Additional Installed Skills (call `use_skill` tool if one fits the user's request)\n");
+        for (id, desc) in ctx.available_skill_index.iter().take(48) {
+            let short_desc: String = desc.chars().take(120).collect();
+            sys.push_str(&format!("- `/{id}`: {short_desc}\n"));
+        }
+    }
+
+    if !ctx.attached_files.is_empty() {
+        sys.push_str("\n\n# User-Attached Files\n");
+        for (path, snippet) in &ctx.attached_files {
+            let clipped: String = snippet.chars().take(4000).collect();
+            sys.push_str(&format!("\n### {path}\n```\n{clipped}\n```\n"));
+        }
+    }
+
     messages.push(ChatMessage {
         role: ChatRole::System,
-        content: Some(MessageContent::Text(build_system_prompt(
-            policy,
-            workspace_root,
-        ))),
+        content: Some(MessageContent::Text(sys)),
         name: None,
         tool_calls: None,
         tool_call_id: None,
@@ -177,7 +239,11 @@ pub fn build_system_prompt(policy: &ThreadSandboxPolicy, workspace_root: &Path) 
          3. list_dir: {{\"path\": \"...\"}} — lists files inside an allowed folder.\n\
          4. read_file: {{\"path\": \"...\"}} — reads a file inside an allowed folder.\n\
          5. write_file: {{\"path\": \"...\", \"content\": \"...\"}} — writes a file inside a read+write allowed folder.\n\
-         6. run_command: {{\"command\": \"...\", \"cwd\": \"...\"}} — runs a local shell command subject to folder & internet rules.\n\n\
+         6. edit_file: {{\"path\": \"...\", \"old_text\": \"...\", \"new_text\": \"...\"}} — surgical find/replace edit in a read+write folder.\n\
+         7. search_files: {{\"query\": \"...\", \"path\": \".\"}} — searches file contents inside allowed folders.\n\
+         8. git_status: {{}} / git_diff: {{}} — inspects git status or unified diff in an allowed repo.\n\
+         9. run_command: {{\"command\": \"...\", \"cwd\": \"...\"}} — runs a local shell command subject to folder & internet rules.\n\
+         10. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED, tell the user clearly which thread permission blocked it so they can adjust it in the header pill.",
         workspace_root.display(),
         if policy.block_secrets {
@@ -855,6 +921,254 @@ pub async fn execute_sandboxed_tool(
                 },
             }
         }
+        "edit_file" => {
+            let raw = call
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let old_text = call
+                .arguments
+                .get("old_text")
+                .or_else(|| call.arguments.get("target"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let new_text = call
+                .arguments
+                .get("new_text")
+                .or_else(|| call.arguments.get("replacement"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            match check_path_allowed(Path::new(&raw), true, policy, workspace_root) {
+                Err(denied) => ToolExecutionOutcome {
+                    tool_name: "edit_file".to_owned(),
+                    target: raw,
+                    allowed: false,
+                    exit_ok: false,
+                    output: denied,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+                Ok(path) => match std::fs::read_to_string(&path) {
+                    Ok(existing) => {
+                        if old_text.is_empty() || !existing.contains(&old_text) {
+                            ToolExecutionOutcome {
+                                tool_name: "edit_file".to_owned(),
+                                target: path.display().to_string(),
+                                allowed: true,
+                                exit_ok: false,
+                                output: "Target text not found in file.".to_owned(),
+                                duration_ms: t0.elapsed().as_millis() as u64,
+                            }
+                        } else {
+                            let updated = existing.replacen(&old_text, &new_text, 1);
+                            match std::fs::write(&path, updated.as_bytes()) {
+                                Ok(()) => ToolExecutionOutcome {
+                                    tool_name: "edit_file".to_owned(),
+                                    target: path.display().to_string(),
+                                    allowed: true,
+                                    exit_ok: true,
+                                    output: format!(
+                                        "Applied surgical replacement in {}",
+                                        path.display()
+                                    ),
+                                    duration_ms: t0.elapsed().as_millis() as u64,
+                                },
+                                Err(e) => ToolExecutionOutcome {
+                                    tool_name: "edit_file".to_owned(),
+                                    target: path.display().to_string(),
+                                    allowed: true,
+                                    exit_ok: false,
+                                    output: format!("Failed to write edited file: {e}"),
+                                    duration_ms: t0.elapsed().as_millis() as u64,
+                                },
+                            }
+                        }
+                    }
+                    Err(e) => ToolExecutionOutcome {
+                        tool_name: "edit_file".to_owned(),
+                        target: path.display().to_string(),
+                        allowed: true,
+                        exit_ok: false,
+                        output: format!("Failed to read file: {e}"),
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    },
+                },
+            }
+        }
+        "search_files" => {
+            let query = call
+                .arguments
+                .get("query")
+                .or_else(|| call.arguments.get("pattern"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let raw_dir = call
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_owned();
+            match check_path_allowed(Path::new(&raw_dir), false, policy, workspace_root) {
+                Err(denied) => ToolExecutionOutcome {
+                    tool_name: "search_files".to_owned(),
+                    target: query,
+                    allowed: false,
+                    exit_ok: false,
+                    output: denied,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+                Ok(dir) => {
+                    let q_low = query.to_ascii_lowercase();
+                    let mut hits = Vec::new();
+                    search_dir_recursive(&dir, &q_low, 0, &mut hits);
+                    ToolExecutionOutcome {
+                        tool_name: "search_files".to_owned(),
+                        target: format!("{query} in {}", dir.display()),
+                        allowed: true,
+                        exit_ok: true,
+                        output: if hits.is_empty() {
+                            format!("No matches for `{query}`.")
+                        } else {
+                            hits.join("\n")
+                        },
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    }
+                }
+            }
+        }
+        "git_status" | "git_diff" => {
+            let tool = call.name.clone();
+            let args: &[&str] = if tool == "git_status" {
+                &["status", "--short", "--branch"]
+            } else {
+                &["diff", "--stat"]
+            };
+            match check_path_allowed(workspace_root, false, policy, workspace_root) {
+                Err(denied) => ToolExecutionOutcome {
+                    tool_name: tool,
+                    target: workspace_root.display().to_string(),
+                    allowed: false,
+                    exit_ok: false,
+                    output: denied,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+                Ok(cwd) => {
+                    let mut cmd = tokio::process::Command::new("git");
+                    cmd.args(args).current_dir(&cwd);
+                    #[cfg(windows)]
+                    cmd.creation_flags(0x0800_0000);
+                    match cmd.output().await {
+                        Ok(out) => {
+                            let txt = String::from_utf8_lossy(&out.stdout).to_string();
+                            ToolExecutionOutcome {
+                                tool_name: tool,
+                                target: cwd.display().to_string(),
+                                allowed: true,
+                                exit_ok: out.status.success(),
+                                output: if txt.trim().is_empty() {
+                                    "Working tree clean.".to_owned()
+                                } else {
+                                    txt.chars().take(2500).collect()
+                                },
+                                duration_ms: t0.elapsed().as_millis() as u64,
+                            }
+                        }
+                        Err(e) => ToolExecutionOutcome {
+                            tool_name: tool,
+                            target: cwd.display().to_string(),
+                            allowed: true,
+                            exit_ok: false,
+                            output: format!("git error: {e}"),
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                        },
+                    }
+                }
+            }
+        }
+        "list_skills" => {
+            let query = call
+                .arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let (_, cards) = discover_real_skills(workspace_root);
+            let lines: Vec<String> = cards
+                .iter()
+                .filter(|c| {
+                    query.is_empty()
+                        || c.id.to_ascii_lowercase().contains(&query)
+                        || c.description.to_ascii_lowercase().contains(&query)
+                })
+                .take(40)
+                .map(|c| format!("/{} [{}] — {}", c.id, c.origin_badge, c.description))
+                .collect();
+            ToolExecutionOutcome {
+                tool_name: "list_skills".to_owned(),
+                target: if query.is_empty() {
+                    "all".to_owned()
+                } else {
+                    query
+                },
+                allowed: true,
+                exit_ok: true,
+                output: if lines.is_empty() {
+                    "No matching skills found.".to_owned()
+                } else {
+                    lines.join("\n")
+                },
+                duration_ms: t0.elapsed().as_millis() as u64,
+            }
+        }
+        "use_skill" => {
+            let name = call
+                .arguments
+                .get("name")
+                .or_else(|| call.arguments.get("skill"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('/')
+                .to_owned();
+            let (_, cards) = discover_real_skills(workspace_root);
+            let slug = sonic_agent::sanitize_skill_id(&name);
+            if let Some(card) = cards
+                .iter()
+                .find(|c| c.id == slug || c.name.eq_ignore_ascii_case(&name))
+            {
+                let body: String = card.full_body.chars().take(6000).collect();
+                ToolExecutionOutcome {
+                    tool_name: "use_skill".to_owned(),
+                    target: format!("/{}", card.id),
+                    allowed: true,
+                    exit_ok: true,
+                    output: format!(
+                        "Loaded skill `/{}` from {}:\n\n{}",
+                        card.id,
+                        card.source_path.display(),
+                        body
+                    ),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                }
+            } else {
+                ToolExecutionOutcome {
+                    tool_name: "use_skill".to_owned(),
+                    target: name.clone(),
+                    allowed: true,
+                    exit_ok: false,
+                    output: format!(
+                        "Skill `{name}` not found. Call `list_skills` to inspect installed skills."
+                    ),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                }
+            }
+        }
         other => ToolExecutionOutcome {
             tool_name: other.to_owned(),
             target: String::new(),
@@ -863,6 +1177,49 @@ pub async fn execute_sandboxed_tool(
             output: format!("Unknown tool `{other}`."),
             duration_ms: t0.elapsed().as_millis() as u64,
         },
+    }
+}
+
+fn search_dir_recursive(dir: &Path, query_lower: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 5 || out.len() >= 40 || query_lower.is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 40 {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | "build" | ".worktrees"
+        ) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            search_dir_recursive(&path, query_lower, depth + 1, out);
+        } else if meta.is_file()
+            && meta.len() < 512_000
+            && !is_secret_path(&path)
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            for (line_no, line) in content.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(query_lower) {
+                    let trimmed: String = line.trim().chars().take(120).collect();
+                    out.push(format!("{}:{}: {}", path.display(), line_no + 1, trimmed));
+                    if out.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

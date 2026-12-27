@@ -23,10 +23,13 @@ use crate::daemon_client::{
 };
 use crate::harness::{EffectiveCapabilities, HarnessState};
 use crate::inbox::{
-    InboxFilter, InboxState, SandboxProfile, SnoozePreset, ThreadDirectoryRule,
+    InboxFilter, InboxSort, InboxState, SandboxProfile, SnoozePreset, ThreadDirectoryRule,
     ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry, TimelineEntryKind,
+    fuzzy_score,
 };
-use crate::sandbox_tools::build_thread_chat_messages;
+use crate::sandbox_tools::{
+    TurnPromptContext, build_thread_chat_messages, build_thread_chat_messages_with_context,
+};
 use crate::theme::{Locale, SonicTokens, ThemeMode};
 
 /// Center workspace view mode (accessible from the bottom harness nav bar or `Ctrl+K`).
@@ -143,11 +146,13 @@ impl DrawerTab {
     }
 }
 
-/// Autonomy level picker in the bottom composer.
+/// Autonomy / workflow mode picker in the bottom composer (T3 Code + OpenCode modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AutonomyLevel {
     Ask,
     AutoSafe,
+    Plan,
+    Review,
     FullAuto,
 }
 
@@ -157,7 +162,20 @@ impl AutonomyLevel {
         match self {
             Self::Ask => "Ask",
             Self::AutoSafe => "Build",
+            Self::Plan => "Plan",
+            Self::Review => "Review",
             Self::FullAuto => "Auto",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Ask => "Answer questions and explain code without modifying files",
+            Self::AutoSafe => "Edit code and run checks within thread sandbox rules",
+            Self::Plan => "Design step-by-step architecture and implementation plan first",
+            Self::Review => "Audit diffs, bugs, security, and edge cases critically",
+            Self::FullAuto => "Autonomous multi-step tool loop within thread sandbox",
         }
     }
 
@@ -165,10 +183,31 @@ impl AutonomyLevel {
     pub const fn next(self) -> Self {
         match self {
             Self::Ask => Self::AutoSafe,
-            Self::AutoSafe => Self::FullAuto,
+            Self::AutoSafe => Self::Plan,
+            Self::Plan => Self::Review,
+            Self::Review => Self::FullAuto,
             Self::FullAuto => Self::Ask,
         }
     }
+}
+
+/// Active composer autocomplete trigger kind (`/`, `@`, `$`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComposerTriggerKind {
+    Slash,
+    File,
+    AgentOrMacro,
+}
+
+/// Single completion item shown in the floating composer autocomplete popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerSuggestion {
+    pub kind: ComposerTriggerKind,
+    pub insert_text: String,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub is_skill: bool,
 }
 
 /// Reasoning effort pill in the bottom composer (`opencode-desktop` model effort indicator).
@@ -283,6 +322,10 @@ pub struct SonicLinuxApp {
     pub drawer_tab: DrawerTab,
     pub capabilities_popover_open: bool,
     pub model_picker_open: bool,
+    pub context_popover_open: bool,
+    pub thread_menu_id: Option<String>,
+    pub renaming_thread_id: Option<String>,
+    pub rename_input: TextEdit,
     pub palette_open: bool,
     pub search_bar_open: bool,
     pub speed_mode: bool,
@@ -292,6 +335,10 @@ pub struct SonicLinuxApp {
     pub available_models: Vec<String>,
     pub active_subagent_idx: usize,
     pub context_pills: Vec<String>,
+    pub workspace_files: Vec<String>,
+    pub completion_selected_idx: usize,
+    pub completion_dismissed: bool,
+    pub queued_prompts: Vec<String>,
     pub spinner_tick: usize,
     pub composer: TextEdit,
     pub search_input: TextEdit,
@@ -301,6 +348,13 @@ pub struct SonicLinuxApp {
     pub model_install_input: TextEdit,
     pub sandbox_dir_input: TextEdit,
     pub sandbox_domain_input: TextEdit,
+    pub skills_search_input: TextEdit,
+    pub npx_skills_input: TextEdit,
+    pub npx_skills_running: bool,
+    pub npx_skills_log: Option<String>,
+    pub git_commit_input: TextEdit,
+    pub checks_running: bool,
+    pub live_session_persistence: bool,
     pub default_thread_policy: ThreadSandboxPolicy,
     pub model_loaded: bool,
     pub hardware: HardwareProfile,
@@ -332,6 +386,7 @@ impl SonicLinuxApp {
         let harness = HarnessState::initialize(&workspace_root);
         let config = SonicConfig::seeded(&workspace_root);
         let default_thread_policy = ThreadSandboxPolicy::for_workspace(&workspace_root);
+        let workspace_files = scan_workspace_file_index(&workspace_root, 240);
 
         Self {
             workspace_root,
@@ -346,6 +401,10 @@ impl SonicLinuxApp {
             drawer_tab: DrawerTab::Swarm,
             capabilities_popover_open: false,
             model_picker_open: false,
+            context_popover_open: false,
+            thread_menu_id: None,
+            renaming_thread_id: None,
+            rename_input: TextEdit::new(""),
             palette_open: false,
             search_bar_open: false,
             speed_mode: config.engine.speculative_mtp_tree,
@@ -355,6 +414,10 @@ impl SonicLinuxApp {
             available_models: Vec::new(),
             active_subagent_idx: 0,
             context_pills: Vec::new(),
+            workspace_files,
+            completion_selected_idx: 0,
+            completion_dismissed: false,
+            queued_prompts: Vec::new(),
             spinner_tick: 0,
             composer: TextEdit::new(""),
             search_input: TextEdit::new(""),
@@ -364,6 +427,13 @@ impl SonicLinuxApp {
             model_install_input: TextEdit::new(""),
             sandbox_dir_input: TextEdit::new(""),
             sandbox_domain_input: TextEdit::new(""),
+            skills_search_input: TextEdit::new(""),
+            npx_skills_input: TextEdit::new(""),
+            npx_skills_running: false,
+            npx_skills_log: None,
+            git_commit_input: TextEdit::new(""),
+            checks_running: false,
+            live_session_persistence: false,
             default_thread_policy,
             model_loaded: false,
             hardware: HardwareProfile::default(),
@@ -410,7 +480,9 @@ impl SonicLinuxApp {
         {
             app.locale = Locale::Ar;
         }
-        app.inbox = InboxState::empty(&ws, Utc::now());
+        app.inbox =
+            InboxState::load_or_empty(&InboxState::default_sessions_path(), &ws, Utc::now());
+        app.live_session_persistence = true;
         app.harness = HarnessState::initialize_live(&ws);
         app.runtime = LocalRuntimeStatus::offline();
         app.engine_load = EngineLoadProgress::default();
@@ -509,6 +581,12 @@ impl SonicLinuxApp {
                             collapsed: false,
                         });
                     }
+                    self.persist_sessions();
+                    // Auto-dispatch next queued follow-up message if any
+                    if !self.queued_prompts.is_empty() && !self.live_gen.active {
+                        let next_prompt = self.queued_prompts.remove(0);
+                        self.submit_prompt_text(next_prompt);
+                    }
                 }
                 DaemonEvent::ChatStreamProgress { state } => {
                     if state.tok_per_sec > 0.1 {
@@ -521,6 +599,7 @@ impl SonicLinuxApp {
                         && !title.trim().is_empty()
                     {
                         thr.title = title;
+                        self.persist_sessions();
                     }
                 }
                 DaemonEvent::ToolExecuted {
@@ -608,6 +687,38 @@ impl SonicLinuxApp {
                         let drain = self.harness.terminal_lines.len() - 200;
                         self.harness.terminal_lines.drain(0..drain);
                     }
+                }
+                DaemonEvent::NpxSkillsFinished {
+                    command,
+                    success,
+                    output,
+                } => {
+                    self.npx_skills_running = false;
+                    self.npx_skills_log = Some(format!("$ {command}\n{output}"));
+                    let count = self.harness.reload_skills(&self.workspace_root);
+                    self.last_notice = Some(if success {
+                        format!("{command} succeeded · {count} skills synced.")
+                    } else {
+                        format!("{command} finished with warnings — check Skills log.")
+                    });
+                }
+                DaemonEvent::WorkspaceChecksFinished {
+                    diagnostics,
+                    summary,
+                } => {
+                    self.checks_running = false;
+                    self.harness.diagnostics = diagnostics;
+                    self.last_notice = Some(summary);
+                }
+                DaemonEvent::GitCommitFinished { success, summary } => {
+                    self.harness
+                        .refresh_real_git_worktrees(&self.workspace_root);
+                    if success {
+                        self.git_commit_input.text.clear();
+                        self.git_commit_input.focus = 0;
+                        self.git_commit_input.anchor = 0;
+                    }
+                    self.last_notice = Some(summary);
                 }
                 DaemonEvent::HardwareDetected { hardware } => {
                     self.runtime.vram_total_gib = hardware.vram_bytes as f64 / 1_073_741_824.0;
@@ -1301,6 +1412,7 @@ impl SonicLinuxApp {
         self.center_view = CenterView::Session;
         self.home_landing = false;
         self.palette_open = false;
+        self.thread_menu_id = None;
     }
 
     pub fn new_session(&mut self) {
@@ -1317,6 +1429,8 @@ impl SonicLinuxApp {
             .create_new_session_with_policy(Some(&proj), &model, None, policy);
         self.center_view = CenterView::Session;
         self.home_landing = false;
+        self.thread_menu_id = None;
+        self.persist_sessions();
         self.harness
             .audit_log
             .append("session.create", &id, "ALLOW (custom-sandbox)");
@@ -1362,6 +1476,590 @@ impl SonicLinuxApp {
         self.inbox.search_query = self.search_input.text.clone();
     }
 
+    pub fn clear_search(&mut self) {
+        self.search_input.text.clear();
+        self.search_input.focus = 0;
+        self.search_input.anchor = 0;
+        self.inbox.search_query.clear();
+    }
+
+    pub fn persist_sessions(&self) {
+        if self.live_session_persistence {
+            let _ = self
+                .inbox
+                .save_to_disk(&InboxState::default_sessions_path());
+        }
+    }
+
+    pub fn toggle_thread_menu(&mut self, id: &str) {
+        if self.thread_menu_id.as_deref() == Some(id) {
+            self.thread_menu_id = None;
+        } else {
+            self.thread_menu_id = Some(id.to_owned());
+            self.capabilities_popover_open = false;
+            self.model_picker_open = false;
+            self.context_popover_open = false;
+        }
+    }
+
+    pub fn start_rename_thread(&mut self, id: &str) {
+        self.thread_menu_id = None;
+        if let Some(thr) = self.inbox.threads.iter().find(|t| t.id == id) {
+            self.renaming_thread_id = Some(id.to_owned());
+            self.rename_input.text = thr.title.clone();
+            let len = self.rename_input.text.len();
+            self.rename_input.focus = len;
+            self.rename_input.anchor = 0;
+        }
+    }
+
+    pub fn commit_rename_thread(&mut self) {
+        let Some(id) = self.renaming_thread_id.take() else {
+            return;
+        };
+        let next_title = self.rename_input.text.trim().to_owned();
+        if self.inbox.rename_thread(&id, &next_title) {
+            self.persist_sessions();
+            self.last_notice = Some(format!("Renamed session to `{next_title}`."));
+        }
+    }
+
+    pub fn cancel_rename_thread(&mut self) {
+        self.renaming_thread_id = None;
+    }
+
+    pub fn delete_thread_with_undo(&mut self, id: &str) {
+        self.thread_menu_id = None;
+        if let Some(removed) = self.inbox.delete_thread(id) {
+            if self.inbox.threads.is_empty() {
+                self.home_landing = true;
+            }
+            self.persist_sessions();
+            self.harness
+                .audit_log
+                .append("session.delete", &removed.title, "ALLOW");
+            self.last_notice = Some(format!("Deleted `{}`.", removed.title));
+        }
+    }
+
+    pub fn undo_delete_thread(&mut self) {
+        if let Some(id) = self.inbox.undo_delete() {
+            self.select_thread(&id);
+            self.persist_sessions();
+            self.last_notice = Some("Restored deleted session.".to_owned());
+        }
+    }
+
+    pub fn cycle_inbox_sort(&mut self) {
+        self.inbox.sort = self.inbox.sort.next();
+    }
+
+    pub fn set_inbox_sort(&mut self, sort: InboxSort) {
+        self.inbox.sort = sort;
+    }
+
+    pub fn toggle_group_by_project(&mut self) {
+        self.inbox.group_by_project = !self.inbox.group_by_project;
+    }
+
+    pub fn settle_all_done_threads(&mut self) {
+        let n = self.inbox.settle_all_completed(Utc::now());
+        self.persist_sessions();
+        self.last_notice = Some(if n == 0 {
+            "No completed threads to settle.".to_owned()
+        } else {
+            format!("Settled {n} completed thread(s).")
+        });
+    }
+
+    pub fn clear_settled_threads(&mut self) {
+        let n = self.inbox.clear_settled();
+        self.persist_sessions();
+        self.last_notice = Some(format!("Cleared {n} settled thread(s)."));
+    }
+
+    pub fn export_thread_to_path(&mut self, id: &str, path: &Path) {
+        if let Some(md) = self.inbox.export_thread_markdown(id) {
+            match std::fs::write(path, md.as_bytes()) {
+                Ok(()) => {
+                    self.last_notice = Some(format!("Exported session to {}", path.display()));
+                }
+                Err(err) => {
+                    self.last_notice = Some(format!("Export failed: {err}"));
+                }
+            }
+        }
+    }
+
+    pub fn compact_active_context(&mut self) {
+        let id = self.inbox.selected_id.clone();
+        self.context_popover_open = false;
+        if let Some(saved) = self.inbox.compact_thread_context(&id) {
+            self.persist_sessions();
+            self.last_notice = Some(format!(
+                "Compacted context window (~{saved} tokens reclaimed)."
+            ));
+        } else {
+            self.last_notice = Some("Context is already compact (<= 4 turns).".to_owned());
+        }
+    }
+
+    pub fn fork_from_message(&mut self, entry_id: &str) {
+        let id = self.inbox.selected_id.clone();
+        if let Some(new_id) = self.inbox.fork_thread_at(&id, entry_id) {
+            self.select_thread(&new_id);
+            self.persist_sessions();
+            self.last_notice = Some(format!("Branched session from message -> {new_id}"));
+        }
+    }
+
+    pub fn toggle_bookmark_entry(&mut self, entry_id: &str) {
+        let id = self.inbox.selected_id.clone();
+        let added = self.inbox.toggle_bookmark(&id, entry_id);
+        self.persist_sessions();
+        self.last_notice = Some(if added {
+            "Bookmarked message in session.".to_owned()
+        } else {
+            "Removed message bookmark.".to_owned()
+        });
+    }
+
+    pub fn edit_and_resend_message(&mut self, entry_id: &str) {
+        let Some(thr) = self.inbox.selected_mut() else {
+            return;
+        };
+        let Some(pos) = thr.timeline.iter().position(|e| e.id == entry_id) else {
+            return;
+        };
+        let prompt_body = thr.timeline[pos].body.clone();
+        thr.timeline.truncate(pos);
+        self.composer.text = prompt_body;
+        let len = self.composer.text.len();
+        self.composer.focus = len;
+        self.composer.anchor = len;
+        self.persist_sessions();
+        self.last_notice = Some("Loaded message into composer — edit and press Enter.".to_owned());
+    }
+
+    pub fn regenerate_last_response(&mut self) {
+        let last_prompt = {
+            let Some(thr) = self.inbox.selected_mut() else {
+                return;
+            };
+            while thr
+                .timeline
+                .last()
+                .is_some_and(|e| !matches!(e.kind, TimelineEntryKind::UserPrompt))
+            {
+                thr.timeline.pop();
+            }
+            thr.timeline.pop().map(|e| e.body)
+        };
+        if let Some(prompt) = last_prompt {
+            self.submit_prompt_text(prompt);
+        }
+    }
+
+    pub fn distill_session_to_skill(&mut self) {
+        let Some(thr) = self.inbox.selected().cloned() else {
+            return;
+        };
+        let transcript: Vec<(String, String)> = thr
+            .timeline
+            .iter()
+            .filter_map(|e| match &e.kind {
+                TimelineEntryKind::UserPrompt => Some(("user".to_owned(), e.body.clone())),
+                TimelineEntryKind::AssistantReply { .. } => {
+                    Some(("assistant".to_owned(), e.body.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let target_dir = self.workspace_root.join(".sonic").join("skills");
+        let name = sonic_agent::sanitize_skill_id(&thr.title);
+        let safe_name = if name.is_empty() {
+            "session-workflow".to_owned()
+        } else {
+            name.chars().take(36).collect()
+        };
+        match self.harness.skill_manager.distill_session_to_skill(
+            &safe_name,
+            &format!("Distilled from session: {}", thr.title),
+            &transcript,
+            &target_dir,
+            sonic_agent::SkillScope::Workspace,
+        ) {
+            Ok(sk) => {
+                let _ = self.harness.reload_skills(&self.workspace_root);
+                self.last_notice = Some(format!(
+                    "Distilled session into `/{}` ({})",
+                    sk.id,
+                    sk.source_path.display()
+                ));
+            }
+            Err(err) => {
+                self.last_notice = Some(format!("Skill distillation failed: {err}"));
+            }
+        }
+    }
+
+    pub fn rescan_skills(&mut self) {
+        let n = self.harness.reload_skills(&self.workspace_root);
+        self.last_notice = Some(format!(
+            "Synced {n} skills across ~/.agents, workspace, and presets."
+        ));
+    }
+
+    pub fn invoke_skill_in_composer(&mut self, skill_id: &str) {
+        self.center_view = CenterView::Session;
+        self.composer.text = format!("/{skill_id} ");
+        let len = self.composer.text.len();
+        self.composer.focus = len;
+        self.composer.anchor = len;
+        self.completion_dismissed = true;
+    }
+
+    pub fn run_npx_skills_install(&mut self) {
+        let raw = self.npx_skills_input.text.trim().to_owned();
+        if raw.is_empty() {
+            self.last_notice = Some("Enter an owner/repo or skill package first.".to_owned());
+            return;
+        }
+        self.npx_skills_input.text.clear();
+        self.npx_skills_input.focus = 0;
+        self.npx_skills_input.anchor = 0;
+        let args = vec!["add".to_owned(), raw, "-g".to_owned(), "-y".to_owned()];
+        self.run_npx_skills_args(args);
+    }
+
+    pub fn run_npx_skills_args(&mut self, args: Vec<String>) {
+        if let Some(ref bridge) = self.bridge {
+            self.npx_skills_running = true;
+            self.last_notice = Some(format!("Running `npx skills {}`...", args.join(" ")));
+            bridge.send(DaemonCommand::RunNpxSkills {
+                args,
+                workspace_root: self.workspace_root.clone(),
+            });
+        } else {
+            self.last_notice = Some(format!(
+                "[headless] Would execute `npx skills {}`",
+                args.join(" ")
+            ));
+        }
+    }
+
+    pub fn run_workspace_checks(&mut self) {
+        if let Some(ref bridge) = self.bridge {
+            self.checks_running = true;
+            self.last_notice = Some("Running workspace compiler & lint checks...".to_owned());
+            bridge.send(DaemonCommand::RunWorkspaceChecks {
+                workspace_root: self.workspace_root.clone(),
+            });
+        }
+    }
+
+    pub fn refresh_git(&mut self) {
+        self.harness
+            .refresh_real_git_worktrees(&self.workspace_root);
+        self.workspace_files = scan_workspace_file_index(&self.workspace_root, 240);
+        self.last_notice = Some("Refreshed git status, worktrees, and workspace files.".to_owned());
+    }
+
+    pub fn commit_git_changes(&mut self) {
+        let msg = self.git_commit_input.text.trim().to_owned();
+        if msg.is_empty() {
+            self.last_notice = Some("Enter a commit message first.".to_owned());
+            return;
+        }
+        if let Some(ref bridge) = self.bridge {
+            bridge.send(DaemonCommand::GitCommit {
+                workspace_root: self.workspace_root.clone(),
+                message: msg,
+            });
+        }
+    }
+
+    pub fn stop_generation(&mut self) {
+        if self.live_gen.active {
+            if let Some(ref bridge) = self.bridge {
+                bridge.send(DaemonCommand::CancelGeneration);
+            }
+            self.last_notice = Some("Stopping generation...".to_owned());
+        }
+    }
+
+    pub fn attach_local_file(&mut self, path: &Path) {
+        let rel = path
+            .strip_prefix(&self.workspace_root)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| path.display().to_string());
+        let pill = format!("@{rel}");
+        self.add_context_pill(&pill);
+        self.last_notice = Some(format!("Attached `{rel}` to prompt context."));
+    }
+
+    /// Detects active `/`, `@`, or `$` trigger token at the end of the composer and returns ranked suggestions.
+    #[must_use]
+    pub fn active_composer_completions(
+        &self,
+    ) -> Option<(ComposerTriggerKind, Vec<ComposerSuggestion>)> {
+        if self.completion_dismissed {
+            return None;
+        }
+        let text = &self.composer.text;
+        let last_ws = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+        let token = &text[last_ws..];
+        let (kind, query) = if let Some(q) = token.strip_prefix('/') {
+            if last_ws != 0 {
+                return None;
+            }
+            (ComposerTriggerKind::Slash, q)
+        } else if let Some(q) = token.strip_prefix('@') {
+            (ComposerTriggerKind::File, q)
+        } else {
+            let q = token.strip_prefix('$')?;
+            (ComposerTriggerKind::AgentOrMacro, q)
+        };
+
+        let mut items: Vec<(i32, ComposerSuggestion)> = Vec::new();
+        match kind {
+            ComposerTriggerKind::Slash => {
+                // 1. All discovered skills (`~/.agents/skills`, symlinks, `.sonic/skills`, etc.)
+                for sk in self.harness.skills.iter().filter(|s| s.enabled) {
+                    let hay = format!("{} {} {}", sk.id, sk.description, sk.origin_badge);
+                    let score = if query.is_empty() {
+                        if sk.pinned { 120 } else { 80 }
+                    } else if let Some(s) = fuzzy_score(query, &hay) {
+                        s + if sk.id.starts_with(query) { 60 } else { 15 }
+                    } else {
+                        continue;
+                    };
+                    let short_desc: String = sk.description.chars().take(68).collect();
+                    items.push((
+                        score,
+                        ComposerSuggestion {
+                            kind,
+                            insert_text: format!("/{} ", sk.id),
+                            title: format!("/{}", sk.id),
+                            subtitle: short_desc,
+                            badge: sk.origin_badge.clone(),
+                            is_skill: true,
+                        },
+                    ));
+                }
+
+                // 2. Built-in harness slash commands
+                let builtins = [
+                    ("/new", "Start a new isolated session", "cmd"),
+                    (
+                        "/compact",
+                        "Compact conversation history to free context",
+                        "cmd",
+                    ),
+                    ("/fork", "Fork current thread into a sibling branch", "cmd"),
+                    ("/clear", "Clear current session timeline", "cmd"),
+                    ("/rename", "Rename active session inline", "cmd"),
+                    (
+                        "/skills",
+                        "Open Skills Manager (~/.agents + npx skills)",
+                        "cmd",
+                    ),
+                    (
+                        "/skills-sync",
+                        "Rescan ~/.agents symlinks & workspace skills",
+                        "cmd",
+                    ),
+                    (
+                        "/sandbox",
+                        "Open thread folder & internet permissions",
+                        "cmd",
+                    ),
+                    ("/diff", "Open side-by-side Git diff inspector", "cmd"),
+                    ("/terminal", "Toggle sandboxed local terminal", "cmd"),
+                    ("/swarm", "Open 15-role sub-agent swarm monitor", "cmd"),
+                    ("/model", "Switch or download local model", "cmd"),
+                    (
+                        "/speed",
+                        "Toggle Fast Mode (MTP-Tree speculative decode)",
+                        "cmd",
+                    ),
+                    (
+                        "/fix-all",
+                        "Run workspace diagnostics & safe autofixes",
+                        "cmd",
+                    ),
+                    (
+                        "/distill",
+                        "Distill this session into a reusable SKILL.md",
+                        "cmd",
+                    ),
+                    (
+                        "/theme",
+                        "Cycle Obsidian / Light / High Contrast theme",
+                        "cmd",
+                    ),
+                    ("/rtl", "Toggle English / Arabic RTL interface", "cmd"),
+                    ("/help", "Show all slash commands and shortcuts", "cmd"),
+                ];
+                for (cmd, desc, badge) in builtins {
+                    let slug = cmd.trim_start_matches('/');
+                    let score = if query.is_empty() {
+                        60
+                    } else if let Some(s) = fuzzy_score(query, &format!("{slug} {desc}")) {
+                        s + if slug.starts_with(query) { 40 } else { 0 }
+                    } else {
+                        continue;
+                    };
+                    items.push((
+                        score,
+                        ComposerSuggestion {
+                            kind,
+                            insert_text: format!("{cmd} "),
+                            title: cmd.to_owned(),
+                            subtitle: desc.to_owned(),
+                            badge: badge.to_owned(),
+                            is_skill: false,
+                        },
+                    ));
+                }
+            }
+            ComposerTriggerKind::File => {
+                for path in &self.workspace_files {
+                    let score = if query.is_empty() {
+                        50
+                    } else if let Some(s) = fuzzy_score(query, path) {
+                        s
+                    } else {
+                        continue;
+                    };
+                    items.push((
+                        score,
+                        ComposerSuggestion {
+                            kind,
+                            insert_text: format!("@{path}"),
+                            title: path.clone(),
+                            subtitle: "Attach file contents to prompt".to_owned(),
+                            badge: "file".to_owned(),
+                            is_skill: false,
+                        },
+                    ));
+                }
+            }
+            ComposerTriggerKind::AgentOrMacro => {
+                for role in &self.harness.swarm {
+                    let hay = format!("{} {} {}", role.id, role.name, role.specialty);
+                    let score = if query.is_empty() {
+                        70
+                    } else if let Some(s) = fuzzy_score(query, &hay) {
+                        s + 20
+                    } else {
+                        continue;
+                    };
+                    items.push((
+                        score,
+                        ComposerSuggestion {
+                            kind,
+                            insert_text: format!("${} ", role.id),
+                            title: format!("${}", role.id),
+                            subtitle: role.specialty.clone(),
+                            badge: "agent".to_owned(),
+                            is_skill: false,
+                        },
+                    ));
+                }
+                let macros = [
+                    (
+                        "$review-diff",
+                        "Review uncommitted git diff for bugs & edge cases",
+                    ),
+                    (
+                        "$write-tests",
+                        "Write targeted unit & regression tests for changes",
+                    ),
+                    (
+                        "$find-bugs",
+                        "Audit code paths for race conditions and panics",
+                    ),
+                    (
+                        "$explain",
+                        "Explain architecture, invariants, and data flow",
+                    ),
+                    (
+                        "$refactor",
+                        "Deepen modules and eliminate duplication cleanly",
+                    ),
+                    ("$optimize", "Profile hot paths and reduce allocations"),
+                ];
+                for (name, desc) in macros {
+                    let score = if query.is_empty() {
+                        55
+                    } else if let Some(s) = fuzzy_score(query, &format!("{name} {desc}")) {
+                        s
+                    } else {
+                        continue;
+                    };
+                    items.push((
+                        score,
+                        ComposerSuggestion {
+                            kind,
+                            insert_text: format!("{desc}: "),
+                            title: name.to_owned(),
+                            subtitle: desc.to_owned(),
+                            badge: "macro".to_owned(),
+                            is_skill: false,
+                        },
+                    ));
+                }
+            }
+        }
+
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        let list: Vec<ComposerSuggestion> = items.into_iter().take(10).map(|(_, it)| it).collect();
+        if list.is_empty() {
+            None
+        } else {
+            Some((kind, list))
+        }
+    }
+
+    pub fn step_composer_completion(&mut self, delta: isize) -> bool {
+        let Some((_, items)) = self.active_composer_completions() else {
+            return false;
+        };
+        let len = items.len() as isize;
+        let next = (self.completion_selected_idx as isize + delta).rem_euclid(len) as usize;
+        self.completion_selected_idx = next;
+        true
+    }
+
+    pub fn accept_composer_completion(&mut self, idx: usize) -> bool {
+        let Some((kind, items)) = self.active_composer_completions() else {
+            return false;
+        };
+        let Some(chosen) = items.get(idx).or_else(|| items.first()).cloned() else {
+            return false;
+        };
+        let last_ws = self
+            .composer
+            .text
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if kind == ComposerTriggerKind::File {
+            self.composer.text.truncate(last_ws);
+            self.add_context_pill(&chosen.insert_text);
+        } else {
+            self.composer.text.truncate(last_ws);
+            self.composer.text.push_str(&chosen.insert_text);
+        }
+        let len = self.composer.text.len();
+        self.composer.focus = len;
+        self.composer.anchor = len;
+        self.completion_selected_idx = 0;
+        self.completion_dismissed = false;
+        true
+    }
+
     pub fn toggle_timeline_entry(&mut self, entry_id: &str) {
         if let Some(thr) = self.inbox.selected_mut()
             && let Some(item) = thr.timeline.iter_mut().find(|e| e.id == entry_id)
@@ -1379,10 +2077,12 @@ impl SonicLinuxApp {
         let len = self.composer.text.len();
         self.composer.focus = len;
         self.composer.anchor = len;
+        self.completion_dismissed = false;
     }
 
-    /// Submits the current composer prompt (handles `/` slash commands locally or dispatches
-    /// to local `sonic-server` on `127.0.0.1:11435`).
+    /// Submits the current composer prompt (handles built-in `/` commands, `/<skill>` invocation,
+    /// smart skill auto-recognition, `@file` attachments, follow-up queueing while streaming,
+    /// or dispatches to local `sonic-server` on `127.0.0.1:11435`).
     pub fn submit_composer(&mut self) {
         let prompt = self.composer.text.trim().to_owned();
         if prompt.is_empty() {
@@ -1391,11 +2091,67 @@ impl SonicLinuxApp {
         self.composer.text.clear();
         self.composer.focus = 0;
         self.composer.anchor = 0;
+        self.completion_selected_idx = 0;
+        self.completion_dismissed = false;
+        self.submit_prompt_text(prompt);
+    }
 
-        // Built-in local slash commands
-        match prompt.as_str() {
+    pub fn submit_prompt_text(&mut self, prompt: String) {
+        let prompt = prompt.trim().to_owned();
+        if prompt.is_empty() {
+            return;
+        }
+
+        // Built-in local slash commands (checked before skill lookup)
+        let first_word = prompt.split_whitespace().next().unwrap_or("");
+        match first_word {
             "/new" => {
                 self.new_session();
+                return;
+            }
+            "/clear" => {
+                if let Some(thr) = self.inbox.selected_mut() {
+                    thr.timeline.clear();
+                    thr.tokens_used = 0;
+                    thr.status = ThreadStatus::NeedsMe;
+                    thr.next_action = "Ready for prompt".to_owned();
+                }
+                self.persist_sessions();
+                self.last_notice = Some("Cleared session timeline.".to_owned());
+                return;
+            }
+            "/compact" => {
+                self.compact_active_context();
+                return;
+            }
+            "/fork" => {
+                self.fork_selected();
+                self.persist_sessions();
+                return;
+            }
+            "/rename" => {
+                let rest = prompt.strip_prefix("/rename").unwrap_or("").trim();
+                let sel = self.inbox.selected_id.clone();
+                if !rest.is_empty() {
+                    self.inbox.rename_thread(&sel, rest);
+                    self.persist_sessions();
+                    self.last_notice = Some(format!("Renamed session to `{rest}`."));
+                } else {
+                    self.start_rename_thread(&sel);
+                }
+                return;
+            }
+            "/diff" => {
+                self.refresh_git();
+                self.open_drawer_tab(DrawerTab::Diff);
+                return;
+            }
+            "/terminal" => {
+                self.open_drawer_tab(DrawerTab::Terminal);
+                return;
+            }
+            "/model" => {
+                self.model_picker_open = true;
                 return;
             }
             "/speed" => {
@@ -1408,7 +2164,8 @@ impl SonicLinuxApp {
             }
             "/fix" | "/fix-all" => {
                 let n = self.harness.fix_all_diagnostics();
-                self.last_notice = Some(format!("Applied {n} autofixes across LSP & checkers"));
+                self.run_workspace_checks();
+                self.last_notice = Some(format!("Applied {n} autofixes and ran live checks."));
                 self.open_drawer_tab(DrawerTab::Diagnostics);
                 return;
             }
@@ -1424,12 +2181,81 @@ impl SonicLinuxApp {
                 self.set_center_view(CenterView::Skills);
                 return;
             }
+            "/skills-sync" => {
+                self.rescan_skills();
+                return;
+            }
+            "/distill" => {
+                self.distill_session_to_skill();
+                return;
+            }
+            "/theme" => {
+                self.cycle_theme();
+                return;
+            }
             "/rtl" => {
                 self.toggle_locale();
                 return;
             }
+            "/help" => {
+                self.last_notice = Some(
+                    "Slash: /<skill>, /new, /compact, /fork, /rename, /clear, /diff, /terminal, /sandbox, /skills, /skills-sync, /distill, /model, /speed, /fix-all · @ files · $ subagents/macros · Ctrl+K palette"
+                        .to_owned(),
+                );
+                return;
+            }
             _ => {}
         }
+
+        // If already streaming a response, queue this follow-up message cleanly (T3 Code pattern)
+        if self.live_gen.active {
+            self.queued_prompts.push(prompt);
+            self.last_notice = Some(format!(
+                "Queued follow-up ({} waiting) — will send automatically when current reply finishes.",
+                self.queued_prompts.len()
+            ));
+            return;
+        }
+
+        // Resolve explicit `/skill` invocation + pinned skills + smart auto-recognized skills
+        let (activated_skills, _effective_prompt) = self.harness.resolve_skills_for_prompt(&prompt);
+
+        // Extract optional `$subagent` role focus
+        let subagent_focus = if let Some(rest) = prompt.strip_prefix('$') {
+            let role_slug = rest.split_whitespace().next().unwrap_or("");
+            self.harness
+                .swarm
+                .iter()
+                .find(|r| r.id.eq_ignore_ascii_case(role_slug))
+                .map(|r| format!("{} ({})", r.name, r.specialty))
+        } else {
+            None
+        };
+
+        // Read real contents of any attached `@file` context pills (best-effort)
+        let mut attached_files = Vec::new();
+        for pill in &self.context_pills {
+            let rel = pill.trim_start_matches('@').trim();
+            let candidate = Path::new(rel);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                self.workspace_root.join(candidate)
+            };
+            if full.is_file()
+                && let Ok(content) = std::fs::read_to_string(&full)
+            {
+                attached_files.push((rel.to_owned(), content));
+            }
+        }
+        let available_skill_index: Vec<(String, String)> = self
+            .harness
+            .skills
+            .iter()
+            .filter(|sk| sk.enabled && !activated_skills.iter().any(|a| a.id == sk.id))
+            .take(48)
+            .map(|sk| (sk.id.clone(), sk.description.clone()))
+            .collect();
 
         let model = self.active_model().to_owned();
         let has_real_model = self.active_model_entry().is_some();
@@ -1452,6 +2278,19 @@ impl SonicLinuxApp {
             );
         }
         self.home_landing = false;
+
+        let turn_ctx = TurnPromptContext {
+            activated_skills: activated_skills.clone(),
+            available_skill_index,
+            attached_files,
+            mode_label: format!(
+                "{} — {}",
+                self.autonomy.label(),
+                self.autonomy.description()
+            ),
+            subagent_focus,
+        };
+
         let (thread_id, messages, policy, generate_title) = {
             let Some(thr) = self.inbox.selected_mut() else {
                 return;
@@ -1474,15 +2313,40 @@ impl SonicLinuxApp {
             let next_id = format!("tl-{}", thr.timeline.len() + 1);
             thr.timeline.push(TimelineEntry {
                 id: next_id,
-                timestamp: ts,
+                timestamp: ts.clone(),
                 kind: TimelineEntryKind::UserPrompt,
                 body: prompt.clone(),
                 collapsed: false,
             });
+            for sk in &activated_skills {
+                let sk_entry_id = format!("tl-{}", thr.timeline.len() + 1);
+                thr.timeline.push(TimelineEntry {
+                    id: sk_entry_id,
+                    timestamp: ts.clone(),
+                    kind: TimelineEntryKind::SkillActivated {
+                        skill_id: sk.id.clone(),
+                        origin_badge: sk.origin_badge.clone(),
+                        reason: sk.reason.clone(),
+                        explicit_slash: sk.explicit_slash,
+                        token_estimate: sk.token_estimate,
+                    },
+                    body: sk.instructions.chars().take(1800).collect(),
+                    collapsed: true,
+                });
+                self.harness.audit_log.append(
+                    "skill.activate",
+                    &format!("/{} ({})", sk.id, sk.reason),
+                    "ALLOW",
+                );
+            }
             thr.status = ThreadStatus::Running;
             thr.updated_at = now;
             thr.next_action = "Running local inference".to_owned();
-            let prompt_tokens = ((prompt.len() / 4) as u64).max(8);
+            let skill_tokens: u64 = activated_skills
+                .iter()
+                .map(|s| s.token_estimate as u64)
+                .sum();
+            let prompt_tokens = ((prompt.len() / 4) as u64).max(8) + skill_tokens;
             thr.tokens_used = thr.tokens_used.saturating_add(prompt_tokens);
 
             if has_real_model && !server_online {
@@ -1499,13 +2363,20 @@ impl SonicLinuxApp {
                     body: String::new(),
                     collapsed: false,
                 });
+                self.persist_sessions();
                 return;
             }
 
             let policy = thr.policy.clone();
-            let messages = build_thread_chat_messages(&thr.timeline, &policy, &self.workspace_root);
+            let messages = build_thread_chat_messages_with_context(
+                &thr.timeline,
+                &policy,
+                &self.workspace_root,
+                &turn_ctx,
+            );
             (thread_id, messages, policy, is_first_user_turn)
         };
+        self.persist_sessions();
 
         if let Some(ref bridge) = self.bridge {
             if !has_real_model {
@@ -1645,19 +2516,25 @@ impl SonicLinuxApp {
         self.terminal_input.text.clear();
         self.terminal_input.focus = 0;
         self.terminal_input.anchor = 0;
+        self.run_terminal_command_str(cmd);
+    }
 
-        self.harness.audit_log.append(
-            "pty.exec",
-            &cmd,
-            self.active_sandbox_profile().short_badge(),
-        );
+    pub fn run_terminal_command_str(&mut self, cmd: String) {
+        let policy = self.active_thread_policy().clone();
+        self.harness
+            .audit_log
+            .append("pty.exec", &cmd, &policy.summary_badge());
         if let Some(ref bridge) = self.bridge {
-            bridge.send(DaemonCommand::RunLocalCommand { command: cmd });
+            bridge.send(DaemonCommand::RunLocalCommand {
+                command: cmd,
+                workspace_root: self.workspace_root.clone(),
+                policy,
+            });
         } else {
             self.harness.terminal_lines.push(format!("$ {cmd}"));
             self.harness.terminal_lines.push(format!(
-                "[bwrap:{}] queued locally on {DEFAULT_AGENTD_URL}",
-                self.active_sandbox_profile().label()
+                "[sandbox:{}] queued locally on {DEFAULT_AGENTD_URL}",
+                policy.summary_badge()
             ));
         }
     }
@@ -1675,8 +2552,31 @@ impl SonicLinuxApp {
             self.select_thread(tid);
             return;
         }
+        if let Some(skill_id) = id.strip_prefix("skill:") {
+            self.invoke_skill_in_composer(skill_id);
+            return;
+        }
         match id {
             "act:new" => self.new_session(),
+            "act:fork" => {
+                self.fork_selected();
+                self.persist_sessions();
+            }
+            "act:compact" => self.compact_active_context(),
+            "act:rename" => {
+                let sel = self.inbox.selected_id.clone();
+                self.start_rename_thread(&sel);
+            }
+            "act:export" => {
+                let sel = self.inbox.selected_id.clone();
+                let out = self.workspace_root.join(format!("{sel}.md"));
+                self.export_thread_to_path(&sel, &out);
+            }
+            "act:skills-sync" => self.rescan_skills(),
+            "act:git-refresh" => self.refresh_git(),
+            "act:load-model" => self.start_loading_active_model(None),
+            "act:stop-model" => self.stop_local_engine(),
+            "act:settle-done" => self.settle_all_done_threads(),
             "act:speed" => self.toggle_speed_mode(),
             "act:drawer" => self.toggle_drawer(),
             "act:theme" => self.cycle_theme(),
@@ -1976,4 +2876,52 @@ pub fn detect_workspace_root() -> PathBuf {
 
 fn is_sonic_workspace(dir: &Path) -> bool {
     dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir()
+}
+
+/// Scans `workspace_root` up to 4 levels deep for `@file` composer autocomplete suggestions.
+fn scan_workspace_file_index(workspace_root: &Path, max_files: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_workspace_files(workspace_root, workspace_root, 0, 4, max_files, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_workspace_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_files: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > max_depth || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_files {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | "build" | ".worktrees" | "dist" | "__pycache__"
+        ) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_workspace_files(root, &path, depth + 1, max_depth, max_files, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
 }

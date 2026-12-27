@@ -18,7 +18,7 @@ use sonic_agent::DiffLineKind;
 use crate::config::{
     FilesystemJailMode, GpuOffloadTier, KvQuantMode, NetworkIsolation, SettingsSection,
 };
-use crate::harness::AgentRoleStatus;
+use crate::harness::{AgentRoleStatus, SkillOriginFilter};
 use crate::inbox::{SandboxProfile, ThreadNetworkPolicy};
 use crate::state::{OnboardingTab, SonicLinuxApp};
 use crate::theme::{
@@ -141,6 +141,179 @@ fn toggle_pill<S: 'static>(
 #[must_use]
 pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let enabled_cnt = s.harness.skills.iter().filter(|sk| sk.enabled).count();
+    let symlink_cnt = s.harness.skills.iter().filter(|sk| sk.is_symlink).count();
+    let q_low = s.skills_search_input.text.trim().to_ascii_lowercase();
+
+    let filtered: Vec<(usize, &crate::harness::SkillCard)> = s
+        .harness
+        .skills
+        .iter()
+        .enumerate()
+        .filter(|(_, sk)| {
+            let origin_ok = match s.harness.skill_filter {
+                SkillOriginFilter::All => true,
+                SkillOriginFilter::AgentsGlobal => sk.origin_badge == "~/.agents",
+                SkillOriginFilter::Workspace => !sk.origin_badge.starts_with('~'),
+                SkillOriginFilter::Pinned => sk.pinned,
+                SkillOriginFilter::Symlinked => sk.is_symlink,
+                SkillOriginFilter::Enabled => sk.enabled,
+            };
+            if !origin_ok {
+                return false;
+            }
+            if q_low.is_empty() {
+                return true;
+            }
+            sk.id.to_ascii_lowercase().contains(&q_low)
+                || sk.name.to_ascii_lowercase().contains(&q_low)
+                || sk.description.to_ascii_lowercase().contains(&q_low)
+                || sk.origin_badge.to_ascii_lowercase().contains(&q_low)
+                || sk
+                    .repo_source
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(&q_low))
+        })
+        .collect();
+
+    // Filter + search + npx skills native CLI bar
+    let mut filter_chips = row().gap(4.0).flex_wrap().center_y();
+    for f in SkillOriginFilter::ALL {
+        let active = s.harness.skill_filter == f;
+        filter_chips = filter_chips.child(pill_button(
+            t,
+            format!("skills-origin-{}", f.label()),
+            f.label(),
+            active,
+            false,
+            move |app: &mut SonicLinuxApp| app.harness.skill_filter = f,
+        ));
+    }
+
+    let toolbar = col()
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(9.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .radius(7.0)
+                        .fill(t.panel)
+                        .border(t.hairline_width, t.border_strong)
+                        .center_y()
+                        .child(svg_icon(&icons::MAGNIFYING_GLASS, 13.0, t.text_faint))
+                        .child(
+                            text_input(&s.skills_search_input, t.text_xs())
+                                .key("skills-search-input")
+                                .label("Filter skills")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .fill(Color::TRANSPARENT)
+                                .color(t.text)
+                                .placeholder(
+                                    "Filter ~/.agents, symlinks, workspace skills...",
+                                    t.text_faint,
+                                )
+                                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                    &mut app.skills_search_input
+                                })),
+                        ),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(9.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .radius(7.0)
+                        .fill(t.panel)
+                        .border(t.hairline_width, t.border_strong)
+                        .center_y()
+                        .child(svg_icon(&icons::DOWNLOAD, 13.0, t.accent))
+                        .child(
+                            text_input(&s.npx_skills_input, t.mono_xs())
+                                .key("npx-skills-add-input")
+                                .label("Install package with npx skills add")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .fill(Color::TRANSPARENT)
+                                .color(t.text)
+                                .placeholder("npx skills add owner/repo@skill...", t.text_faint)
+                                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                    &mut app.npx_skills_input
+                                }))
+                                .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                                    app.run_npx_skills_install();
+                                }),
+                        ),
+                )
+                .child(pill_button(
+                    t,
+                    "npx-skills-install-btn",
+                    if s.npx_skills_running {
+                        "Installing..."
+                    } else {
+                        "Install via npx"
+                    },
+                    false,
+                    true,
+                    |app: &mut SonicLinuxApp| app.run_npx_skills_install(),
+                ))
+                .child(pill_button(
+                    t,
+                    "skills-rescan-btn",
+                    "Rescan ~/.agents",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.rescan_skills(),
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(filter_chips)
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            "npx-skills-check-btn",
+                            "npx skills check",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.run_npx_skills_args(vec!["check".to_owned()]);
+                            },
+                        ))
+                        .child(pill_button(
+                            t,
+                            "npx-skills-update-btn",
+                            "npx skills update",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.run_npx_skills_args(vec!["update".to_owned(), "-y".to_owned()]);
+                            },
+                        )),
+                ),
+        );
 
     let mut left_list = col()
         .w_full()
@@ -149,9 +322,19 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .fill(t.panel_subtle)
         .border(t.hairline_width, t.border_subtle);
 
-    for (idx, sk) in s.harness.skills.iter().enumerate() {
+    if filtered.is_empty() {
+        left_list = left_list.child(
+            col().w_full().padding(18.0).gap(4.0).child(
+                text("No matching skills found")
+                    .font(t.text_xs_bold())
+                    .color(t.text_muted),
+            ),
+        );
+    }
+
+    for (pos, &(idx, sk)) in filtered.iter().take(120).enumerate() {
         let selected = idx == s.harness.selected_skill_idx;
-        let is_last = idx + 1 == s.harness.skills.len();
+        let is_last = pos + 1 == filtered.len().min(120);
         left_list = left_list.child(
             col()
                 .key(format!("skill-row-{}", sk.id))
@@ -161,8 +344,8 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .cursor(Cursor::Pointer)
                 .w_full()
                 .px(12.0)
-                .py(10.0)
-                .gap(5.0)
+                .py(9.0)
+                .gap(4.5)
                 .fill(if selected {
                     t.surface_active
                 } else {
@@ -184,17 +367,26 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .w_full()
                         .justify_between()
                         .center_y()
+                        .gap(6.0)
                         .child(
                             row()
                                 .gap(6.0)
+                                .min_w(0.0)
+                                .shrink()
                                 .center_y()
-                                .child(status_dot(t, sk.trust.tone(), 6.5))
-                                .child(text(sk.name.clone()).font(t.text_sm_bold()).color(t.text)),
+                                .child(status_dot(t, sk.trust.tone(), 6.0))
+                                .child(
+                                    text(format!("/{}", sk.id))
+                                        .font(t.mono_xs_bold())
+                                        .color(t.text)
+                                        .truncate(),
+                                )
+                                .child(micro_badge(t, sk.origin_badge.clone(), Tone::Neutral)),
                         )
                         .child(pill_button(
                             t,
                             format!("skill-enable-{idx}"),
-                            if sk.enabled { "Enabled" } else { "Disabled" },
+                            if sk.enabled { "On" } else { "Off" },
                             sk.enabled,
                             false,
                             move |app: &mut SonicLinuxApp| app.harness.toggle_skill(idx),
@@ -204,19 +396,38 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     text(sk.description.clone())
                         .font(t.text_xs())
                         .color(t.text_muted)
-                        .wrap(),
+                        .truncate(),
                 )
                 .child(
-                    text(format!("{} · sha256:{}", sk.source, sk.computed_hash))
-                        .font(t.mono_xs())
-                        .color(t.text_faint)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text(if sk.is_symlink {
+                                format!("symlink · {}", sk.source)
+                            } else {
+                                sk.source.clone()
+                            })
+                            .font(t.mono_xs())
+                            .color(t.text_faint)
+                            .truncate(),
+                        )
+                        .child(
+                            text(format!("~{} tok", sk.token_estimate))
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .nowrap(),
+                        ),
                 ),
         );
     }
 
     let preview = if let Some(sk) = s.harness.skills.get(s.harness.selected_skill_idx) {
-        col()
+        let sel_idx = s.harness.selected_skill_idx;
+        let sk_id_use = sk.id.clone();
+        let sk_path_open = sk.source_path.clone();
+        let mut card = col()
             .w_full()
             .padding(16.0)
             .gap(12.0)
@@ -229,29 +440,134 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .pb(8.0)
+                    .gap(8.0)
+                    .pb(10.0)
                     .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_subtle)
                     .child(
-                        row()
-                            .gap(7.0)
-                            .center_y()
-                            .child(svg_icon(&icons::POST_SKILL, 15.0, t.accent))
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
                             .child(
-                                text(format!("{} / SKILL.md", sk.name))
-                                    .font(t.text_body_bold())
-                                    .color(t.text),
+                                row()
+                                    .gap(7.0)
+                                    .center_y()
+                                    .child(svg_icon(&icons::POST_SKILL, 15.0, t.accent))
+                                    .child(
+                                        text(format!("/{}  ·  SKILL.md", sk.id))
+                                            .font(t.text_body_bold())
+                                            .color(t.text)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                text(sk.source_path.display().to_string())
+                                    .font(t.mono_xs())
+                                    .color(t.text_faint)
+                                    .truncate(),
                             ),
                     )
-                    .child(micro_badge(t, sk.trust.label(), sk.trust.tone())),
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .child(pill_button(
+                                t,
+                                "skill-use-in-chat",
+                                format!("Use /{}", sk.id),
+                                false,
+                                true,
+                                move |app: &mut SonicLinuxApp| {
+                                    app.invoke_skill_in_composer(&sk_id_use);
+                                },
+                            ))
+                            .child(pill_button(
+                                t,
+                                "skill-pin-toggle",
+                                if sk.pinned { "Pinned" } else { "Pin" },
+                                sk.pinned,
+                                false,
+                                move |app: &mut SonicLinuxApp| {
+                                    app.harness.toggle_pin_skill(sel_idx);
+                                },
+                            ))
+                            .child(pill_button(
+                                t,
+                                "skill-mode-toggle",
+                                if sk.manual_only {
+                                    "Manual / only"
+                                } else {
+                                    "Smart auto"
+                                },
+                                !sk.manual_only,
+                                false,
+                                move |app: &mut SonicLinuxApp| {
+                                    app.harness.toggle_manual_only_skill(sel_idx);
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(micro_badge(t, sk.origin_badge.clone(), Tone::Accent))
+                    .child(micro_badge(t, sk.trust.label(), sk.trust.tone()))
+                    .child(micro_badge(
+                        t,
+                        format!("~{} tokens", sk.token_estimate),
+                        Tone::Neutral,
+                    ))
+                    .child(if sk.is_symlink {
+                        micro_badge(
+                            t,
+                            format!(
+                                "Symlink -> {}",
+                                sk.symlink_target.as_deref().unwrap_or("linked")
+                            ),
+                            Tone::Info,
+                        )
+                    } else {
+                        rune::el()
+                    })
+                    .child(if let Some(ref repo) = sk.repo_source {
+                        micro_badge(t, format!("npx · {repo}"), Tone::Success)
+                    } else {
+                        rune::el()
+                    })
+                    .child(
+                        row()
+                            .key("skill-open-file")
+                            .role("button")
+                            .label("Open SKILL.md on disk")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(5.0)
+                            .hover(t.hover)
+                            .on_press(move |_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                                let _ = tx.open_path(&sk_path_open);
+                            })
+                            .child(text("Open file").font(t.mono_xs()).color(t.accent)),
+                    ),
             )
             .child(render_markdown(
                 t,
                 format!("skill-md-{}", sk.id),
                 &sk.markdown_preview,
-            ))
+            ));
+
+        if let Some(ref log) = s.npx_skills_log {
+            card = card.child(code_block(t, "npx skills output", log));
+        }
+        card
     } else {
         surface_card(t).child(
-            text("Select a skill to inspect its instructions.")
+            text("Select a skill to inspect its SKILL.md instructions.")
                 .font(t.text_sm())
                 .color(t.text_muted),
         )
@@ -264,17 +580,28 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .h_full()
         .min_h(0.0)
         .padding(24.0)
-        .gap(16.0)
+        .gap(14.0)
         .child(view_header(
             t,
             "Skills Manager",
-            "agentskills.io SKILL.md bundles and skills.sh lock-verified extensions",
-            Some(micro_badge(
-                t,
-                format!("{enabled_cnt}/{} enabled", s.harness.skills.len()),
-                Tone::Accent,
-            )),
+            "Native ~/.agents symlinks, npx skills CLI, /skill invocation & smart intent auto-recognition",
+            Some(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(micro_badge(
+                        t,
+                        format!("{enabled_cnt}/{} enabled", s.harness.skills.len()),
+                        Tone::Accent,
+                    ))
+                    .child(micro_badge(
+                        t,
+                        format!("{symlink_cnt} symlinks"),
+                        Tone::Info,
+                    )),
+            ),
         ))
+        .child(toolbar)
         .child(
             row()
                 .w_full()
@@ -283,7 +610,7 @@ pub fn render_skills_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .gap(16.0)
                 .child(
                     col()
-                        .w(360.0)
+                        .w(370.0)
                         .h_full()
                         .min_h(0.0)
                         .scroll(ScrollSpec::default())

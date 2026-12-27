@@ -6,12 +6,14 @@
 //! - Skills Manager (`SKILL.md` / `skills.sh` trust & preview)
 //! - PTY Terminal buffer & Git Worktree split-diff viewer state
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sonic_agent::{
-    DiffHunk, DiffLine, DiffLineKind, FileChangeKind, FileDiff, SplitDiffRow, build_split_rows,
+    DiffHunk, DiffLine, DiffLineKind, FileChangeKind, FileDiff, InteropAgent, SkillManager,
+    SkillScope, SplitDiffRow, build_split_rows, parse_unified_git_diff, read_agents_skill_lock,
+    sanitize_skill_id,
 };
 
 use crate::inbox::SandboxProfile;
@@ -649,109 +651,307 @@ impl SkillTrust {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SkillOriginFilter {
+    All,
+    AgentsGlobal,
+    Workspace,
+    Pinned,
+    Symlinked,
+    Enabled,
+}
+
+impl SkillOriginFilter {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::AgentsGlobal,
+        Self::Workspace,
+        Self::Pinned,
+        Self::Symlinked,
+        Self::Enabled,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::AgentsGlobal => "~/.agents",
+            Self::Workspace => "Workspace",
+            Self::Pinned => "Pinned",
+            Self::Symlinked => "Symlinks",
+            Self::Enabled => "Enabled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillCard {
     pub id: String,
     pub name: String,
     pub source: String,
+    pub origin_badge: String,
+    pub source_path: PathBuf,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub repo_source: Option<String>,
     pub trust: SkillTrust,
     pub enabled: bool,
+    pub pinned: bool,
+    pub manual_only: bool,
+    pub token_estimate: usize,
+    pub triggers: Vec<String>,
+    pub tags: Vec<String>,
     pub computed_hash: String,
     pub description: String,
     pub markdown_preview: String,
+    pub full_body: String,
+}
+
+/// Skill activated for a chat turn (via explicit `/skill` command, pin, or smart intent match).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivatedSkill {
+    pub id: String,
+    pub name: String,
+    pub origin_badge: String,
+    pub source_path: String,
+    pub reason: String,
+    pub explicit_slash: bool,
+    pub token_estimate: usize,
+    pub instructions: String,
+}
+
+fn format_origin_badge(scope: SkillScope, agent: &InteropAgent) -> String {
+    match (scope, agent) {
+        (SkillScope::Preset, _) => "preset".to_owned(),
+        (SkillScope::User, InteropAgent::Agents) => "~/.agents".to_owned(),
+        (SkillScope::User, InteropAgent::Sonic) => "~/.sonic".to_owned(),
+        (SkillScope::User, InteropAgent::Claude) => "~/.claude".to_owned(),
+        (SkillScope::User, InteropAgent::Cursor) => "~/.cursor".to_owned(),
+        (SkillScope::User, InteropAgent::Gemini) => "~/.gemini".to_owned(),
+        (SkillScope::User, InteropAgent::OpenCode) => "~/.opencode".to_owned(),
+        (SkillScope::User, InteropAgent::Copilot | InteropAgent::GitHub) => "~/.copilot".to_owned(),
+        (SkillScope::User, InteropAgent::Custom(n)) => format!("~/.{n}"),
+        (SkillScope::Workspace, InteropAgent::Agents) => ".agents".to_owned(),
+        (SkillScope::Workspace, InteropAgent::Sonic) => ".sonic".to_owned(),
+        (SkillScope::Workspace, InteropAgent::Claude) => ".claude".to_owned(),
+        (SkillScope::Workspace, InteropAgent::Cursor) => ".cursor".to_owned(),
+        (SkillScope::Workspace, InteropAgent::Gemini) => ".gemini".to_owned(),
+        (SkillScope::Workspace, InteropAgent::OpenCode) => ".opencode".to_owned(),
+        (SkillScope::Workspace, InteropAgent::Copilot | InteropAgent::GitHub) => {
+            ".github".to_owned()
+        }
+        (SkillScope::Workspace, InteropAgent::Custom(n)) => format!(".{n}"),
+    }
+}
+
+fn detect_symlink_info(skill_md: &Path) -> (bool, Option<String>) {
+    let check_path = |p: &Path| -> Option<String> {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        if meta.file_type().is_symlink() {
+            return Some(
+                std::fs::read_link(p)
+                    .map(|t| t.display().to_string())
+                    .unwrap_or_else(|_| "symlink".to_owned()),
+            );
+        }
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            let norm_p = p.to_string_lossy().replace("\\\\?\\", "");
+            let norm_c = canon.to_string_lossy().replace("\\\\?\\", "");
+            if !norm_p.eq_ignore_ascii_case(&norm_c)
+                && p.parent()
+                    .and_then(|par| std::fs::canonicalize(par).ok())
+                    .is_some_and(|pc| {
+                        let pc_s = pc.to_string_lossy().replace("\\\\?\\", "");
+                        !norm_c.starts_with(&pc_s)
+                    })
+            {
+                return Some(norm_c);
+            }
+        }
+        None
+    };
+
+    if let Some(target) = check_path(skill_md) {
+        return (true, Some(target));
+    }
+    if let Some(dir) = skill_md.parent()
+        && let Some(target) = check_path(dir)
+    {
+        return (true, Some(target));
+    }
+    (false, None)
+}
+
+/// Discovers real skills for a given workspace and optional home directory.
+/// When `home` is `Some`, scans `~/.agents/skills` (including `npx skills` symlinks & Windows
+/// NTFS junctions), `~/.sonic/skills`, `~/.claude/skills`, `~/.cursor/skills`, `~/.gemini/skills`,
+/// `~/.config/opencode/skills`, and `~/.agents/.skill-lock.json` alongside workspace roots.
+#[must_use]
+pub fn discover_real_skills_with_home(
+    workspace_root: &Path,
+    home: Option<&Path>,
+) -> (SkillManager, Vec<SkillCard>) {
+    let lock_map = home.map(read_agents_skill_lock).unwrap_or_default();
+
+    let mut mgr = if let Some(h) = home {
+        SkillManager::with_full_interop_roots(workspace_root, Some(h), None)
+    } else {
+        let mut m = SkillManager::new();
+        m.add_typed_search_root(
+            SkillScope::Preset,
+            InteropAgent::Sonic,
+            workspace_root.join("presets").join("skills"),
+        );
+        for agent in [
+            InteropAgent::Agents,
+            InteropAgent::Claude,
+            InteropAgent::Cursor,
+            InteropAgent::GitHub,
+            InteropAgent::Gemini,
+            InteropAgent::Sonic,
+        ] {
+            if let Some(dir) = agent.project_skills_dir(workspace_root) {
+                m.add_typed_search_root(SkillScope::Workspace, agent, dir);
+            }
+        }
+        m
+    };
+    let _ = mgr.discover();
+
+    let mut cards: Vec<SkillCard> = mgr
+        .list()
+        .into_iter()
+        .map(|sk| {
+            let origin_badge = format_origin_badge(sk.origin.scope, &sk.origin.agent);
+            let (is_symlink, symlink_target) = detect_symlink_info(&sk.source_path);
+            let lock_entry = lock_map
+                .get(&sk.id)
+                .or_else(|| lock_map.get(&sk.metadata.name));
+            let repo_source = lock_entry
+                .filter(|e| !e.source.is_empty())
+                .map(|e| e.source.clone());
+            let trust = if lock_entry.is_some()
+                || sk.origin.scope == SkillScope::Preset
+                || sk.origin.agent == InteropAgent::Sonic
+            {
+                SkillTrust::Verified
+            } else {
+                SkillTrust::Local
+            };
+            let source = if let Some(ref repo) = repo_source {
+                format!("{origin_badge} · {repo}")
+            } else if is_symlink {
+                format!("{origin_badge} · symlink")
+            } else {
+                format!("{origin_badge}/skills/{}", sk.id)
+            };
+            let computed_hash = lock_entry
+                .filter(|e| !e.skill_folder_hash.is_empty())
+                .map(|e| e.skill_folder_hash.chars().take(16).collect())
+                .unwrap_or_else(|| sha256_hex(sk.body.as_bytes())[..16].to_owned());
+            let description = if sk.metadata.description.trim().is_empty() {
+                sk.body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .unwrap_or("Local SKILL.md instruction set")
+                    .chars()
+                    .take(180)
+                    .collect()
+            } else {
+                sk.metadata.description.clone()
+            };
+            let preview: String = sk.body.chars().take(4_000).collect();
+
+            SkillCard {
+                id: sk.id.clone(),
+                name: sk.metadata.name.clone(),
+                source,
+                origin_badge,
+                source_path: sk.source_path.clone(),
+                is_symlink,
+                symlink_target,
+                repo_source,
+                trust,
+                enabled: sk.enabled,
+                pinned: sk.pinned,
+                manual_only: sk.manual_only,
+                token_estimate: sk.token_estimate,
+                triggers: sk.metadata.triggers.clone(),
+                tags: sk.metadata.tags.clone(),
+                computed_hash,
+                description,
+                markdown_preview: preview,
+                full_body: sk.body.clone(),
+            }
+        })
+        .collect();
+
+    cards.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| a.id.cmp(&b.id)));
+    (mgr, cards)
+}
+
+/// Discovers ALL real skills across `~/.agents/skills` (including `npx skills` symlinks & Windows
+/// NTFS junctions), `~/.sonic/skills`, `.agents/skills`, `.sonic/skills`, `.claude/skills`,
+/// `.cursor/skills`, `.gemini/skills`, `.opencode/skills`, and `presets/skills`, enriched with
+/// lock metadata from `~/.agents/.skill-lock.json`.
+#[must_use]
+pub fn discover_real_skills(workspace_root: &Path) -> (SkillManager, Vec<SkillCard>) {
+    let home = dirs::home_dir();
+    discover_real_skills_with_home(workspace_root, home.as_deref())
 }
 
 #[must_use]
 pub fn load_skills_catalog(workspace_root: &Path) -> Vec<SkillCard> {
-    let mut cards = vec![
+    let (_, real_cards) = discover_real_skills(workspace_root);
+    if !real_cards.is_empty() {
+        return real_cards;
+    }
+
+    vec![
         SkillCard {
             id: "rust-craft".to_owned(),
             name: "rust-craft".to_owned(),
             source: ".sonic/skills/rust-craft/SKILL.md".to_owned(),
+            origin_badge: ".sonic".to_owned(),
+            source_path: workspace_root.join(".sonic/skills/rust-craft/SKILL.md"),
+            is_symlink: false,
+            symlink_target: None,
+            repo_source: None,
             trust: SkillTrust::Verified,
             enabled: true,
+            pinned: false,
+            manual_only: false,
+            token_estimate: 180,
+            triggers: vec!["rust".to_owned(), "clippy".to_owned()],
+            tags: vec!["rust".to_owned()],
             computed_hash: sha256_hex(b"sonic:skill:rust-craft:v1")[..16].to_owned(),
             description: "Zero-suppression Rust clippy/fmt/test discipline & deep modules".to_owned(),
-            markdown_preview: "---\nname: rust-craft\ntrust: verified\n---\n# Rust Craft\n- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.\n- Never insert `#[allow(...)]` or weaken lint config.\n- Prefer explicit `Result` propagation over `.unwrap()`.".to_owned(),
+            markdown_preview: "# Rust Craft\n- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.\n- Never insert `#[allow(...)]` or weaken lint config.\n- Prefer explicit `Result` propagation over `.unwrap()`.".to_owned(),
+            full_body: "# Rust Craft\n- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.\n- Never insert `#[allow(...)]` or weaken lint config.\n- Prefer explicit `Result` propagation over `.unwrap()`.".to_owned(),
         },
         SkillCard {
             id: "linux-sandbox-audit".to_owned(),
             name: "linux-sandbox-audit".to_owned(),
             source: ".sonic/skills/linux-sandbox-audit/SKILL.md".to_owned(),
+            origin_badge: ".sonic".to_owned(),
+            source_path: workspace_root.join(".sonic/skills/linux-sandbox-audit/SKILL.md"),
+            is_symlink: false,
+            symlink_target: None,
+            repo_source: None,
             trust: SkillTrust::Verified,
             enabled: true,
+            pinned: false,
+            manual_only: false,
+            token_estimate: 160,
+            triggers: vec!["sandbox".to_owned(), "seccomp".to_owned()],
+            tags: vec!["security".to_owned()],
             computed_hash: sha256_hex(b"sonic:skill:linux-sandbox-audit:v1")[..16].to_owned(),
             description: "Verify bwrap namespaces, seccomp-bpf filters, cgroups v2 & hash-chained logs".to_owned(),
-            markdown_preview: "---\nname: linux-sandbox-audit\ntrust: verified\n---\n# Linux Sandbox Audit\n- Enforce `--unshare-all` and loopback-only network in Strict profile.\n- Deny access to `~/.ssh`, `~/.aws`, and `**/.env`.\n- Verify SHA-256 hash chain before session settlement.".to_owned(),
+            markdown_preview: "# Linux Sandbox Audit\n- Enforce `--unshare-all` and loopback-only network in Strict profile.\n- Deny access to `~/.ssh`, `~/.aws`, and `**/.env`.\n- Verify SHA-256 hash chain before session settlement.".to_owned(),
+            full_body: "# Linux Sandbox Audit\n- Enforce `--unshare-all` and loopback-only network in Strict profile.\n- Deny access to `~/.ssh`, `~/.aws`, and `**/.env`.\n- Verify SHA-256 hash chain before session settlement.".to_owned(),
         },
-        SkillCard {
-            id: "skills-sh-interop".to_owned(),
-            name: "skills-sh-interop".to_owned(),
-            source: "skills.sh · agentskills.io".to_owned(),
-            trust: SkillTrust::Verified,
-            enabled: true,
-            computed_hash: sha256_hex(b"sonic:skill:skills-sh-interop:v1")[..16].to_owned(),
-            description: "Import & lock SKILL.md bundles with skills-lock.json computedHash".to_owned(),
-            markdown_preview: "---\nname: skills-sh-interop\nsource: skills.sh\n---\n# skills.sh Interop\n- Reads `.sonic/skills/` and mirrors symlinked agentskills.io bundles.\n- Pin every imported skill with SHA-256 `computedHash` in `skills-lock.json`.".to_owned(),
-        },
-        SkillCard {
-            id: "lsp-fix-loop".to_owned(),
-            name: "lsp-fix-loop".to_owned(),
-            source: ".sonic/skills/lsp-fix-loop/SKILL.md".to_owned(),
-            trust: SkillTrust::Local,
-            enabled: true,
-            computed_hash: sha256_hex(b"sonic:skill:lsp-fix-loop:v1")[..16].to_owned(),
-            description: "Automated triage & Fix-All across 18 LSPs and 32 static checkers".to_owned(),
-            markdown_preview: "---\nname: lsp-fix-loop\ntrust: local\n---\n# LSP & Checker Fix Loop\n1. Collect diagnostics from active LSP servers and checkers.\n2. Apply safe autofixes (`rustfmt`, `ruff --fix`, `biome`, `shfmt`).\n3. Re-verify zero warnings.".to_owned(),
-        },
-        SkillCard {
-            id: "git-worktree-flow".to_owned(),
-            name: "git-worktree-flow".to_owned(),
-            source: ".sonic/skills/git-worktree-flow/SKILL.md".to_owned(),
-            trust: SkillTrust::Local,
-            enabled: true,
-            computed_hash: sha256_hex(b"sonic:skill:git-worktree-flow:v1")[..16].to_owned(),
-            description: "Isolate every agent session inside a dedicated git worktree".to_owned(),
-            markdown_preview: "---\nname: git-worktree-flow\ntrust: local\n---\n# Git Worktree Isolation\n- Create `.worktrees/<branch>` per session.\n- Review side-by-side split diffs before merging.\n- Never push to remote unless explicitly requested.".to_owned(),
-        },
-        SkillCard {
-            id: "community-shader-helper".to_owned(),
-            name: "community-shader-helper".to_owned(),
-            source: "skills.sh · community".to_owned(),
-            trust: SkillTrust::Untrusted,
-            enabled: false,
-            computed_hash: sha256_hex(b"sonic:skill:community-shader:v1")[..16].to_owned(),
-            description: "Community WGSL/Vulkan shader helper (disabled until reviewed)".to_owned(),
-            markdown_preview: "---\nname: community-shader-helper\ntrust: review-required\n---\n# Review Required\nInspect instructions before enabling in Strict sandbox sessions.".to_owned(),
-        },
-    ];
-
-    // Also pick up any real `.sonic/skills/*/SKILL.md` in workspace if present.
-    let skills_dir = workspace_root.join(".sonic").join("skills");
-    if let Ok(entries) = std::fs::read_dir(&skills_dir) {
-        for entry in entries.flatten() {
-            let skill_md = entry.path().join("SKILL.md");
-            if skill_md.is_file()
-                && let Ok(content) = std::fs::read_to_string(&skill_md)
-            {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !cards.iter().any(|c| c.name == name) {
-                    cards.push(SkillCard {
-                        id: format!("ws-{name}"),
-                        name: name.clone(),
-                        source: format!(".sonic/skills/{name}/SKILL.md"),
-                        trust: SkillTrust::Local,
-                        enabled: true,
-                        computed_hash: sha256_hex(content.as_bytes())[..16].to_owned(),
-                        description: "Workspace local SKILL.md".to_owned(),
-                        markdown_preview: content.chars().take(480).collect(),
-                    });
-                }
-            }
-        }
-    }
-
-    cards
+    ]
 }
 
 // ---- 5. Worktrees & Split Diff Sample ----
@@ -902,7 +1102,9 @@ pub struct HarnessState {
     pub lsp_servers: Vec<LspServerEntry>,
     pub checkers: Vec<CheckerEntry>,
     pub diagnostics: Vec<DiagnosticItem>,
+    pub skill_manager: SkillManager,
     pub skills: Vec<SkillCard>,
+    pub skill_filter: SkillOriginFilter,
     pub selected_skill_idx: usize,
     pub audit_log: HashChainedAuditLog,
     pub worktrees: Vec<WorktreeSummary>,
@@ -913,12 +1115,20 @@ pub struct HarnessState {
 impl HarnessState {
     #[must_use]
     pub fn initialize(workspace_root: &Path) -> Self {
+        let (skill_manager, real_cards) = discover_real_skills_with_home(workspace_root, None);
+        let skills = if real_cards.is_empty() {
+            load_skills_catalog(workspace_root)
+        } else {
+            real_cards
+        };
         Self {
             swarm: default_swarm_roster(),
             lsp_servers: default_lsp_servers(),
             checkers: default_checkers(),
             diagnostics: default_diagnostics(),
-            skills: load_skills_catalog(workspace_root),
+            skill_manager,
+            skills,
+            skill_filter: SkillOriginFilter::All,
             selected_skill_idx: 0,
             audit_log: HashChainedAuditLog::new_seeded(),
             worktrees: default_worktrees(),
@@ -933,7 +1143,8 @@ impl HarnessState {
     }
 
     /// Clean live workstation state with zero fake running swarm tasks, zero fake diagnostics,
-    /// and zero fake dirty diffs.
+    /// and real discovered skills (`~/.agents/skills` symlinks, `.sonic/skills`, `.agents/skills`)
+    /// plus real git worktree/diff status.
     #[must_use]
     pub fn initialize_live(workspace_root: &Path) -> Self {
         let mut swarm = default_swarm_roster();
@@ -959,12 +1170,15 @@ impl HarnessState {
             &workspace_root.display().to_string(),
             "ALLOW (loopback-only)",
         );
-        Self {
+        let (skill_manager, skills) = discover_real_skills(workspace_root);
+        let mut state = Self {
             swarm,
             lsp_servers,
             checkers,
             diagnostics: Vec::new(),
-            skills: load_skills_catalog(workspace_root),
+            skill_manager,
+            skills,
+            skill_filter: SkillOriginFilter::All,
             selected_skill_idx: 0,
             audit_log,
             worktrees: Vec::new(),
@@ -972,6 +1186,192 @@ impl HarnessState {
             terminal_lines: vec![
                 "Sonic local sandbox terminal ready. Type a command below.".to_owned(),
             ],
+        };
+        state.refresh_real_git_worktrees(workspace_root);
+        state
+    }
+
+    /// Reloads all skills from `~/.agents/skills` (including `npx skills` symlinks & junctions),
+    /// workspace roots, and presets while preserving enabled/pinned flags.
+    pub fn reload_skills(&mut self, workspace_root: &Path) -> usize {
+        let prev_enabled: std::collections::HashMap<String, (bool, bool, bool)> = self
+            .skills
+            .iter()
+            .map(|s| (s.id.clone(), (s.enabled, s.pinned, s.manual_only)))
+            .collect();
+        let (mut mgr, mut cards) = discover_real_skills(workspace_root);
+        for card in &mut cards {
+            if let Some(&(en, pin, manual)) = prev_enabled.get(&card.id) {
+                card.enabled = en;
+                card.pinned = pin;
+                card.manual_only = manual;
+                let _ = mgr.toggle_skill(&card.id, en);
+                let _ = mgr.pin_skill(&card.id, pin);
+                let _ = mgr.set_manual_only(&card.id, manual);
+            }
+        }
+        cards.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| a.id.cmp(&b.id)));
+        let count = cards.len();
+        self.skill_manager = mgr;
+        self.skills = cards;
+        if self.selected_skill_idx >= self.skills.len() {
+            self.selected_skill_idx = 0;
+        }
+        self.audit_log
+            .append("skills.rescan", &format!("{count} skills loaded"), "ALLOW");
+        count
+    }
+
+    /// Resolves skills for a user prompt: explicit `/skill` invocation + pinned skills +
+    /// smart intent/description/trigger auto-recognition.
+    #[must_use]
+    pub fn resolve_skills_for_prompt(&self, prompt: &str) -> (Vec<ActivatedSkill>, String) {
+        let mut effective_prompt = prompt.to_owned();
+        if let Some((sk, remainder)) = self.skill_manager.parse_slash_skill_invocation(prompt) {
+            effective_prompt = if remainder.is_empty() {
+                format!("Execute the `/{}` skill workflow for this session.", sk.id)
+            } else {
+                remainder
+            };
+        }
+
+        let matches = self.skill_manager.match_skills_scored(prompt, 3);
+        let mut activated = Vec::new();
+        for m in matches {
+            if let Some(card) = self.skills.iter().find(|c| c.id == m.id && c.enabled) {
+                activated.push(ActivatedSkill {
+                    id: card.id.clone(),
+                    name: card.name.clone(),
+                    origin_badge: card.origin_badge.clone(),
+                    source_path: card.source_path.display().to_string(),
+                    reason: m.reason,
+                    explicit_slash: m.explicit_slash,
+                    token_estimate: card.token_estimate,
+                    instructions: card.full_body.clone(),
+                });
+            }
+        }
+        (activated, effective_prompt)
+    }
+
+    /// Looks up a single enabled skill by ID/name (used by the model's `use_skill` tool).
+    #[must_use]
+    pub fn find_skill_card(&self, query: &str) -> Option<&SkillCard> {
+        let slug = sanitize_skill_id(query);
+        self.skills
+            .iter()
+            .find(|s| s.enabled && (s.id == slug || s.name.eq_ignore_ascii_case(query.trim())))
+    }
+
+    /// Toggles a skill's enabled state and logs it to the sandbox audit chain.
+    pub fn toggle_skill(&mut self, idx: usize) {
+        if let Some(skill) = self.skills.get_mut(idx) {
+            skill.enabled = !skill.enabled;
+            let state_word = if skill.enabled { "ENABLED" } else { "DISABLED" };
+            let target = skill.id.clone();
+            let _ = self.skill_manager.toggle_skill(&target, skill.enabled);
+            self.audit_log.append("skill.toggle", &target, state_word);
+        }
+    }
+
+    /// Pins/unpins a skill so it is always active in the session prompt.
+    pub fn toggle_pin_skill(&mut self, idx: usize) {
+        if let Some(skill) = self.skills.get_mut(idx) {
+            skill.pinned = !skill.pinned;
+            let state_word = if skill.pinned { "PINNED" } else { "UNPINNED" };
+            let target = skill.id.clone();
+            let _ = self.skill_manager.pin_skill(&target, skill.pinned);
+            self.audit_log.append("skill.pin", &target, state_word);
+        }
+    }
+
+    /// Toggles auto-matching vs manual-only (`/` required) for a skill.
+    pub fn toggle_manual_only_skill(&mut self, idx: usize) {
+        if let Some(skill) = self.skills.get_mut(idx) {
+            skill.manual_only = !skill.manual_only;
+            let state_word = if skill.manual_only {
+                "MANUAL_ONLY"
+            } else {
+                "AUTO_MATCH"
+            };
+            let target = skill.id.clone();
+            let _ = self
+                .skill_manager
+                .set_manual_only(&target, skill.manual_only);
+            self.audit_log.append("skill.mode", &target, state_word);
+        }
+    }
+
+    /// Queries real `git branch`, `git status --porcelain`, `git worktree list`, and `git diff`
+    /// in `workspace_root` to populate live worktree & split-diff views.
+    pub fn refresh_real_git_worktrees(&mut self, workspace_root: &Path) {
+        let branch = run_git_capture(workspace_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_else(|| "main".to_owned());
+        let status_out =
+            run_git_capture(workspace_root, &["status", "--porcelain"]).unwrap_or_default();
+        let dirty_files = status_out.lines().filter(|l| !l.trim().is_empty()).count();
+        let diff_raw = run_git_capture(workspace_root, &["diff"]).unwrap_or_default();
+        let diffs = if diff_raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_unified_git_diff(&diff_raw)
+        };
+        let ws_name = workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_owned();
+
+        let mut list = vec![WorktreeSummary {
+            name: ws_name,
+            branch,
+            path: workspace_root.display().to_string(),
+            ahead: 0,
+            dirty_files,
+            diffs,
+        }];
+
+        if let Some(wt_out) = run_git_capture(workspace_root, &["worktree", "list", "--porcelain"])
+        {
+            let mut cur_path: Option<String> = None;
+            let mut cur_branch: Option<String> = None;
+            let push_wt =
+                |list: &mut Vec<WorktreeSummary>, path: Option<String>, br: Option<String>| {
+                    let Some(p) = path else {
+                        return;
+                    };
+                    if list.iter().any(|w| w.path.eq_ignore_ascii_case(&p)) {
+                        return;
+                    }
+                    let name = Path::new(&p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("worktree")
+                        .to_owned();
+                    list.push(WorktreeSummary {
+                        name,
+                        branch: br.unwrap_or_else(|| "detached".to_owned()),
+                        path: p,
+                        ahead: 0,
+                        dirty_files: 0,
+                        diffs: Vec::new(),
+                    });
+                };
+            for line in wt_out.lines() {
+                if let Some(p) = line.strip_prefix("worktree ") {
+                    push_wt(&mut list, cur_path.take(), cur_branch.take());
+                    cur_path = Some(p.trim().to_owned());
+                } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+                    cur_branch = Some(b.trim().to_owned());
+                }
+            }
+            push_wt(&mut list, cur_path.take(), cur_branch.take());
+        }
+
+        self.worktrees = list;
+        if self.selected_worktree_idx >= self.worktrees.len() {
+            self.selected_worktree_idx = 0;
         }
     }
 
@@ -1010,16 +1410,6 @@ impl HarnessState {
             .count()
     }
 
-    /// Toggles a skill's enabled state and logs it to the sandbox audit chain.
-    pub fn toggle_skill(&mut self, idx: usize) {
-        if let Some(skill) = self.skills.get_mut(idx) {
-            skill.enabled = !skill.enabled;
-            let state_word = if skill.enabled { "ENABLED" } else { "DISABLED" };
-            let target = skill.name.clone();
-            self.audit_log.append("skill.toggle", &target, state_word);
-        }
-    }
-
     /// Cycles a sub-agent role's status (Idle -> Running -> Completed -> Idle).
     pub fn cycle_agent_status(&mut self, idx: usize) {
         if let Some(role) = self.swarm.get_mut(idx) {
@@ -1033,6 +1423,21 @@ impl HarnessState {
             self.audit_log.append("swarm.status", &target, &status_str);
         }
     }
+}
+
+fn run_git_capture(cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex (zero extra crate dependencies).

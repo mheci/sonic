@@ -392,6 +392,49 @@ impl InboxFilter {
     }
 }
 
+/// Sort ordering for Inbox Sidebar V2 threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum InboxSort {
+    #[default]
+    Recent,
+    UnreadFirst,
+    Attention,
+    TokensDesc,
+    TitleAsc,
+}
+
+impl InboxSort {
+    pub const ALL: [Self; 5] = [
+        Self::Recent,
+        Self::UnreadFirst,
+        Self::Attention,
+        Self::TokensDesc,
+        Self::TitleAsc,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::UnreadFirst => "Unread",
+            Self::Attention => "Attention",
+            Self::TokensDesc => "Largest",
+            Self::TitleAsc => "A–Z",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Recent => Self::UnreadFirst,
+            Self::UnreadFirst => Self::Attention,
+            Self::Attention => Self::TokensDesc,
+            Self::TokensDesc => Self::TitleAsc,
+            Self::TitleAsc => Self::Recent,
+        }
+    }
+}
+
 /// Non-blocking inline permission prompt docked above the composer (opencode-desktop pattern).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
@@ -432,6 +475,13 @@ pub enum TimelineEntryKind {
     EngineAction {
         model_name: String,
         pending_prompt: String,
+    },
+    SkillActivated {
+        skill_id: String,
+        origin_badge: String,
+        reason: String,
+        explicit_slash: bool,
+        token_estimate: usize,
     },
 }
 
@@ -475,6 +525,8 @@ pub struct InboxThread {
     pub settled_reason: Option<SettledReason>,
     pub snoozed_until: Option<DateTime<Utc>>,
     pub timeline: Vec<TimelineEntry>,
+    #[serde(default)]
+    pub bookmarked_entries: Vec<String>,
 }
 
 impl InboxThread {
@@ -536,15 +588,74 @@ pub struct InboxState {
     pub threads: Vec<InboxThread>,
     pub selected_id: String,
     pub filter: InboxFilter,
+    pub sort: InboxSort,
+    pub group_by_project: bool,
     pub search_query: String,
     pub snoozed_expanded: bool,
     pub settled_expanded: bool,
     pub bulk_mode: bool,
+    pub deleted_undo: Option<InboxThread>,
     pub now: DateTime<Utc>,
     next_seq: usize,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedInboxSessions {
+    version: u32,
+    selected_id: String,
+    threads: Vec<InboxThread>,
+}
+
 impl InboxState {
+    /// Default persistence path (`~/.sonic/sessions.json`).
+    #[must_use]
+    pub fn default_sessions_path() -> std::path::PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".sonic")
+            .join("sessions.json")
+    }
+
+    /// Saves active sessions cleanly to disk (best-effort atomic write).
+    pub fn save_to_disk(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let payload = PersistedInboxSessions {
+            version: 1,
+            selected_id: self.selected_id.clone(),
+            threads: self.threads.clone(),
+        };
+        let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+
+    /// Loads persisted sessions from disk if present, otherwise returns a clean empty inbox.
+    #[must_use]
+    pub fn load_or_empty(path: &Path, workspace_root: &Path, now: DateTime<Utc>) -> Self {
+        let mut inbox = Self::empty(workspace_root, now);
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return inbox;
+        };
+        let Ok(doc) = serde_json::from_str::<PersistedInboxSessions>(&raw) else {
+            return inbox;
+        };
+        for thr in &doc.threads {
+            if !thr.project.is_empty() && !inbox.projects.iter().any(|p| p == &thr.project) {
+                inbox.projects.push(thr.project.clone());
+            }
+        }
+        inbox.next_seq = doc.threads.len() + 1;
+        inbox.threads = doc.threads;
+        if inbox.threads.iter().any(|t| t.id == doc.selected_id) {
+            inbox.selected_id = doc.selected_id;
+        } else if let Some(first) = inbox.threads.first() {
+            inbox.selected_id = first.id.clone();
+        }
+        inbox.apply_auto_settle(now);
+        inbox
+    }
+
     /// Creates a clean empty inbox for live startup (zero fake/placeholder threads).
     #[must_use]
     pub fn empty(workspace_root: &Path, now: DateTime<Utc>) -> Self {
@@ -560,10 +671,13 @@ impl InboxState {
             selected_id: String::new(),
             threads: Vec::new(),
             filter: InboxFilter::All,
+            sort: InboxSort::Recent,
+            group_by_project: false,
             search_query: String::new(),
             snoozed_expanded: false,
             settled_expanded: false,
             bulk_mode: false,
+            deleted_undo: None,
             now,
             next_seq: 1,
         }
@@ -611,6 +725,7 @@ impl InboxState {
                 settled_at: None,
                 settled_reason: None,
                 snoozed_until: None,
+                bookmarked_entries: Vec::new(),
                 timeline: vec![
                     TimelineEntry {
                         id: "tl-1".to_owned(),
@@ -708,6 +823,7 @@ impl InboxState {
                 settled_at: None,
                 settled_reason: None,
                 snoozed_until: None,
+                bookmarked_entries: Vec::new(),
                 timeline: vec![
                     TimelineEntry {
                         id: "tl-s1".to_owned(),
@@ -756,6 +872,7 @@ impl InboxState {
                 settled_at: None,
                 settled_reason: None,
                 snoozed_until: None,
+                bookmarked_entries: Vec::new(),
                 timeline: vec![
                     TimelineEntry {
                         id: "tl-m1".to_owned(),
@@ -797,6 +914,7 @@ impl InboxState {
                 settled_at: None,
                 settled_reason: None,
                 snoozed_until: None,
+                bookmarked_entries: Vec::new(),
                 timeline: vec![TimelineEntry {
                     id: "tl-n1".to_owned(),
                     timestamp: "04:10".to_owned(),
@@ -833,6 +951,7 @@ impl InboxState {
                 settled_at: None,
                 settled_reason: None,
                 snoozed_until: None,
+                bookmarked_entries: Vec::new(),
                 timeline: vec![TimelineEntry {
                     id: "tl-p1".to_owned(),
                     timestamp: "Yesterday".to_owned(),
@@ -869,6 +988,7 @@ impl InboxState {
                 settled_at: None,
                 settled_reason: None,
                 snoozed_until: None,
+                bookmarked_entries: Vec::new(),
                 timeline: vec![TimelineEntry {
                     id: "tl-o1".to_owned(),
                     timestamp: "5d ago".to_owned(),
@@ -887,10 +1007,13 @@ impl InboxState {
             selected_id: "thr-desktop-shell".to_owned(),
             threads,
             filter: InboxFilter::All,
+            sort: InboxSort::Recent,
+            group_by_project: false,
             search_query: String::new(),
             snoozed_expanded: false,
             settled_expanded: false,
             bulk_mode: false,
+            deleted_undo: None,
             now,
             next_seq: 1,
         };
@@ -1266,6 +1389,7 @@ impl InboxState {
             settled_reason: None,
             snoozed_until: None,
             timeline: Vec::new(),
+            bookmarked_entries: Vec::new(),
         };
         self.threads.insert(0, thread);
         self.selected_id = id.clone();
@@ -1305,8 +1429,249 @@ impl InboxState {
         self.active_project = self.projects[next].clone();
     }
 
-    /// Returns matching threads grouped into exact T3 Code Sidebar-V2 buckets:
-    /// `(pinned_active, unpinned_active, snoozed, settled)`.
+    /// Renames a thread in place.
+    pub fn rename_thread(&mut self, id: &str, new_title: &str) -> bool {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(thr) = self.threads.iter_mut().find(|t| t.id == id) {
+            thr.title = trimmed.chars().take(80).collect();
+            thr.updated_at = Utc::now();
+            return true;
+        }
+        false
+    }
+
+    /// Deletes a thread and stores it in `deleted_undo` for one-click recovery.
+    pub fn delete_thread(&mut self, id: &str) -> Option<InboxThread> {
+        let pos = self.threads.iter().position(|t| t.id == id)?;
+        let removed = self.threads.remove(pos);
+        self.deleted_undo = Some(removed.clone());
+        if self.selected_id == id {
+            self.selected_id = self
+                .threads
+                .get(pos)
+                .or_else(|| self.threads.first())
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+        }
+        Some(removed)
+    }
+
+    /// Restores the most recently deleted thread.
+    pub fn undo_delete(&mut self) -> Option<String> {
+        let restored = self.deleted_undo.take()?;
+        let id = restored.id.clone();
+        self.threads.insert(0, restored);
+        self.selected_id = id.clone();
+        Some(id)
+    }
+
+    /// Forks a thread up to and including a specific timeline entry ID.
+    pub fn fork_thread_at(&mut self, id: &str, up_to_entry_id: &str) -> Option<String> {
+        let orig = self.threads.iter().find(|t| t.id == id)?.clone();
+        let cutoff = orig
+            .timeline
+            .iter()
+            .position(|e| e.id == up_to_entry_id)
+            .map(|idx| idx + 1)
+            .unwrap_or(orig.timeline.len());
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let new_id = format!("thr-fork-{seq}");
+        let now = Utc::now();
+        self.now = now;
+        let forked = InboxThread {
+            id: new_id.clone(),
+            title: format!("{} (branch #{seq})", orig.title),
+            branch: format!("{}-fork-{seq}", orig.branch),
+            status: ThreadStatus::NeedsMe,
+            pre_settle_status: ThreadStatus::NeedsMe,
+            unread: false,
+            pinned: false,
+            bulk_selected: false,
+            pending_approval: None,
+            settled_at: None,
+            settled_reason: None,
+            snoozed_until: None,
+            updated_at: now,
+            next_action: "Branched from message".to_owned(),
+            timeline: orig.timeline.into_iter().take(cutoff).collect(),
+            ..orig
+        };
+        self.threads.insert(0, forked);
+        self.selected_id = new_id.clone();
+        Some(new_id)
+    }
+
+    /// Toggles a bookmark on a timeline entry inside a thread.
+    pub fn toggle_bookmark(&mut self, thread_id: &str, entry_id: &str) -> bool {
+        let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        if let Some(pos) = thr.bookmarked_entries.iter().position(|e| e == entry_id) {
+            thr.bookmarked_entries.remove(pos);
+            false
+        } else {
+            thr.bookmarked_entries.push(entry_id.to_owned());
+            true
+        }
+    }
+
+    /// Compacts older messages in a thread into a single concise summary block, reclaiming context tokens.
+    pub fn compact_thread_context(&mut self, id: &str) -> Option<u64> {
+        let thr = self.threads.iter_mut().find(|t| t.id == id)?;
+        if thr.timeline.len() <= 4 {
+            return None;
+        }
+        let keep_tail = 4usize;
+        let split_at = thr.timeline.len().saturating_sub(keep_tail);
+        let older: Vec<TimelineEntry> = thr.timeline.drain(0..split_at).collect();
+        let mut highlights = Vec::new();
+        for entry in &older {
+            let prefix = match &entry.kind {
+                TimelineEntryKind::UserPrompt => "User",
+                TimelineEntryKind::AssistantReply { .. } => "Assistant",
+                TimelineEntryKind::ToolCall { tool_name, .. } => tool_name.as_str(),
+                TimelineEntryKind::SkillActivated { skill_id, .. } => skill_id.as_str(),
+                _ => continue,
+            };
+            let line: String = entry
+                .body
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(96)
+                .collect();
+            if !line.trim().is_empty() && highlights.len() < 10 {
+                highlights.push(format!("- {prefix}: {line}"));
+            }
+        }
+        let summary_entry = TimelineEntry {
+            id: format!("tl-compact-{}", Utc::now().timestamp()),
+            timestamp: Utc::now().format("%H:%M").to_string(),
+            kind: TimelineEntryKind::Reasoning {
+                duration_ms: 12,
+                summary: format!("Compacted {} earlier turns to free context", older.len()),
+            },
+            body: highlights.join("\n"),
+            collapsed: true,
+        };
+        thr.timeline.insert(0, summary_entry);
+        let prev_tokens = thr.tokens_used;
+        let new_tokens: u64 = thr
+            .timeline
+            .iter()
+            .map(|e| ((e.body.len() / 4) as u64).max(16))
+            .sum();
+        thr.tokens_used = new_tokens;
+        thr.updated_at = Utc::now();
+        Some(prev_tokens.saturating_sub(new_tokens))
+    }
+
+    /// Settles every thread currently in `Completed` state.
+    pub fn settle_all_completed(&mut self, now: DateTime<Utc>) -> usize {
+        let ids: Vec<String> = self
+            .threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::Completed && !t.pinned && !t.starred)
+            .map(|t| t.id.clone())
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            if self.settle_thread(&id, now) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Permanently removes all settled threads from the archive.
+    pub fn clear_settled(&mut self) -> usize {
+        let before = self.threads.len();
+        self.threads.retain(|t| !t.is_settled());
+        let removed = before.saturating_sub(self.threads.len());
+        if !self.threads.iter().any(|t| t.id == self.selected_id) {
+            self.selected_id = self
+                .threads
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+        }
+        removed
+    }
+
+    /// Exports a full thread conversation (including tool logs & token speeds) to Markdown.
+    #[must_use]
+    pub fn export_thread_markdown(&self, id: &str) -> Option<String> {
+        let thr = self.threads.iter().find(|t| t.id == id)?;
+        let mut md = format!(
+            "# {}\n\n- **Project**: `{}`\n- **Branch**: `{}`\n- **Model**: `{}`\n- **Sandbox**: `{}`\n- **Tokens**: `{}`\n\n---\n\n",
+            thr.title,
+            thr.project,
+            thr.branch,
+            thr.model,
+            thr.policy.summary_badge(),
+            thr.tokens_used
+        );
+        for entry in &thr.timeline {
+            match &entry.kind {
+                TimelineEntryKind::UserPrompt => {
+                    md.push_str(&format!(
+                        "## User ({})\n\n{}\n\n",
+                        entry.timestamp, entry.body
+                    ));
+                }
+                TimelineEntryKind::AssistantReply { tok_per_sec_tenths } => {
+                    let speed = tok_per_sec_tenths
+                        .filter(|v| *v > 0)
+                        .map(|v| format!(" · {:.1} tok/s", f64::from(v) / 10.0))
+                        .unwrap_or_default();
+                    md.push_str(&format!(
+                        "## Assistant ({}{speed})\n\n{}\n\n",
+                        entry.timestamp, entry.body
+                    ));
+                }
+                TimelineEntryKind::ToolCall {
+                    tool_name,
+                    target,
+                    exit_ok,
+                    duration_ms,
+                } => {
+                    let status = if *exit_ok { "OK" } else { "FAILED/BLOCKED" };
+                    md.push_str(&format!(
+                        "> **Tool `{tool_name}`** (`{target}`) — {status} ({duration_ms}ms)\n>\n```text\n{}\n```\n\n",
+                        entry.body
+                    ));
+                }
+                TimelineEntryKind::SkillActivated {
+                    skill_id,
+                    origin_badge,
+                    reason,
+                    ..
+                } => {
+                    md.push_str(&format!(
+                        "> **Skill `/{skill_id}`** ({origin_badge} · {reason})\n\n"
+                    ));
+                }
+                TimelineEntryKind::Reasoning {
+                    duration_ms,
+                    summary,
+                } => {
+                    md.push_str(&format!(
+                        "<details><summary>Worked for {duration_ms}ms — {summary}</summary>\n\n{}\n\n</details>\n\n",
+                        entry.body
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Some(md)
+    }
+
+    /// Returns matching threads grouped into exact T3 Code Sidebar-V2 buckets using `self.search_query`.
     #[must_use]
     pub fn visible_buckets(
         &self,
@@ -1316,7 +1681,23 @@ impl InboxState {
         Vec<&InboxThread>,
         Vec<&InboxThread>,
     ) {
-        let query = self.search_query.trim();
+        self.visible_buckets_with_query(&self.search_query)
+    }
+
+    /// Returns matching threads grouped into exact T3 Code Sidebar-V2 buckets using a live query string
+    /// (searching titles, ALL timeline message bodies, tool logs, skills, project, branch, and model).
+    #[must_use]
+    pub fn visible_buckets_with_query(
+        &self,
+        raw_query: &str,
+    ) -> (
+        Vec<&InboxThread>,
+        Vec<&InboxThread>,
+        Vec<&InboxThread>,
+        Vec<&InboxThread>,
+    ) {
+        let query = raw_query.trim();
+        let q_lower = query.to_ascii_lowercase();
         let matches = |thr: &&InboxThread| -> bool {
             if self.active_project != "All Projects" && thr.project != self.active_project {
                 return false;
@@ -1343,10 +1724,28 @@ impl InboxState {
                 return true;
             }
             let hay = format!("{} {} {} {}", thr.title, thr.project, thr.branch, thr.model);
-            let q_lower = query.to_ascii_lowercase();
-            fuzzy_score(query, &hay).is_some()
+            if fuzzy_score(query, &hay).is_some()
                 || thr.preview_snippet.to_ascii_lowercase().contains(&q_lower)
                 || thr.next_action.to_ascii_lowercase().contains(&q_lower)
+            {
+                return true;
+            }
+            // Deep full-text search across every message, tool output, and activated skill in timeline
+            thr.timeline.iter().any(|entry| {
+                entry.body.to_ascii_lowercase().contains(&q_lower)
+                    || match &entry.kind {
+                        TimelineEntryKind::ToolCall {
+                            tool_name, target, ..
+                        } => {
+                            tool_name.to_ascii_lowercase().contains(&q_lower)
+                                || target.to_ascii_lowercase().contains(&q_lower)
+                        }
+                        TimelineEntryKind::SkillActivated { skill_id, .. } => {
+                            skill_id.to_ascii_lowercase().contains(&q_lower)
+                        }
+                        _ => false,
+                    }
+            })
         };
 
         let mut pinned = Vec::new();
@@ -1364,6 +1763,39 @@ impl InboxState {
                 active.push(thr);
             }
         }
+        let sort_bucket = |bucket: &mut Vec<&InboxThread>| match self.sort {
+            InboxSort::Recent => bucket.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
+            InboxSort::UnreadFirst => bucket.sort_by(|a, b| {
+                b.unread
+                    .cmp(&a.unread)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            }),
+            InboxSort::Attention => {
+                let rank = |s: ThreadStatus| match s {
+                    ThreadStatus::NeedsMe => 0,
+                    ThreadStatus::Failed => 1,
+                    ThreadStatus::Running => 2,
+                    ThreadStatus::Completed => 3,
+                    ThreadStatus::Snoozed => 4,
+                    ThreadStatus::Settled => 5,
+                };
+                bucket.sort_by(|a, b| {
+                    rank(a.status)
+                        .cmp(&rank(b.status))
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+            }
+            InboxSort::TokensDesc => bucket.sort_by_key(|a| std::cmp::Reverse(a.tokens_used)),
+            InboxSort::TitleAsc => bucket.sort_by(|a, b| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            }),
+        };
+        sort_bucket(&mut pinned);
+        sort_bucket(&mut active);
+        sort_bucket(&mut snoozed);
+        sort_bucket(&mut settled);
         (pinned, active, snoozed, settled)
     }
 
@@ -1431,6 +1863,60 @@ impl InboxState {
                 "MTP-Tree speculative decode",
             ),
             (
+                "act:fork",
+                "Action",
+                "Fork Active Session",
+                "Branch current conversation into a sibling thread",
+            ),
+            (
+                "act:compact",
+                "Action",
+                "Compact Context Window",
+                "Summarize earlier turns to free context tokens",
+            ),
+            (
+                "act:rename",
+                "Action",
+                "Rename Active Session",
+                "Edit the current thread title inline",
+            ),
+            (
+                "act:export",
+                "Action",
+                "Export Session to Markdown",
+                "Save full transcript with tool outputs & tok/s",
+            ),
+            (
+                "act:skills-sync",
+                "Action",
+                "Rescan ~/.agents & Workspace Skills",
+                "Reload symlinked npx skills & SKILL.md files",
+            ),
+            (
+                "act:git-refresh",
+                "Action",
+                "Refresh Git Diff & Worktrees",
+                "Sync branch, dirty files, and split diff",
+            ),
+            (
+                "act:load-model",
+                "Action",
+                "Load Active Local Model",
+                "Start local CUDA engine with progress",
+            ),
+            (
+                "act:stop-model",
+                "Action",
+                "Stop Local Engine & Free VRAM",
+                "Unload sonic-server process cleanly",
+            ),
+            (
+                "act:settle-done",
+                "Action",
+                "Settle All Completed Threads",
+                "Archive finished sessions cleanly",
+            ),
+            (
                 "act:drawer",
                 "Action",
                 "Toggle Right Context Drawer",
@@ -1452,7 +1938,7 @@ impl InboxState {
                 "view:skills",
                 "View",
                 "Open Skills Manager",
-                "SKILL.md & skills.sh trust",
+                "~/.agents symlinks, npx skills & SKILL.md",
             ),
             (
                 "view:swarm",
@@ -1470,7 +1956,7 @@ impl InboxState {
                 "view:sandbox",
                 "View",
                 "Open Per-Session Sandbox",
-                "bwrap / seccomp / cgroups / audit",
+                "Granular folders, network rules & SHA-256 audit",
             ),
             (
                 "view:terminal",
@@ -1488,7 +1974,7 @@ impl InboxState {
                 "view:settings",
                 "View",
                 "Open Local-Only Settings",
-                "127.0.0.1 daemon & theme",
+                "127.0.0.1 daemon, models & theme",
             ),
         ];
 
@@ -1510,15 +1996,21 @@ impl InboxState {
             });
         }
 
+        let q_low = query.trim().to_ascii_lowercase();
         for thr in &self.threads {
-            let hay = format!("{} {} {}", thr.title, thr.project, thr.branch);
+            let hay = format!("{} {} {} {}", thr.title, thr.project, thr.branch, thr.model);
             let score = if query.trim().is_empty() {
                 40
+            } else if let Some(s) = fuzzy_score(query, &hay) {
+                s
+            } else if thr
+                .timeline
+                .iter()
+                .any(|e| e.body.to_ascii_lowercase().contains(&q_low))
+            {
+                25
             } else {
-                match fuzzy_score(query, &hay) {
-                    Some(s) => s,
-                    None => continue,
-                }
+                continue;
             };
             items.push(PaletteItem {
                 id: format!("thread:{}", thr.id),
@@ -1529,6 +2021,38 @@ impl InboxState {
             });
         }
 
+        items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+        items
+    }
+
+    /// Command palette items enriched with all discovered skills (`skill:<id>` -> `/id`).
+    #[must_use]
+    pub fn palette_items_with_skills(
+        &self,
+        query: &str,
+        skills: &[crate::harness::SkillCard],
+    ) -> Vec<PaletteItem> {
+        let mut items = self.palette_items(query);
+        let trimmed = query.trim();
+        let needle = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        for sk in skills.iter().filter(|s| s.enabled) {
+            let hay = format!("/{} {} {}", sk.id, sk.origin_badge, sk.description);
+            let score = if trimmed.is_empty() {
+                15
+            } else if let Some(s) = fuzzy_score(needle, &hay) {
+                if trimmed.starts_with('/') { s + 40 } else { s }
+            } else {
+                continue;
+            };
+            let short_desc: String = sk.description.chars().take(44).collect();
+            items.push(PaletteItem {
+                id: format!("skill:{}", sk.id),
+                category: "Skill".to_owned(),
+                title: format!("/{}", sk.id),
+                subtitle: format!("{} · {}", sk.origin_badge, short_desc),
+                score,
+            });
+        }
         items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
         items
     }

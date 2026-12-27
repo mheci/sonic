@@ -8,15 +8,18 @@
 //! - Sleek bottom floating composer (`Ask anything. @ files, $ skills, / commands`) with
 //!   per-session sandbox selector, local CUDA model + effort pill, and circular send arrow
 
-use rune::{Color, Cursor, El, Icon, ScrollSpec, col, edit_access, el, row, text, text_input};
+use rune::{
+    Color, Cursor, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, edit_access, el, row, text,
+    text_input,
+};
 
 use crate::daemon_client::{EngineLoadPhase, GenerationPhase};
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
-use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
+use crate::state::{CenterView, ComposerTriggerKind, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
-    SonicTokens, Tone, apply_composer_elevation, ghost_icon_button, icons, micro_badge,
-    pill_button, progress_meter, render_markdown, status_dot, svg_icon,
+    SonicTokens, Tone, apply_composer_elevation, apply_floating_elevation, ghost_icon_button,
+    icons, micro_badge, pill_button, progress_meter, render_markdown, status_dot, svg_icon,
 };
 
 #[must_use]
@@ -83,8 +86,24 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     if let Some(thr) = s.inbox.selected() {
         let thread_id = thr.id.clone();
         let mut inserted_swarm_summary = false;
+        let last_asst_id = thr
+            .timeline
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, TimelineEntryKind::AssistantReply { .. }))
+            .map(|e| e.id.clone());
         for entry in &thr.timeline {
-            stream = stream.child(render_timeline_entry(s, t, &thread_id, entry, &thr.model));
+            let is_bookmarked = thr.bookmarked_entries.iter().any(|b| b == &entry.id);
+            let is_last_asst = last_asst_id.as_deref() == Some(entry.id.as_str());
+            stream = stream.child(render_timeline_entry(
+                s,
+                t,
+                &thread_id,
+                entry,
+                &thr.model,
+                is_bookmarked,
+                is_last_asst,
+            ));
             // Right after the first UserPrompt on an active Running thread, show the clean
             // T3 Code inline subagent coordination summary matching the reference layout
             if !inserted_swarm_summary
@@ -151,7 +170,20 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                         .nowrap(),
                                 ),
                         )
-                        .child(progress_meter(t, ratio, phase_tone)),
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(progress_meter(t, ratio, phase_tone))
+                                .child(pill_button(
+                                    t,
+                                    "live-gen-stop-btn",
+                                    "Stop",
+                                    false,
+                                    false,
+                                    |app: &mut SonicLinuxApp| app.stop_generation(),
+                                )),
+                        ),
                 );
 
             if !lg.partial_text.is_empty() {
@@ -627,19 +659,37 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .py(2.0)
         .fill(Color::TRANSPARENT)
         .color(t.text)
-        .placeholder("Ask anything. @ files, $ skills, / commands", t.text_faint)
-        .on_edit(edit_access(|app: &mut SonicLinuxApp| &mut app.composer))
-        .on_submit(|app: &mut SonicLinuxApp, _tx| app.submit_composer());
+        .placeholder(
+            "Ask anything. / skills & commands, @ files, $ subagents",
+            t.text_faint,
+        )
+        .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+            app.completion_dismissed = false;
+            &mut app.composer
+        }))
+        .on_submit(|app: &mut SonicLinuxApp, _tx| {
+            if app.active_composer_completions().is_some()
+                && app.composer.text.split_whitespace().count() == 1
+                && (app.composer.text.starts_with('/')
+                    || app.composer.text.ends_with('@')
+                    || app.composer.text.starts_with('$'))
+            {
+                let idx = app.completion_selected_idx;
+                app.accept_composer_completion(idx);
+            } else {
+                app.submit_composer();
+            }
+        });
 
     let left_controls = row()
-        .gap(5.0)
+        .gap(4.0)
         .shrink_by(0.0)
         .center_y()
         .child(
             row()
                 .key("chip-at-file")
                 .role("button")
-                .label("Attach context file")
+                .label("Attach file from computer")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .size(26.0, 26.0)
@@ -647,10 +697,48 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .continuous_corners()
                 .hover(t.hover)
                 .center()
-                .on_press(|app: &mut SonicLinuxApp| {
-                    app.add_context_pill("@crates/sonic-desktop/src/lib.rs");
+                .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Attach File to Prompt Context".into(),
+                        ..Default::default()
+                    };
+                    tx.open_file(opts, |app: &mut SonicLinuxApp, res, _| {
+                        if let Ok(Some(path)) = res {
+                            app.attach_local_file(&path);
+                        }
+                    });
                 })
                 .child(svg_icon(&icons::PLUS, 14.0, t.text_muted)),
+        )
+        .child(
+            row()
+                .key("chip-slash-skills")
+                .role("button")
+                .label("Invoke skill or slash command")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(3.5)
+                .gap(3.5)
+                .radius(6.0)
+                .continuous_corners()
+                .hover(t.hover)
+                .center_y()
+                .on_press(|app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    app.composer.text = "/".to_owned();
+                    app.composer.focus = 1;
+                    app.composer.anchor = 1;
+                    app.completion_selected_idx = 0;
+                    app.completion_dismissed = false;
+                    tx.focus("sonic-composer-input", false);
+                })
+                .child(svg_icon(&icons::POST_SKILL, 12.0, t.accent))
+                .child(
+                    text(format!("/ ({})", s.harness.skills.len()))
+                        .font(t.mono_xs())
+                        .color(t.text_muted)
+                        .nowrap(),
+                ),
         )
         .child(
             row()
@@ -659,7 +747,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .label("Cycle mode")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(7.0)
+                .px(6.5)
                 .py(4.0)
                 .gap(4.0)
                 .radius(6.0)
@@ -682,7 +770,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .label("Configure folders and internet for this thread")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(7.0)
+                .px(6.5)
                 .py(4.0)
                 .gap(4.5)
                 .radius(6.0)
@@ -692,6 +780,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .on_press(|app: &mut SonicLinuxApp| {
                     app.capabilities_popover_open = !app.capabilities_popover_open;
                     app.model_picker_open = false;
+                    app.context_popover_open = false;
                 })
                 .child(svg_icon(&icons::SHIELD, 12.0, t.tone_fg(policy_tone)))
                 .child(
@@ -713,7 +802,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         })
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .max_w(215.0)
+        .max_w(188.0)
         .min_w(0.0)
         .shrink()
         .px(8.0)
@@ -827,8 +916,9 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .hover(t.hover)
         .center_y()
         .on_press(|app: &mut SonicLinuxApp| {
-            app.settings_section = crate::config::SettingsSection::LocalLlm;
-            app.set_center_view(CenterView::Settings);
+            app.context_popover_open = !app.context_popover_open;
+            app.model_picker_open = false;
+            app.capabilities_popover_open = false;
         })
         .child(
             row()
@@ -883,7 +973,23 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                         .nowrap(),
                 ),
         )
-        .child(
+        .child(if s.live_gen.active {
+            row()
+                .key("composer-send-btn")
+                .role("button")
+                .label("Stop generation")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .shrink_by(0.0)
+                .size(30.0, 30.0)
+                .radius(999.0)
+                .fill(t.danger)
+                .border(1.0, t.danger)
+                .hover(t.danger.brightness(1.1))
+                .center()
+                .on_press(|app: &mut SonicLinuxApp| app.stop_generation())
+                .child(svg_icon(&icons::STOP, 13.0, t.on_accent))
+        } else {
             row()
                 .key("composer-send-btn")
                 .role("button")
@@ -906,8 +1012,8 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                     &icons::ARROW_UP,
                     14.0,
                     if has_text { t.on_accent } else { t.text },
-                )),
-        );
+                ))
+        });
 
     let toolbar = row()
         .w_full()
@@ -918,7 +1024,188 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         .child(left_controls)
         .child(right_controls);
 
-    apply_composer_elevation(t, box_col.child(input).child(toolbar))
+    let composer_card = apply_composer_elevation(t, box_col.child(input).child(toolbar));
+
+    let mut stack = col().w_full().max_w(max_width).gap(6.0);
+
+    // Floating interactive autocomplete popover for `/skills`, `@files`, and `$subagents/macros`
+    if let Some((trig_kind, items)) = s.active_composer_completions() {
+        let hdr_text = match trig_kind {
+            ComposerTriggerKind::Slash => format!(
+                "Skills & commands · {} installed · Tab/Click to insert",
+                s.harness.skills.len()
+            ),
+            ComposerTriggerKind::File => "Workspace files · Tab/Click to attach".to_owned(),
+            ComposerTriggerKind::AgentOrMacro => {
+                "Sub-agents & prompt macros · Tab/Click to insert".to_owned()
+            }
+        };
+        let selected_idx = s.completion_selected_idx.min(items.len().saturating_sub(1));
+        let mut list = col().w_full().gap(2.0);
+        for (idx, item) in items.iter().enumerate() {
+            let active = idx == selected_idx;
+            list = list.child(
+                row()
+                    .key(format!("composer-ac-{idx}"))
+                    .role("button")
+                    .label(item.title.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(9.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(7.0)
+                    .fill(if active {
+                        t.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.hover)
+                    .justify_between()
+                    .center_y()
+                    .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                        app.accept_composer_completion(idx);
+                        tx.focus("sonic-composer-input", false);
+                    })
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .child(svg_icon(
+                                if item.is_skill {
+                                    &icons::POST_SKILL
+                                } else if trig_kind == ComposerTriggerKind::File {
+                                    &icons::CODE
+                                } else {
+                                    &icons::TERMINAL
+                                },
+                                12.5,
+                                if active || item.is_skill {
+                                    t.accent
+                                } else {
+                                    t.text_muted
+                                },
+                            ))
+                            .child(
+                                text(item.title.clone())
+                                    .font(t.mono_xs_bold())
+                                    .color(t.text)
+                                    .nowrap(),
+                            )
+                            .child(
+                                text(item.subtitle.clone())
+                                    .font(t.text_xs())
+                                    .color(t.text_faint)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(micro_badge(
+                        t,
+                        item.badge.clone(),
+                        if item.is_skill {
+                            Tone::Accent
+                        } else {
+                            Tone::Neutral
+                        },
+                    )),
+            );
+        }
+        let ac_box = apply_floating_elevation(
+            t,
+            col()
+                .key("composer-autocomplete-popover")
+                .w_full()
+                .padding(8.0)
+                .gap(5.0)
+                .radius(12.0)
+                .continuous_corners()
+                .fill(t.composer_bg)
+                .border(t.hairline_width, t.border_strong)
+                .child(
+                    row()
+                        .w_full()
+                        .px(4.0)
+                        .justify_between()
+                        .center_y()
+                        .child(text(hdr_text).font(t.text_2xs()).color(t.text_faint))
+                        .child(
+                            row()
+                                .key("composer-ac-close")
+                                .role("button")
+                                .label("Dismiss completions")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .hover(t.hover)
+                                .on_press(|app: &mut SonicLinuxApp| {
+                                    app.completion_dismissed = true;
+                                })
+                                .child(text("Esc").font(t.mono_xs()).color(t.text_faint)),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .max_h(230.0)
+                        .scroll(ScrollSpec::default())
+                        .child(list),
+                ),
+        );
+        stack = stack.child(ac_box);
+    }
+
+    // Follow-up prompt queue banner when messages are queued while streaming
+    if !s.queued_prompts.is_empty() {
+        let preview = s.queued_prompts[0].clone();
+        stack = stack.child(
+            row()
+                .key("composer-queue-bar")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .radius(9.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.accent.alpha(0.35))
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .child(micro_badge(
+                            t,
+                            format!("Queued ({})", s.queued_prompts.len()),
+                            Tone::Accent,
+                        ))
+                        .child(
+                            text(preview)
+                                .font(t.text_xs())
+                                .color(t.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(pill_button(
+                    t,
+                    "composer-queue-clear",
+                    "Clear",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.queued_prompts.clear(),
+                )),
+        );
+    }
+
+    stack.child(composer_card)
 }
 
 fn render_inline_approval_dock(t: &SonicTokens, req: &PendingApproval) -> El {
@@ -1031,34 +1318,85 @@ fn render_timeline_entry(
     thread_id: &str,
     entry: &TimelineEntry,
     model: &str,
+    is_bookmarked: bool,
+    is_last_asst: bool,
 ) -> El {
     let eid = entry.id.clone();
 
     match &entry.kind {
-        // Right-aligned sleek user message bubble (matching the T3 Code reference screenshot!)
-        TimelineEntryKind::UserPrompt => row()
-            .key(format!("tl-user-{eid}"))
-            .w_full()
-            .justify_end()
-            .child(
-                col()
-                    .max_w(540.0)
-                    .px(16.0)
-                    .py(11.0)
-                    .radius(14.0)
-                    .continuous_corners()
-                    .fill(t.composer_bg)
-                    .border(t.hairline_width, t.border_strong)
-                    .child(
-                        text(entry.body.clone())
-                            .font(t.text_body())
-                            .color(t.text)
-                            .wrap(),
+        // Right-aligned sleek user message bubble with Copy / Edit / Fork controls
+        TimelineEntryKind::UserPrompt => {
+            let copy_body = entry.body.clone();
+            let eid_edit = eid.clone();
+            let eid_fork = eid.clone();
+            col()
+                .key(format!("tl-user-{eid}"))
+                .w_full()
+                .gap(4.0)
+                .child(
+                    row().w_full().justify_end().child(
+                        col()
+                            .max_w(540.0)
+                            .px(16.0)
+                            .py(11.0)
+                            .radius(14.0)
+                            .continuous_corners()
+                            .fill(t.composer_bg)
+                            .border(t.hairline_width, t.border_strong)
+                            .child(
+                                text(entry.body.clone())
+                                    .font(t.text_body())
+                                    .color(t.text)
+                                    .wrap(),
+                            ),
                     ),
-            ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            text(entry.timestamp.clone())
+                                .font(t.mono_xs())
+                                .color(t.text_faint),
+                        )
+                        .child(msg_action_chip(
+                            t,
+                            format!("u-copy-{eid}"),
+                            "Copy",
+                            &icons::COPY,
+                            move |app, tx| {
+                                tx.copy(copy_body.clone());
+                                app.last_notice = Some("Copied prompt to clipboard.".to_owned());
+                            },
+                        ))
+                        .child(msg_action_chip(
+                            t,
+                            format!("u-edit-{eid}"),
+                            "Edit",
+                            &icons::EDIT,
+                            move |app, tx| {
+                                app.edit_and_resend_message(&eid_edit);
+                                tx.focus("sonic-composer-input", false);
+                            },
+                        ))
+                        .child(msg_action_chip(
+                            t,
+                            format!("u-fork-{eid}"),
+                            "Fork",
+                            &icons::FORK,
+                            move |app, _| app.fork_from_message(&eid_fork),
+                        )),
+                )
+        }
 
         TimelineEntryKind::AssistantReply { tok_per_sec_tenths } => {
             let mut right_meta = row().gap(6.0).shrink_by(0.0).center_y();
+            if is_bookmarked {
+                right_meta = right_meta.child(micro_badge(t, "Saved", Tone::Warning));
+            }
             if let Some(tenths) = tok_per_sec_tenths
                 && *tenths > 0
             {
@@ -1077,6 +1415,61 @@ fn render_timeline_entry(
                     .color(t.text_faint)
                     .nowrap(),
             );
+
+            let copy_body = entry.body.clone();
+            let eid_fork = eid.clone();
+            let eid_bm = eid.clone();
+            let mut action_strip = row()
+                .w_full()
+                .pt(2.0)
+                .gap(4.0)
+                .center_y()
+                .child(msg_action_chip(
+                    t,
+                    format!("a-copy-{eid}"),
+                    "Copy",
+                    &icons::COPY,
+                    move |app, tx| {
+                        tx.copy(copy_body.clone());
+                        app.last_notice = Some("Copied response Markdown to clipboard.".to_owned());
+                    },
+                ))
+                .child(msg_action_chip(
+                    t,
+                    format!("a-fork-{eid}"),
+                    "Fork here",
+                    &icons::FORK,
+                    move |app, _| app.fork_from_message(&eid_fork),
+                ))
+                .child(msg_action_chip(
+                    t,
+                    format!("a-bm-{eid}"),
+                    if is_bookmarked {
+                        "Unbookmark"
+                    } else {
+                        "Bookmark"
+                    },
+                    &icons::PIN_ICON,
+                    move |app, _| app.toggle_bookmark_entry(&eid_bm),
+                ));
+
+            if is_last_asst {
+                action_strip = action_strip
+                    .child(msg_action_chip(
+                        t,
+                        format!("a-regen-{eid}"),
+                        "Regenerate",
+                        &icons::REFRESH,
+                        |app, _| app.regenerate_last_response(),
+                    ))
+                    .child(msg_action_chip(
+                        t,
+                        format!("a-distill-{eid}"),
+                        "Distill skill",
+                        &icons::POST_SKILL,
+                        |app, _| app.distill_session_to_skill(),
+                    ));
+            }
 
             col()
                 .key(format!("tl-asst-{eid}"))
@@ -1112,6 +1505,7 @@ fn render_timeline_entry(
                         .child(right_meta),
                 )
                 .child(render_markdown(t, format!("tl-md-{eid}"), &entry.body))
+                .child(action_strip)
         }
 
         TimelineEntryKind::Reasoning {
@@ -1555,5 +1949,141 @@ fn render_timeline_entry(
 
             card
         }
+
+        TimelineEntryKind::SkillActivated {
+            skill_id,
+            origin_badge,
+            reason,
+            explicit_slash,
+            token_estimate,
+        } => {
+            let eid_press = eid.clone();
+            let mut box_col = col()
+                .key(format!("tl-skill-{eid}"))
+                .w_full()
+                .px(11.0)
+                .py(7.5)
+                .gap(6.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.accent.alpha(0.32))
+                .child(
+                    row()
+                        .role("button")
+                        .label(format!("Inspect skill /{skill_id}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .gap(7.0)
+                        .justify_between()
+                        .center_y()
+                        .on_press(move |app: &mut SonicLinuxApp| {
+                            app.toggle_timeline_entry(&eid_press);
+                        })
+                        .child(
+                            row()
+                                .gap(6.5)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .center_y()
+                                .child(svg_icon(
+                                    if entry.collapsed {
+                                        &icons::CHEVRON_RIGHT
+                                    } else {
+                                        &icons::CHEVRON_DOWN
+                                    },
+                                    11.0,
+                                    t.text_faint,
+                                ))
+                                .child(svg_icon(&icons::POST_SKILL, 13.0, t.accent))
+                                .child(
+                                    text(format!("/{skill_id}"))
+                                        .font(t.mono_xs_bold())
+                                        .color(t.accent)
+                                        .nowrap(),
+                                )
+                                .child(micro_badge(t, origin_badge.clone(), Tone::Neutral))
+                                .child(
+                                    text(reason.clone())
+                                        .font(t.text_xs())
+                                        .color(t.text_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .shrink_by(0.0)
+                                .center_y()
+                                .child(micro_badge(
+                                    t,
+                                    if *explicit_slash {
+                                        "Slash"
+                                    } else {
+                                        "Smart match"
+                                    },
+                                    if *explicit_slash {
+                                        Tone::Accent
+                                    } else {
+                                        Tone::Info
+                                    },
+                                ))
+                                .child(
+                                    text(format!("~{token_estimate} tok"))
+                                        .font(t.mono_xs())
+                                        .color(t.text_faint)
+                                        .nowrap(),
+                                ),
+                        ),
+                );
+            if !entry.collapsed && !entry.body.is_empty() {
+                box_col = box_col.child(
+                    col()
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(7.0)
+                        .fill(t.code_bg)
+                        .border(t.hairline_width, t.border_subtle)
+                        .child(
+                            text(entry.body.clone())
+                                .font(t.mono_xs())
+                                .color(t.text_muted)
+                                .wrap(),
+                        ),
+                );
+            }
+            box_col
+        }
     }
+}
+
+fn msg_action_chip(
+    t: &SonicTokens,
+    key: String,
+    label_str: &'static str,
+    ic: &'static Icon,
+    on_press: impl Fn(&mut SonicLinuxApp, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label_str)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(6.0)
+        .py(3.0)
+        .gap(4.0)
+        .radius(6.0)
+        .hover(t.hover)
+        .center_y()
+        .on_press(on_press)
+        .child(svg_icon(ic, 11.0, t.text_faint))
+        .child(
+            text(label_str)
+                .font(t.text_2xs())
+                .color(t.text_faint)
+                .nowrap(),
+        )
 }

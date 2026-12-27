@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,9 @@ use sonic_protocol::{ChatCompletionRequest, ChatMessage, ChatRole, MessageConten
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc as tokio_mpsc};
 
+use crate::harness::{DiagSeverity, DiagnosticItem};
 use crate::inbox::ThreadSandboxPolicy;
-use crate::sandbox_tools::{execute_sandboxed_tool, parse_tool_call};
+use crate::sandbox_tools::{ParsedToolCall, execute_sandboxed_tool, parse_tool_call};
 
 /// Default local `sonic-agentd` daemon endpoint.
 pub const DEFAULT_AGENTD_URL: &str = "http://127.0.0.1:11436";
@@ -219,8 +221,22 @@ pub enum DaemonCommand {
         spec: Box<LoadEngineModelSpec>,
     },
     StopEngine,
+    CancelGeneration,
     RunLocalCommand {
         command: String,
+        workspace_root: PathBuf,
+        policy: ThreadSandboxPolicy,
+    },
+    RunNpxSkills {
+        args: Vec<String>,
+        workspace_root: PathBuf,
+    },
+    RunWorkspaceChecks {
+        workspace_root: PathBuf,
+    },
+    GitCommit {
+        workspace_root: PathBuf,
+        message: String,
     },
     SearchCatalog {
         source: CatalogSource,
@@ -285,6 +301,19 @@ pub enum DaemonEvent {
     },
     TerminalOutput {
         lines: Vec<String>,
+    },
+    NpxSkillsFinished {
+        command: String,
+        success: bool,
+        output: String,
+    },
+    WorkspaceChecksFinished {
+        diagnostics: Vec<DiagnosticItem>,
+        summary: String,
+    },
+    GitCommitFinished {
+        success: bool,
+        summary: String,
     },
     HardwareDetected {
         hardware: HardwareProfile,
@@ -409,6 +438,7 @@ impl DaemonBridge {
                     let downloader = DownloadManager::new(default_dl_dir).ok().map(Arc::new);
                     let managed_server: Arc<Mutex<Option<tokio::process::Child>>> =
                         Arc::new(Mutex::new(None));
+                    let cancel_gen = Arc::new(AtomicBool::new(false));
 
                     // Initial local loopback probe
                     probe_local_endpoints(&client, &safe_agentd, &safe_server, &evt_tx, &waker)
@@ -436,10 +466,12 @@ impl DaemonBridge {
                                 speed_mode,
                                 generate_title,
                             } => {
+                                cancel_gen.store(false, Ordering::SeqCst);
                                 let c = client.clone();
                                 let s = safe_server.clone();
                                 let tx = evt_tx.clone();
                                 let w = waker.clone();
+                                let cancel = cancel_gen.clone();
                                 tokio::spawn(async move {
                                     let turn = AgenticTurnInput {
                                         server_url: s,
@@ -451,20 +483,28 @@ impl DaemonBridge {
                                         workspace_root,
                                         speed_mode,
                                         generate_title,
+                                        cancel,
                                     };
                                     run_agentic_chat_turn(&c, turn, &tx, &w).await;
                                 });
                             }
                             DaemonCommand::LoadModelInEngine { spec } => {
-                                let c = client.clone();
-                                let a = safe_agentd.clone();
-                                let s = safe_server.clone();
-                                let tx = evt_tx.clone();
-                                let w = waker.clone();
-                                let slot = managed_server.clone();
+                                cancel_gen.store(false, Ordering::SeqCst);
+                                let ctx = EngineSpawnCtx {
+                                    client: client.clone(),
+                                    agentd_url: safe_agentd.clone(),
+                                    server_url: safe_server.clone(),
+                                    managed_slot: managed_server.clone(),
+                                    cancel: cancel_gen.clone(),
+                                    evt_tx: evt_tx.clone(),
+                                    waker: waker.clone(),
+                                };
                                 tokio::spawn(async move {
-                                    spawn_and_load_model(&c, &a, &s, *spec, slot, &tx, &w).await;
+                                    spawn_and_load_model(ctx, *spec).await;
                                 });
+                            }
+                            DaemonCommand::CancelGeneration => {
+                                cancel_gen.store(true, Ordering::SeqCst);
                             }
                             DaemonCommand::StopEngine => {
                                 let slot = managed_server.clone();
@@ -498,14 +538,71 @@ impl DaemonBridge {
                                     w();
                                 });
                             }
-                            DaemonCommand::RunLocalCommand { command } => {
+                            DaemonCommand::RunLocalCommand {
+                                command,
+                                workspace_root,
+                                policy,
+                            } => {
                                 let c = client.clone();
                                 let a = safe_agentd.clone();
                                 let tx = evt_tx.clone();
                                 let w = waker.clone();
                                 tokio::spawn(async move {
-                                    let lines = execute_agentd_sandbox_cmd(&c, &a, &command).await;
+                                    let lines = execute_agentd_sandbox_cmd(
+                                        &c,
+                                        &a,
+                                        &command,
+                                        &workspace_root,
+                                        &policy,
+                                    )
+                                    .await;
                                     let _ = tx.send(DaemonEvent::TerminalOutput { lines });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::RunNpxSkills {
+                                args,
+                                workspace_root,
+                            } => {
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let (cmd_label, success, output) =
+                                        run_npx_skills_cli(&args, &workspace_root).await;
+                                    let _ = tx.send(DaemonEvent::NpxSkillsFinished {
+                                        command: cmd_label,
+                                        success,
+                                        output,
+                                    });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::RunWorkspaceChecks { workspace_root } => {
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let (diagnostics, summary) =
+                                        run_real_workspace_checks(&workspace_root).await;
+                                    let _ = tx.send(DaemonEvent::WorkspaceChecksFinished {
+                                        diagnostics,
+                                        summary,
+                                    });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::GitCommit {
+                                workspace_root,
+                                message,
+                            } => {
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let (success, summary) =
+                                        run_real_git_commit(&workspace_root, &message).await;
+                                    let _ = tx.send(DaemonEvent::GitCommitFinished {
+                                        success,
+                                        summary,
+                                    });
                                     w();
                                 });
                             }
@@ -909,15 +1006,24 @@ pub fn locate_sonic_server_binary(workspace_root: &Path) -> Option<PathBuf> {
     None
 }
 
-async fn spawn_and_load_model(
-    client: &reqwest::Client,
-    agentd_url: &str,
-    server_url: &str,
-    spec: LoadEngineModelSpec,
+struct EngineSpawnCtx {
+    client: reqwest::Client,
+    agentd_url: String,
+    server_url: String,
     managed_slot: Arc<Mutex<Option<tokio::process::Child>>>,
-    evt_tx: &Sender<DaemonEvent>,
-    waker: &rune::Waker,
-) {
+    cancel: Arc<AtomicBool>,
+    evt_tx: Sender<DaemonEvent>,
+    waker: rune::Waker,
+}
+
+async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
+    let client = &ctx.client;
+    let agentd_url = ctx.agentd_url.as_str();
+    let server_url = ctx.server_url.as_str();
+    let managed_slot = ctx.managed_slot;
+    let cancel = ctx.cancel;
+    let evt_tx = &ctx.evt_tx;
+    let waker = &ctx.waker;
     let t0 = Instant::now();
     let emit = |phase: EngineLoadPhase,
                 pct: f32,
@@ -1192,6 +1298,7 @@ async fn spawn_and_load_model(
             workspace_root: spec.workspace_root,
             speed_mode: pending.speed_mode,
             generate_title: pending.generate_title,
+            cancel,
         };
         run_agentic_chat_turn(client, turn, evt_tx, waker).await;
     }
@@ -1207,6 +1314,7 @@ struct AgenticTurnInput {
     workspace_root: PathBuf,
     speed_mode: bool,
     generate_title: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 async fn run_agentic_chat_turn(
@@ -1215,13 +1323,39 @@ async fn run_agentic_chat_turn(
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
 ) {
-    const MAX_TOOL_STEPS: usize = 4;
+    const MAX_TOOL_STEPS: usize = 6;
     let mut total_tokens: u64 = 0;
 
     for step in 0..=MAX_TOOL_STEPS {
+        if turn.cancel.load(Ordering::SeqCst) {
+            let _ = evt_tx.send(DaemonEvent::ChatReply {
+                thread_id: turn.thread_id,
+                reply: "*Generation stopped by user.*".to_owned(),
+                tokens_est: total_tokens,
+                tok_per_sec: None,
+            });
+            waker();
+            return;
+        }
         match dispatch_streaming_chat_messages(client, &turn, evt_tx, waker).await {
-            Ok((reply, tokens_est, tok_per_sec)) => {
+            Ok((reply, tokens_est, tok_per_sec, was_cancelled)) => {
                 total_tokens = total_tokens.saturating_add(tokens_est);
+                if was_cancelled {
+                    let partial = strip_thought_tags_for_display(&reply);
+                    let final_text = if partial.is_empty() {
+                        "*Generation stopped by user.*".to_owned()
+                    } else {
+                        format!("{partial}\n\n*— stopped by user*")
+                    };
+                    let _ = evt_tx.send(DaemonEvent::ChatReply {
+                        thread_id: turn.thread_id,
+                        reply: final_text,
+                        tokens_est: total_tokens,
+                        tok_per_sec: (tok_per_sec > 0.1).then_some(tok_per_sec),
+                    });
+                    waker();
+                    return;
+                }
                 if step < MAX_TOOL_STEPS
                     && let Some(call) = parse_tool_call(&reply)
                 {
@@ -1339,7 +1473,7 @@ async fn dispatch_streaming_chat_messages(
     turn: &AgenticTurnInput,
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
-) -> Result<(String, u64, f64), String> {
+) -> Result<(String, u64, f64, bool), String> {
     const MAX_TOKENS: u32 = 1024;
     let t0 = Instant::now();
     let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
@@ -1387,7 +1521,12 @@ async fn dispatch_streaming_chat_messages(
     let mut last_emit = Instant::now();
     let mut last_phase = GenerationPhase::Thinking;
 
+    let mut was_cancelled = false;
     while let Some(chunk_res) = stream.next().await {
+        if turn.cancel.load(Ordering::SeqCst) {
+            was_cancelled = true;
+            break;
+        }
         let bytes = chunk_res.map_err(|e| format!("stream error: {e}"))?;
         let text_chunk = String::from_utf8_lossy(&bytes);
         sse_buf.push_str(&text_chunk);
@@ -1438,7 +1577,7 @@ async fn dispatch_streaming_chat_messages(
     let elapsed_secs = (t0.elapsed().as_millis() as f64 / 1000.0).max(0.05);
     let final_tok = tokens_generated.max((accumulated.len() as u64 / 4).max(1));
     let final_tps = final_tok as f64 / elapsed_secs;
-    Ok((accumulated, final_tok, final_tps))
+    Ok((accumulated, final_tok, final_tps, was_cancelled))
 }
 
 fn infer_generation_phase(acc: &str) -> GenerationPhase {
@@ -1543,6 +1682,8 @@ async fn execute_agentd_sandbox_cmd(
     client: &reqwest::Client,
     agentd_url: &str,
     command: &str,
+    workspace_root: &Path,
+    policy: &ThreadSandboxPolicy,
 ) -> Vec<String> {
     let payload = serde_json::json!({ "command": command });
     if let Ok(resp) = client
@@ -1565,12 +1706,176 @@ async fn execute_agentd_sandbox_cmd(
         return lines;
     }
 
-    vec![
-        format!("$ {command}"),
-        format!(
-            "[local-only] sonic-agentd ({agentd_url}) offline — command logged to sandbox audit chain"
-        ),
-    ]
+    // Run directly via the thread-sandboxed tool executor when agentd daemon isn't running
+    let call = ParsedToolCall {
+        name: "run_command".to_owned(),
+        arguments: serde_json::json!({
+            "command": command,
+            "cwd": workspace_root.display().to_string()
+        }),
+        raw_block: command.to_owned(),
+    };
+    let outcome = execute_sandboxed_tool(&call, policy, workspace_root, client).await;
+    let mut lines = vec![format!("$ {command}")];
+    lines.extend(outcome.output.lines().map(str::to_owned));
+    lines
+}
+
+async fn run_npx_skills_cli(args: &[String], workspace_root: &Path) -> (String, bool, String) {
+    let label = format!("npx skills {}", args.join(" "));
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg("npx").arg("-y").arg("skills");
+        for a in args {
+            c.arg(a);
+        }
+        c
+    } else {
+        let mut c = tokio::process::Command::new("npx");
+        c.arg("-y").arg("skills");
+        for a in args {
+            c.arg(a);
+        }
+        c
+    };
+    cmd.current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match tokio::time::timeout(Duration::from_secs(90), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("{stdout}\n{stderr}").trim().to_owned();
+            let clipped: String = combined.chars().take(2000).collect();
+            (
+                label,
+                out.status.success(),
+                if clipped.is_empty() {
+                    format!("Completed with {}", out.status)
+                } else {
+                    clipped
+                },
+            )
+        }
+        Ok(Err(e)) => (label, false, format!("Failed to launch npx skills: {e}")),
+        Err(_) => (label, false, "npx skills timed out after 90s.".to_owned()),
+    }
+}
+
+async fn run_real_workspace_checks(workspace_root: &Path) -> (Vec<DiagnosticItem>, String) {
+    let mut diagnostics = Vec::new();
+    let is_rust = workspace_root.join("Cargo.toml").is_file();
+    let (program, args): (&str, Vec<&str>) = if is_rust {
+        ("cargo", vec!["check", "--message-format=short"])
+    } else {
+        ("git", vec!["diff", "--check"])
+    };
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(&args)
+        .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match tokio::time::timeout(Duration::from_secs(45), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for (idx, line) in combined.lines().enumerate() {
+                let low = line.to_ascii_lowercase();
+                let sev = if low.contains(": error") {
+                    Some(DiagSeverity::Error)
+                } else if low.contains(": warning") {
+                    Some(DiagSeverity::Warning)
+                } else {
+                    None
+                };
+                if let Some(severity) = sev {
+                    let parts: Vec<&str> = line.splitn(4, ':').collect();
+                    let (file, line_no, msg) = if parts.len() >= 4 {
+                        (
+                            parts[0].trim().to_owned(),
+                            parts[1].trim().parse::<u32>().unwrap_or(1),
+                            parts[3].trim().to_owned(),
+                        )
+                    } else {
+                        ("workspace".to_owned(), 1, line.trim().to_owned())
+                    };
+                    diagnostics.push(DiagnosticItem {
+                        id: format!("live-diag-{idx}"),
+                        source: program.to_owned(),
+                        file,
+                        line: line_no,
+                        severity,
+                        message: msg,
+                        fixable: false,
+                        fixed: false,
+                    });
+                    if diagnostics.len() >= 50 {
+                        break;
+                    }
+                }
+            }
+            let summary = if diagnostics.is_empty() && out.status.success() {
+                format!("{program} passed with 0 errors and 0 warnings.")
+            } else {
+                format!("{program} found {} issue(s).", diagnostics.len())
+            };
+            (diagnostics, summary)
+        }
+        Ok(Err(e)) => (Vec::new(), format!("Could not run {program}: {e}")),
+        Err(_) => (Vec::new(), format!("{program} timed out after 45s.")),
+    }
+}
+
+async fn run_real_git_commit(workspace_root: &Path, message: &str) -> (bool, String) {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return (false, "Commit message cannot be empty.".to_owned());
+    }
+    let mut add_cmd = tokio::process::Command::new("git");
+    add_cmd.args(["add", "-A"]).current_dir(workspace_root);
+    #[cfg(windows)]
+    add_cmd.creation_flags(0x0800_0000);
+    if let Err(e) = add_cmd.output().await {
+        return (false, format!("git add failed: {e}"));
+    }
+
+    let mut commit_cmd = tokio::process::Command::new("git");
+    commit_cmd
+        .args(["commit", "-m", trimmed])
+        .current_dir(workspace_root);
+    #[cfg(windows)]
+    commit_cmd.creation_flags(0x0800_0000);
+    match commit_cmd.output().await {
+        Ok(out) => {
+            let text = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_owned();
+            (
+                out.status.success(),
+                text.lines()
+                    .next()
+                    .unwrap_or("git commit finished")
+                    .to_owned(),
+            )
+        }
+        Err(e) => (false, format!("git commit failed: {e}")),
+    }
 }
 
 #[cfg(test)]

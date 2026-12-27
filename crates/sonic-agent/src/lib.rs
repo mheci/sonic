@@ -59,12 +59,13 @@ pub use scheduler::{
     SchedulerHandle,
 };
 pub use skills::{
-    AgentSkillFrontmatter, InteropAgent, MAX_SKILL_COMPATIBILITY_LEN, MAX_SKILL_DESCRIPTION_LEN,
-    MAX_SKILL_NAME_LEN, RECOMMENDED_MAX_SKILL_LINES, RECOMMENDED_MAX_SKILL_TOKENS, Skill,
-    SkillManager, SkillMetadata, SkillOrigin, SkillResourceFile, SkillResourceKind, SkillResources,
-    SkillScope, SkillTriggerCase, SkillTriggerCaseResult, SkillTriggerEvalReport,
-    SkillValidationIssue, SkillValidationReport, ValidationSeverity, discover_skill_resources,
-    evaluate_skill_triggers, is_valid_agent_skill_name, parse_agent_skill_md, parse_skill_md,
+    AgentSkillFrontmatter, AgentsSkillLockEntry, InteropAgent, MAX_SKILL_COMPATIBILITY_LEN,
+    MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN, RECOMMENDED_MAX_SKILL_LINES,
+    RECOMMENDED_MAX_SKILL_TOKENS, Skill, SkillManager, SkillMatch, SkillMetadata, SkillOrigin,
+    SkillResourceFile, SkillResourceKind, SkillResources, SkillScope, SkillTriggerCase,
+    SkillTriggerCaseResult, SkillTriggerEvalReport, SkillValidationIssue, SkillValidationReport,
+    ValidationSeverity, discover_skill_resources, evaluate_skill_triggers,
+    is_valid_agent_skill_name, parse_agent_skill_md, parse_skill_md, read_agents_skill_lock,
     read_skill_resource, sanitize_skill_id, serialize_agent_skill_md, serialize_skill_md,
     validate_skill_dir, validate_skill_frontmatter,
 };
