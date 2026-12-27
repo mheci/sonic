@@ -29,3 +29,5 @@ Thumbs.db
 *.log
 *.png
 !docs/screenshots/*.png
+!assets/logo/*.png
+!assets/icons/*.png

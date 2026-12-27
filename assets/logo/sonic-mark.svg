@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sonic Mark">
+  <defs>
+    <linearGradient id="sonic-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0E2240"/>
+      <stop offset="55%" stop-color="#0A1628"/>
+      <stop offset="100%" stop-color="#060D18"/>
+    </linearGradient>
+    <linearGradient id="sonic-cyan" x1="12%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#66EAFF"/>
+      <stop offset="48%" stop-color="#00D4FF"/>
+      <stop offset="100%" stop-color="#0088CC"/>
+    </linearGradient>
+    <linearGradient id="sonic-trail" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#00D4FF" stop-opacity="0.92"/>
+    </linearGradient>
+  </defs>
+  <!-- Precision rounded squircle container -->
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#sonic-bg)" stroke="#1E3A5F" stroke-width="6"/>
+  <!-- Speed-trail harmonic bars (left acoustic wave) -->
+  <rect x="86" y="150" width="76" height="20" rx="10" fill="url(#sonic-trail)"/>
+  <rect x="64" y="246" width="98" height="20" rx="10" fill="url(#sonic-trail)"/>
+  <rect x="98" y="342" width="64" height="20" rx="10" fill="url(#sonic-trail)"/>
+  <!-- Minimal geometric S-curve / soundwave ribbon -->
+  <path d="M 392 132 H 236 C 186 132 166 164 166 196 C 166 232 192 254 242 256 L 306 258 C 352 260 378 282 378 320 C 378 358 348 384 298 384 H 136" fill="none" stroke="url(#sonic-cyan)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Precision forward velocity node -->
+  <circle cx="394" cy="132" r="14" fill="#E6FBFF"/>
+</svg>
