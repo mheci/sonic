@@ -78,10 +78,10 @@ public sealed class StudioController : IDisposable
         SeedInitialChat();
     }
 
-    public IReadOnlyList<double> GetTokHistory() { lock (_historyLock) { return [.. _tokHistory]; } }
-    public IReadOnlyList<double> GetVramHistory() { lock (_historyLock) { return [.. _vramHistory]; } }
-    public IReadOnlyList<double> GetNvmeHistory() { lock (_historyLock) { return [.. _nvmeHistory]; } }
-    public IReadOnlyList<double> GetTempHistory() { lock (_historyLock) { return [.. _tempHistory]; } }
+    public IReadOnlyList<double> GetTokHistory() { lock (_historyLock) { return _tokHistory.ToArray(); } }
+    public IReadOnlyList<double> GetVramHistory() { lock (_historyLock) { return _vramHistory.ToArray(); } }
+    public IReadOnlyList<double> GetNvmeHistory() { lock (_historyLock) { return _nvmeHistory.ToArray(); } }
+    public IReadOnlyList<double> GetTempHistory() { lock (_historyLock) { return _tempHistory.ToArray(); } }
 
     public void NotifyStatus(string message) => StatusNotification?.Invoke(message);
     public void NotifyExtensionsChanged() => ExtensionsChanged?.Invoke();
@@ -160,8 +160,8 @@ public sealed class StudioController : IDisposable
         int historyTokens = ChatMessages.Where(m => !m.IsPruned).Sum(m => m.TokenCount);
         int pinnedTokens = ChatMessages.Where(m => m.IsPinned && !m.IsPruned).Sum(m => m.TokenCount);
         int kvCached = Math.Max(512, (int)(Telemetry.KvPagesVram * 2));
-        return
-        [
+        return new ContextBucketSnapshot[]
+        {
             new("system", "System Prompt", 380, "#00D4FF"),
             new("rules", "Sandbox Rules", 240, "#3B82F6"),
             new("skills", "Active SKILL.md", 420, "#10B981"),
@@ -170,7 +170,7 @@ public sealed class StudioController : IDisposable
             new("tools", "MCP Schemas", 460, "#A78BFA"),
             new("history", $"Chat History ({pinnedTokens} pinned)", Math.Max(200, historyTokens), "#2DD4BF"),
             new("kv_cached", "KV Prefix Cached", kvCached, "#60A5FA")
-        ];
+        };
     }
 
     private void SeedInitialChat()

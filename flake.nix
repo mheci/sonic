@@ -24,6 +24,7 @@
           lib = pkgs.lib;
 
           desktopRuntimeLibs = [
+            pkgs.zstd
             pkgs.wayland
             pkgs.libxkbcommon
             pkgs.vulkan-loader
@@ -50,6 +51,12 @@
             nativeBuildInputs = [
               pkgs.pkg-config
             ];
+
+            buildInputs = [
+              pkgs.zstd
+            ];
+
+            env.ZSTD_SYS_USE_PKG_CONFIG = true;
 
             cargoBuildFlags = [
               "-p"
@@ -96,6 +103,8 @@
             ];
 
             buildInputs = desktopRuntimeLibs;
+
+            env.ZSTD_SYS_USE_PKG_CONFIG = true;
 
             cargoBuildFlags = [
               "-p"
@@ -192,6 +201,7 @@
               pkgs.clippy
               pkgs.rust-analyzer
               pkgs.pkg-config
+              pkgs.zstd
               pkgs.bubblewrap
             ] ++ gpuLibs;
 

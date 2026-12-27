@@ -29,8 +29,8 @@ pub use openai::{
     ChatCompletionResponse, ChatMessage, ChatRole, ContentPart, EmbeddingInput, EmbeddingObject,
     EmbeddingRequest, EmbeddingResponse, FinishReason, FunctionCall, FunctionCallDelta,
     FunctionDefinition, ImageUrl, InputAudio, MessageContent, ModelListResponse, ModelObject,
-    NamedFunctionChoice, SseDataLine, ToolCall, ToolCallDelta, ToolChoice, ToolDefinition, Usage,
-    parse_sse_data_line,
+    NamedFunctionChoice, SseDataLine, SseDataLineRef, ToolCall, ToolCallDelta, ToolChoice,
+    ToolDefinition, Usage, parse_sse_data_line, parse_sse_data_line_ref,
 };
 pub use telemetry::{
     BenchmarkCaseResult, BenchmarkResult, DType, KVCacheDType, KvPersistRequest, KvPersistResponse,
@@ -250,5 +250,40 @@ mod tests {
         let mut client = IpcClient::connect(&pipe_name).await.expect("connect pipe");
         client.ping().await.expect("ping-pong over named pipe");
         server_task.await.expect("server join");
+    }
+
+    #[test]
+    fn ipc_and_sse_zero_alloc_hot_path_microbenchmark() {
+        let delta = TokenDelta {
+            token_id: 4242,
+            text: "fn kernel_flash_decoding()".to_owned(),
+            is_mtp_accepted: true,
+            logprob: Some(-0.03125),
+        };
+        let mut wire_buf = Vec::with_capacity(256);
+        let sse_line = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"gemma-4-e4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok\"},\"finish_reason\":null}]}\r\n";
+
+        let started = std::time::Instant::now();
+        for req_id in 1..=10_000u64 {
+            IpcFrame::encode_json_into(FrameType::TokenDelta, req_id, 0, &delta, &mut wire_buf)
+                .expect("encode_json_into");
+            let header = FrameHeader::decode(&wire_buf).expect("decode header");
+            assert_eq!(header.request_id, req_id);
+            let parsed_delta: TokenDelta =
+                serde_json::from_slice(&wire_buf[FRAME_HEADER_LEN..]).expect("decode payload");
+            assert_eq!(parsed_delta.token_id, 4242);
+
+            match parse_sse_data_line_ref(sse_line) {
+                SseDataLineRef::Data(json_slice) => {
+                    assert_eq!(json_slice.as_ptr(), sse_line[6..].as_ptr());
+                }
+                other => panic!("unexpected SSE parse result: {other:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "10k IPC+SSE hot-path iterations took {elapsed:?}"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! OpenAI / Anthropic JSON Schema tool definitions).
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -460,8 +461,19 @@ impl UiController {
         }
     }
 
+    /// Return static cached slice of all 11 first-class `ui.*` tool definitions.
+    #[must_use]
+    pub fn tool_definitions_slice() -> &'static [UiToolDefinition] {
+        static DEFS: OnceLock<Vec<UiToolDefinition>> = OnceLock::new();
+        DEFS.get_or_init(Self::build_tool_definitions)
+    }
+
     /// Return all 11 first-class `ui.*` tool definitions with strict JSON Schemas.
     pub fn tool_definitions() -> Vec<UiToolDefinition> {
+        Self::tool_definitions_slice().to_vec()
+    }
+
+    fn build_tool_definitions() -> Vec<UiToolDefinition> {
         vec![
             UiToolDefinition {
                 name: "ui.set_theme".into(),
@@ -682,20 +694,30 @@ impl UiController {
     }
 
     pub fn openai_tools_json() -> Value {
-        Value::Array(
-            Self::tool_definitions()
-                .iter()
-                .map(UiToolDefinition::to_openai_tool)
-                .collect(),
-        )
+        static OPENAI: OnceLock<Value> = OnceLock::new();
+        OPENAI
+            .get_or_init(|| {
+                Value::Array(
+                    Self::tool_definitions_slice()
+                        .iter()
+                        .map(UiToolDefinition::to_openai_tool)
+                        .collect(),
+                )
+            })
+            .clone()
     }
 
     pub fn anthropic_tools_json() -> Value {
-        Value::Array(
-            Self::tool_definitions()
-                .iter()
-                .map(UiToolDefinition::to_anthropic_tool)
-                .collect(),
-        )
+        static ANTHROPIC: OnceLock<Value> = OnceLock::new();
+        ANTHROPIC
+            .get_or_init(|| {
+                Value::Array(
+                    Self::tool_definitions_slice()
+                        .iter()
+                        .map(UiToolDefinition::to_anthropic_tool)
+                        .collect(),
+                )
+            })
+            .clone()
     }
 }
