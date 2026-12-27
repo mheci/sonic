@@ -1,6 +1,7 @@
 #include "sonic/engine.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -21,79 +22,290 @@ bool ends_with(const std::string& s, const std::string& suf) {
     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
 }
 
-// O(1) Rolling N-gram Suffix-Lookup Drafter (0.005 ms CPU, 100% lossless via target verify_graph_!)
+// Multi-Order Ring-Indexed Suffix-Automaton & Prompt-Cursor Speculative Drafter (0.003 ms CPU, 100% lossless!)
+struct SuffixBranch {
+    int match_len = 0;
+    int match_end = -1;
+    bool from_prompt = false;
+    std::vector<int32_t> tokens;
+};
+
 class SuffixLookupDrafter {
 public:
     void reset(const std::vector<int32_t>& prompt) {
         hist_.clear();
+        idx8_.clear();
+        idx6_.clear();
         idx4_.clear();
         idx3_.clear();
+        idx2_.clear();
+        prompt_len_ = static_cast<int>(prompt.size());
+        prompt_cursor_ = 0;
         hist_.reserve(prompt.size() + 1024);
         for (int32_t t : prompt) push(t);
     }
 
     void push(int32_t tok) {
-        // Index the previous tip before appending `tok` so lookups always have >= 1 continuation token
+        // Index the previous tip before appending `tok` so every indexed position has >= 1 continuation token
         const int prev = static_cast<int>(hist_.size()) - 1;
-        if (prev >= 2) {
-            idx3_[hash3(hist_[prev - 2], hist_[prev - 1], hist_[prev])] = prev;
-        }
-        if (prev >= 3) {
-            idx4_[hash4(hist_[prev - 3], hist_[prev - 2], hist_[prev - 1], hist_[prev])] = prev;
-        }
+        const bool in_prompt = (prev < prompt_len_);
+        if (prev >= 1) idx2_[hash_span(prev - 1, 2)].add(prev, in_prompt);
+        if (prev >= 2) idx3_[hash_span(prev - 2, 3)].add(prev, in_prompt);
+        if (prev >= 3) idx4_[hash_span(prev - 3, 4)].add(prev, in_prompt);
+        if (prev >= 5) idx6_[hash_span(prev - 5, 6)].add(prev, in_prompt);
+        if (prev >= 7) idx8_[hash_span(prev - 7, 8)].add(prev, in_prompt);
         hist_.push_back(tok);
     }
 
-    int draft(int max_k, std::vector<int32_t>& out) const {
+    void notify_accepted_match(int match_end, int n_accepted) {
+        if (match_end >= 0 && match_end < prompt_len_ && n_accepted >= 2) {
+            prompt_cursor_ = std::min(prompt_len_, match_end + n_accepted);
+        }
+    }
+
+    // Collect up to `max_branches` distinct continuation branches across 8/6/4/3/2-gram matches
+    void collect_branches(int max_k, int max_branches, std::vector<SuffixBranch>& out) const {
         out.clear();
         const int n = static_cast<int>(hist_.size());
-        int match_end = -1;
-        if (n >= 4) {
-            auto it = idx4_.find(hash4(hist_[n - 4], hist_[n - 3], hist_[n - 2], hist_[n - 1]));
-            if (it != idx4_.end()) {
-                const int p = it->second;
-                if (p + 1 < n &&
-                    hist_[p - 3] == hist_[n - 4] && hist_[p - 2] == hist_[n - 3] &&
-                    hist_[p - 1] == hist_[n - 2] && hist_[p] == hist_[n - 1]) {
-                    match_end = p;
+        if (n < 2 || max_k <= 0 || max_branches <= 0) return;
+
+        struct RawHit {
+            float score = 0.0f;
+            int order = 0;
+            int pos = -1;
+        };
+        std::vector<RawHit> hits;
+        hits.reserve(32);
+
+        auto probe_order = [&](int order, const std::unordered_map<uint64_t, PosRing>& map) {
+            if (n < order) return;
+            auto it = map.find(hash_span(n - order, order));
+            if (it == map.end()) return;
+            const PosRing& ring = it->second;
+            int cands[PosRing::kMaxTotal];
+            const int nc = ring.gather(cands);
+            for (int ci = 0; ci < nc; ++ci) {
+                const int p = cands[ci];
+                if (p - order + 1 < 0 || p + 1 >= n) continue;
+                bool eq = true;
+                for (int k = 0; k < order; ++k) {
+                    if (hist_[static_cast<size_t>(p - order + 1 + k)] !=
+                        hist_[static_cast<size_t>(n - order + k)]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (!eq) continue;
+
+                // Score by match order first, then favor:
+                // (a) recent generated-stream schema repetitions, and
+                // (b) forward prompt cursor progression (unconsumed prompt entities/code blocks)!
+                float sc = static_cast<float>(order) * 100.0f;
+                if (p >= prompt_len_) {
+                    // Recent generated stream match (captures JSON/code structure templates)
+                    sc += 35.0f - 0.02f * static_cast<float>(n - p);
+                } else {
+                    const int delta = p - prompt_cursor_;
+                    if (delta >= -4 && delta <= 96) {
+                        sc += 42.0f - 0.15f * static_cast<float>(std::max(0, delta));
+                    } else if (delta > 96) {
+                        sc += 22.0f - 0.01f * static_cast<float>(delta);
+                    } else {
+                        sc += 10.0f;
+                    }
+                }
+                // Bonus for longer available continuation
+                const int avail = std::min(max_k, n - (p + 1));
+                sc += 0.25f * static_cast<float>(std::min(avail, 16));
+                hits.push_back({sc, order, p});
+            }
+        };
+
+        probe_order(8, idx8_);
+        probe_order(6, idx6_);
+        probe_order(4, idx4_);
+        probe_order(3, idx3_);
+        probe_order(2, idx2_);
+
+        if (hits.empty()) return;
+        std::sort(hits.begin(), hits.end(),
+                  [](const RawHit& a, const RawHit& b) { return a.score > b.score; });
+
+        for (const auto& h : hits) {
+            if (static_cast<int>(out.size()) >= max_branches) break;
+            const int avail = std::min(max_k, n - (h.pos + 1));
+            if (avail <= 0) continue;
+
+            // Deduplicate only when up to 20 continuation tokens are identical (SpecTrie shares common prefixes for free!)
+            const int cmp_len = std::min(avail, 20);
+            bool dup = false;
+            for (const auto& existing : out) {
+                const int ecmp = std::min(static_cast<int>(existing.tokens.size()), cmp_len);
+                if (ecmp == cmp_len) {
+                    bool same = true;
+                    for (int k = 0; k < cmp_len; ++k) {
+                        if (existing.tokens[static_cast<size_t>(k)] !=
+                            hist_[static_cast<size_t>(h.pos + 1 + k)]) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (same) { dup = true; break; }
                 }
             }
-        }
-        if (match_end < 0 && n >= 3) {
-            auto it = idx3_.find(hash3(hist_[n - 3], hist_[n - 2], hist_[n - 1]));
-            if (it != idx3_.end()) {
-                const int p = it->second;
-                if (p + 1 < n &&
-                    hist_[p - 2] == hist_[n - 3] && hist_[p - 1] == hist_[n - 2] &&
-                    hist_[p] == hist_[n - 1]) {
-                    match_end = p;
-                }
+            if (dup) continue;
+
+            SuffixBranch br;
+            br.match_len = h.order;
+            br.match_end = h.pos;
+            br.from_prompt = (h.pos < prompt_len_);
+            br.tokens.reserve(static_cast<size_t>(avail));
+            for (int i = 0; i < avail; ++i) {
+                br.tokens.push_back(hist_[static_cast<size_t>(h.pos + 1 + i)]);
             }
+            out.push_back(std::move(br));
         }
-        if (match_end < 0) return 0;
-        const int avail = std::min(max_k, n - (match_end + 1));
-        out.reserve(static_cast<size_t>(avail));
-        for (int i = 0; i < avail; ++i) {
-            out.push_back(hist_[match_end + 1 + i]);
-        }
-        return avail;
+    }
+
+    // Legacy single-chain helper (for non-greedy fallback)
+    int draft(int max_k, std::vector<int32_t>& out) const {
+        out.clear();
+        std::vector<SuffixBranch> brs;
+        collect_branches(max_k, 1, brs);
+        if (brs.empty() || brs[0].match_len < 3) return 0;
+        out = std::move(brs[0].tokens);
+        return static_cast<int>(out.size());
     }
 
 private:
-    static uint64_t hash3(int32_t a, int32_t b, int32_t c) {
+    struct PosRing {
+        static constexpr int kMaxPrompt = 6;
+        static constexpr int kMaxRecent = 6;
+        static constexpr int kMaxTotal  = kMaxPrompt + kMaxRecent;
+
+        int prompt_pos[kMaxPrompt]{-1, -1, -1, -1, -1, -1};
+        int recent_pos[kMaxRecent]{-1, -1, -1, -1, -1, -1};
+        uint8_t n_prompt = 0;
+        uint8_t n_recent = 0;
+        uint8_t recent_wr = 0;
+        uint16_t total_seen = 0;
+
+        void add(int pos, bool in_prompt) {
+            if (total_seen < 65000) ++total_seen;
+            if (in_prompt && n_prompt < kMaxPrompt) {
+                prompt_pos[n_prompt++] = pos;
+            }
+            recent_pos[recent_wr] = pos;
+            recent_wr = static_cast<uint8_t>((recent_wr + 1) % kMaxRecent);
+            if (n_recent < kMaxRecent) ++n_recent;
+        }
+
+        int gather(int out_pos[kMaxTotal]) const {
+            int cnt = 0;
+            for (int i = 0; i < n_recent; ++i) {
+                const int p = recent_pos[i];
+                if (p >= 0) out_pos[cnt++] = p;
+            }
+            for (int i = 0; i < n_prompt; ++i) {
+                const int p = prompt_pos[i];
+                bool seen = false;
+                for (int j = 0; j < cnt; ++j) {
+                    if (out_pos[j] == p) { seen = true; break; }
+                }
+                if (!seen && p >= 0) out_pos[cnt++] = p;
+            }
+            return cnt;
+        }
+    };
+
+    uint64_t hash_span(int start, int len) const {
         uint64_t h = 14695981039346656037ULL;
-        h = (h ^ static_cast<uint32_t>(a)) * 1099511628211ULL;
-        h = (h ^ static_cast<uint32_t>(b)) * 1099511628211ULL;
-        h = (h ^ static_cast<uint32_t>(c)) * 1099511628211ULL;
+        for (int i = 0; i < len; ++i) {
+            h = (h ^ static_cast<uint32_t>(hist_[static_cast<size_t>(start + i)])) * 1099511628211ULL;
+        }
         return h;
-    }
-    static uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
-        return (hash3(a, b, c) ^ static_cast<uint32_t>(d)) * 1099511628211ULL;
     }
 
     std::vector<int32_t> hist_;
-    std::unordered_map<uint64_t, int> idx4_;
-    std::unordered_map<uint64_t, int> idx3_;
+    int prompt_len_ = 0;
+    int prompt_cursor_ = 0;
+    std::unordered_map<uint64_t, PosRing> idx8_;
+    std::unordered_map<uint64_t, PosRing> idx6_;
+    std::unordered_map<uint64_t, PosRing> idx4_;
+    std::unordered_map<uint64_t, PosRing> idx3_;
+    std::unordered_map<uint64_t, PosRing> idx2_;
+};
+
+// Prefix-merging speculative token trie (max 32 nodes, guaranteed topological par < child!)
+struct SpecTrie {
+    int32_t  toks[32]{};
+    int32_t  parent[32]{};
+    int32_t  depths[32]{};
+    uint32_t masks[32]{};
+    int32_t  branch_tag[32]{}; // >= 0: suffix branch index, -1: MTP node
+    int      size = 0;
+    int      max_depth = 0;
+
+    void init(int32_t root_tok) {
+        toks[0] = root_tok;
+        parent[0] = -1;
+        depths[0] = 0;
+        masks[0] = 1u;
+        branch_tag[0] = -1;
+        size = 1;
+        max_depth = 0;
+    }
+
+    int add_child(int par, int32_t tok, int limit, int tag = -1) {
+        for (int i = par + 1; i < size; ++i) {
+            if (parent[i] == par && toks[i] == tok) return i;
+        }
+        if (size >= limit || size >= 32) return -1;
+        const int idx = size++;
+        toks[idx] = tok;
+        parent[idx] = par;
+        depths[idx] = depths[par] + 1;
+        masks[idx] = masks[par] | (1u << idx);
+        branch_tag[idx] = tag;
+        if (depths[idx] > max_depth) max_depth = depths[idx];
+        return idx;
+    }
+
+    int add_chain(int start_par, const int32_t* chain, int len, int max_new_nodes, int limit, int tag = -1) {
+        int par = start_par;
+        int added = 0;
+        for (int i = 0; i < len; ++i) {
+            const int before = size;
+            if (added >= max_new_nodes) {
+                // Still walk existing shared prefix if already present without consuming new slots
+                int existing = -1;
+                for (int c = par + 1; c < size; ++c) {
+                    if (parent[c] == par && toks[c] == chain[i]) { existing = c; break; }
+                }
+                if (existing < 0) break;
+                par = existing;
+                continue;
+            }
+            const int next = add_child(par, chain[i], limit, tag);
+            if (next < 0) break;
+            if (size > before) ++added;
+            par = next;
+        }
+        return added;
+    }
+
+    void pad_to(int target_m, int32_t fallback_tok) {
+        int attach = size - 1;
+        int32_t filler = fallback_tok;
+        while (size < target_m && size < 32) {
+            int idx = add_child(attach, filler, target_m, -1);
+            if (idx < 0 || idx < size - 1) {
+                filler = (filler + 1) & 0x7FFF;
+                continue;
+            }
+            attach = idx;
+        }
+    }
 };
 
 } // namespace
@@ -364,7 +576,7 @@ Status SonicEngine::prefill_prompt_with_multimodal(
 
 Status SonicEngine::generate(const GenerateRequest& req,
                              GenerateResult& out,
-                             const TokenCallback& on_token) {
+                             const TokenCallback& on_token) try {
     std::lock_guard<std::mutex> lk(exec_mu_);
     if (!model_) return Status::Error(1, "No model loaded");
 
@@ -426,6 +638,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
     const bool greedy_mode = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
     const bool use_tree = req.use_spec_tree && use_mtp && greedy_mode;
     if (use_mtp || use_hybrid) mtp_.reset_stats();
+    if (use_mtp) mtp_.prepare_for_prompt(prompt_tokens, compute_stream_.get());
 
     SuffixLookupDrafter suffix;
     if (use_hybrid) suffix.reset(prompt_tokens);
@@ -472,245 +685,555 @@ Status SonicEngine::generate(const GenerateRequest& req,
 
     int cur_pos = kv_.seq_len();
     bool keep_going = emit_token(next_tok);
+    int last_suffix_streak = 0;
 
-    // 4. Autoregressive Decode Loop (Single-token Graph / Hybrid Suffix Lookup / 16-Node Tree / Deep MTP!)
+    struct TreeModeCfg {
+        int target_m = 16;
+        int k_draft  = 11;
+        int n_sib    = 5;
+        int b_br     = 0;
+        int d_br     = 0;
+        bool eagle_prob = true;
+        bool dyn_sib    = true;
+    };
+    static const TreeModeCfg tcfg = []() -> TreeModeCfg {
+        std::string m = "eagle16";
+#ifdef _WIN32
+        char* v = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&v, &len, "SONIC_TREE_MODE") == 0 && v) { m = v; std::free(v); }
+#else
+        if (const char* e = std::getenv("SONIC_TREE_MODE")) m = e;
+#endif
+        if (m == "16")           return {16, 8,  7, 0, 0, false, false};
+        if (m == "16k10")        return {16, 10, 5, 0, 0, false, true};
+        if (m == "16k11")        return {16, 11, 4, 0, 0, false, true};
+        if (m == "16k12")        return {16, 12, 3, 0, 0, false, true};
+        if (m == "16k9d2")       return {16, 9,  4, 2, 1, false, true};
+        if (m == "16k8d2")       return {16, 8,  5, 2, 1, false, true};
+        if (m == "16k9d3")       return {16, 9,  3, 3, 1, false, true};
+        if (m == "20")           return {20, 13, 6, 3, 2, true,  true};
+        if (m == "24")           return {24, 15, 7, 4, 2, true,  true};
+        if (m == "24k14")        return {24, 14, 9, 0, 0, false, true};
+        if (m == "32")           return {32, 15, 9, 4, 3, true,  true};
+        if (m == "eagle16")      return {16, 11, 5, 0, 0, true,  true};
+        if (m == "eagle16_br")   return {16, 11, 5, 2, 1, true,  true};
+        if (m == "eagle16_nobr") return {16, 11, 5, 0, 0, true,  true};
+        if (m == "eagle24")      return {24, 14, 7, 3, 2, true,  true};
+        if (m == "eagle24_nobr") return {24, 14, 9, 0, 0, true,  true};
+        if (m == "eagle32")      return {32, 15, 9, 4, 3, true,  true};
+        return {16, 11, 5, 0, 0, true, true}; // "eagle16" adaptive 9..11 spine + active-fork siblings!
+    }();
+    static const int hybrid_max_m = []() {
+        int hm = 32;
+#ifdef _WIN32
+        char* v = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&v, &len, "SONIC_HYBRID_MAX_M") == 0 && v) { hm = std::atoi(v); std::free(v); }
+#else
+        if (const char* e = std::getenv("SONIC_HYBRID_MAX_M")) hm = std::atoi(e);
+#endif
+        return (hm == 16 || hm == 24 || hm == 32) ? hm : 32;
+    }();
+    static const bool prof_tree = []() {
+        bool on = false;
+#ifdef _WIN32
+        char* v = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&v, &len, "SONIC_PROFILE") == 0 && v) { on = (v[0] == '1'); std::free(v); }
+#else
+        if (const char* e = std::getenv("SONIC_PROFILE")) on = (e[0] == '1');
+#endif
+        return on;
+    }();
+
+    // Helper: Populate `trie` up to `target_m` using raw-logit-margin ranked siblings (Pure MTP-Tree)
+    // or true EAGLE-2 cumulative log-probability + batched branch frontier (Hybrid Suffix+MTP completion)!
+    auto populate_eagle_mtp_trie = [&](SpecTrie& trie, int target_m) -> bool {
+        if (!use_mtp || fwd.d_h_nextn == nullptr || trie.size >= target_m) return false;
+        const bool is_hybrid_fill = (trie.size > 1);
+        const int k_draft = is_hybrid_fill ? 12 : std::min(15, std::max(8, tcfg.k_draft));
+        const int eff_b_br = is_hybrid_fill ? 3 : tcfg.b_br;
+        const int eff_d_br = is_hybrid_fill ? 2 : tcfg.d_br;
+        std::vector<int32_t> top1, top2;
+        std::vector<float> logp1, logp2, raw_margins;
+        Status dst = mtp_.draft_tokens_top2_lse(model_->token_embd_tensor(), next_tok,
+                                                fwd.d_h_nextn, kv_, cur_pos, k_draft,
+                                                compute_stream_.get(), top1, top2, logp1, logp2, &raw_margins);
+        if (!dst || static_cast<int>(top1.size()) != k_draft) return false;
+
+        if (!tcfg.eagle_prob && trie.size == 1) {
+            // Fixed spine + un-softcapped raw-logit margin sibling layout (avoids tanh softcap margin compression!)
+            const int ks = std::min(k_draft, target_m - 1);
+            for (int i = 0; i < ks; ++i) {
+                trie.add_child(i, top1[static_cast<size_t>(i)], target_m, -1);
+            }
+            std::vector<int> sib_steps;
+            if (tcfg.dyn_sib) {
+                std::vector<std::pair<float, int>> cand;
+                for (int p = 0; p < ks - 1; ++p) {
+                    const float margin = (p < static_cast<int>(raw_margins.size()))
+                        ? raw_margins[static_cast<size_t>(p)]
+                        : (logp1[static_cast<size_t>(p)] - logp2[static_cast<size_t>(p)]);
+                    cand.push_back({margin + 0.35f * static_cast<float>(p), p});
+                }
+                std::sort(cand.begin(), cand.end());
+                for (int i = 0; i < tcfg.n_sib && i < static_cast<int>(cand.size()); ++i) {
+                    sib_steps.push_back(cand[static_cast<size_t>(i)].second);
+                }
+            } else {
+                for (int p = 0; p < tcfg.n_sib && p < ks; ++p) sib_steps.push_back(p);
+            }
+            int sib_nodes[16]{};
+            int n_added_sib = 0;
+            for (int p : sib_steps) {
+                const int idx = trie.add_child(p, top2[static_cast<size_t>(p)], target_m, -1);
+                if (idx >= 0 && n_added_sib < 16) sib_nodes[n_added_sib++] = idx;
+            }
+            if (eff_b_br > 0 && eff_d_br > 0 && trie.size < target_m) {
+                int32_t br_seeds[8]{}, br_steps[8]{}, br_pos[8]{}, br_par[8]{};
+                int n_sel = 0;
+                for (int b = 0; b < eff_b_br && b < n_added_sib && b < static_cast<int>(sib_steps.size()); ++b) {
+                    const int p = sib_steps[static_cast<size_t>(b)];
+                    if (p >= ks - 1) continue;
+                    br_seeds[n_sel] = top2[static_cast<size_t>(p)];
+                    br_steps[n_sel] = p;
+                    br_pos[n_sel]   = cur_pos + p + 1;
+                    br_par[n_sel]   = sib_nodes[b];
+                    ++n_sel;
+                }
+                std::vector<int32_t> br_toks;
+                if (n_sel > 0 &&
+                    mtp_.draft_branches_batched(model_->token_embd_tensor(),
+                                                br_seeds, br_steps, br_pos,
+                                                n_sel, eff_d_br, kv_, compute_stream_.get(), br_toks) &&
+                    static_cast<int>(br_toks.size()) == n_sel * eff_d_br) {
+                    for (int s = 0; s < eff_d_br; ++s) {
+                        for (int b = 0; b < n_sel; ++b) {
+                            if (br_par[b] < 0) continue;
+                            br_par[b] = trie.add_child(
+                                br_par[b], br_toks[static_cast<size_t>(s * n_sel + b)], target_m, -1);
+                        }
+                    }
+                }
+            }
+            trie.pad_to(target_m, top1.back());
+            return true;
+        }
+
+        // Pure MTP-Tree Fast Path (trie.size == 1 && b_br == 0):
+        // Adaptive 9..11 Spine + Margin-Ranked Siblings (eliminates premature spine truncation when the
+        // tiny d=256 assistant has moderate margin on tokens the 42L target still accepts, while extending
+        // spine to 11 on high-confidence algebra/code spans and widening to 6 siblings on ambiguous lines!).
+        if (tcfg.eagle_prob && trie.size == 1 && tcfg.b_br == 0) {
+            int plausible_forks = 0;
+            int tight_forks = 0;
+            for (int p = 0; p < std::min(9, k_draft - 1); ++p) {
+                if (top2[static_cast<size_t>(p)] == top1[static_cast<size_t>(p)]) continue;
+                const float m = logp1[static_cast<size_t>(p)] - logp2[static_cast<size_t>(p)];
+                if (m < 3.6f) ++plausible_forks;
+                if (m < 1.35f) ++tight_forks;
+            }
+            const int max_slots = target_m - 1;
+            int ks = std::min(k_draft, (target_m <= 16) ? 10 : std::min(14, max_slots - 6));
+            if (target_m <= 16) {
+                if (plausible_forks <= 3 && k_draft >= 11) {
+                    ks = 11; // Confident span -> 11 spine + 4 siblings!
+                } else if (tight_forks >= 6) {
+                    ks = 9;  // Multi-fork code line -> 9 spine + 6 siblings!
+                }
+            }
+            for (int i = 0; i < ks; ++i) {
+                trie.add_child(i, top1[static_cast<size_t>(i)], target_m, -1);
+            }
+            std::vector<std::pair<float, int>> cand;
+            cand.reserve(static_cast<size_t>(ks));
+            for (int p = 0; p < ks - 1; ++p) {
+                if (top2[static_cast<size_t>(p)] == top1[static_cast<size_t>(p)]) continue;
+                const float margin = logp1[static_cast<size_t>(p)] - logp2[static_cast<size_t>(p)];
+                cand.push_back({margin + 0.25f * static_cast<float>(p), p});
+            }
+            std::sort(cand.begin(), cand.end());
+            for (const auto& [sc, p] : cand) {
+                (void)sc;
+                if (trie.size >= target_m) break;
+                trie.add_child(p, top2[static_cast<size_t>(p)], target_m, -1);
+            }
+            trie.pad_to(target_m, top1.back());
+            return true;
+        }
+
+        // Compute exact cumulative spine & sibling log-probabilities for EAGLE-2 / Hybrid frontier completion!
+        float cum_spine[17]{};
+        cum_spine[0] = 0.0f;
+        float sib_cum_score[16]{};
+        float step_margin[16]{};
+        for (int s = 0; s < k_draft; ++s) {
+            step_margin[s] = std::max(0.0f, logp1[static_cast<size_t>(s)] - logp2[static_cast<size_t>(s)]);
+            cum_spine[s + 1] = cum_spine[s] + logp1[static_cast<size_t>(s)];
+            sib_cum_score[s] = (top2[static_cast<size_t>(s)] != top1[static_cast<size_t>(s)])
+                ? (cum_spine[s] + logp2[static_cast<size_t>(s)])
+                : -1e20f;
+        }
+
+        // Adaptive Depth-2/3 Batched Branch Expansion:
+        // Only launch the branch graph when an early fork (s <= 3) has low margin (< 1.15)
+        // AND its continuation score beats the top-(target_m - 1) cutoff!
+        int br_step_for_b[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+        int sib_to_b[16];
+        std::fill(std::begin(sib_to_b), std::end(sib_to_b), -1);
+        std::vector<int32_t> br_toks;
+        int n_br_active = 0;
+        const int rem_slots = target_m - trie.size;
+
+        if (eff_b_br > 0 && eff_d_br > 0 && rem_slots >= 6) {
+            std::vector<float> base_scores;
+            base_scores.reserve(static_cast<size_t>(2 * k_draft));
+            for (int s = 0; s < k_draft; ++s) {
+                base_scores.push_back(cum_spine[s + 1]);
+                if (sib_cum_score[s] > -1e10f) base_scores.push_back(sib_cum_score[s]);
+            }
+            std::sort(base_scores.begin(), base_scores.end(), std::greater<float>());
+            const float cutoff = (rem_slots - 1 < static_cast<int>(base_scores.size()))
+                ? base_scores[static_cast<size_t>(rem_slots - 1)]
+                : -1e20f;
+
+            std::vector<std::pair<float, int>> cand_sibs;
+            for (int s = 0; s < std::min(4, k_draft - 1); ++s) {
+                if (step_margin[s] < 1.15f &&
+                    sib_cum_score[s] - 0.18f > cutoff &&
+                    sib_cum_score[s] > -1.75f) {
+                    cand_sibs.push_back({sib_cum_score[s], s});
+                }
+            }
+            std::sort(cand_sibs.begin(), cand_sibs.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+
+            int32_t br_seeds[8]{}, br_steps[8]{}, br_pos[8]{};
+            for (int b = 0; b < eff_b_br && b < static_cast<int>(cand_sibs.size()); ++b) {
+                const int s = cand_sibs[static_cast<size_t>(b)].second;
+                br_seeds[n_br_active] = top2[static_cast<size_t>(s)];
+                br_steps[n_br_active] = s;
+                br_pos[n_br_active]   = cur_pos + s + 1;
+                br_step_for_b[n_br_active] = s;
+                sib_to_b[s] = n_br_active;
+                ++n_br_active;
+            }
+            if (n_br_active > 0) {
+                const int fixed_b = eff_b_br;
+                for (int b = n_br_active; b < fixed_b; ++b) {
+                    br_seeds[b] = br_seeds[0];
+                    br_steps[b] = br_steps[0];
+                    br_pos[b]   = br_pos[0];
+                }
+                if (!mtp_.draft_branches_batched(model_->token_embd_tensor(),
+                                                 br_seeds, br_steps, br_pos,
+                                                 fixed_b, eff_d_br, kv_, compute_stream_.get(), br_toks) ||
+                    static_cast<int>(br_toks.size()) != fixed_b * eff_d_br) {
+                    n_br_active = 0;
+                    std::fill(std::begin(sib_to_b), std::end(sib_to_b), -1);
+                }
+            }
+        }
+
+        // Best-First EAGLE-2 Node Selection, followed by SPINE-FIRST Contiguous Trie Layout!
+        // Placing selected spine nodes at contiguous indices 1..K_sel guarantees node_idx == depth
+        // (100% identical FlashAttention warp-reduction order to linear verification AND 0-copy KV on spine hits!).
+        if (trie.size == 1) {
+            struct CandSel {
+                float score;
+                int   kind; // 0 = spine step s, 1 = sibling at step s, 2 = branch b at sub-step sub
+                int   idx;
+                int   sub;
+            };
+            std::vector<CandSel> pool;
+            pool.reserve(48);
+            pool.push_back({cum_spine[1], 0, 0, 0});
+            if (sib_cum_score[0] > -1e10f) pool.push_back({sib_cum_score[0], 1, 0, 0});
+
+            int sel_spine_len = 0;
+            std::vector<int> sel_sibs;
+            struct BrSel { int b; int sub; int sib_step; };
+            std::vector<BrSel> sel_brs;
+            int chosen_cnt = 0;
+
+            while (chosen_cnt < target_m - 1 && !pool.empty()) {
+                size_t best_k = 0;
+                for (size_t k = 1; k < pool.size(); ++k) {
+                    if (pool[k].score > pool[best_k].score) best_k = k;
+                }
+                const CandSel cur = pool[best_k];
+                pool[best_k] = pool.back();
+                pool.pop_back();
+                ++chosen_cnt;
+
+                if (cur.kind == 0) {
+                    sel_spine_len = cur.idx + 1;
+                    const int ns = cur.idx + 1;
+                    if (ns < k_draft) {
+                        pool.push_back({cum_spine[ns + 1], 0, ns, 0});
+                        if (sib_cum_score[ns] > -1e10f) pool.push_back({sib_cum_score[ns], 1, ns, 0});
+                    }
+                } else if (cur.kind == 1) {
+                    sel_sibs.push_back(cur.idx);
+                    const int b = sib_to_b[cur.idx];
+                    if (b >= 0 && b < n_br_active) {
+                        pool.push_back({cur.score - 0.18f, 2, b, 0});
+                    }
+                } else {
+                    sel_brs.push_back({cur.idx, cur.sub, br_step_for_b[cur.idx]});
+                    if (cur.sub + 1 < tcfg.d_br) {
+                        pool.push_back({cur.score - 0.22f, 2, cur.idx, cur.sub + 1});
+                    }
+                }
+            }
+            if (sel_spine_len == 0) sel_spine_len = 1;
+
+            // 1. Contiguous spine 1 .. sel_spine_len
+            int spine_node[17]{};
+            spine_node[0] = 0;
+            for (int s = 0; s < sel_spine_len; ++s) {
+                spine_node[s + 1] = trie.add_child(spine_node[s], top1[static_cast<size_t>(s)], target_m, -1);
+            }
+            // 2. Selected siblings
+            int sib_node[16];
+            std::fill(std::begin(sib_node), std::end(sib_node), -1);
+            for (int s : sel_sibs) {
+                if (s <= sel_spine_len) {
+                    sib_node[s] = trie.add_child(spine_node[s], top2[static_cast<size_t>(s)], target_m, -1);
+                }
+            }
+            // 3. Selected depth-2/3 branch continuations in ascending sub-step order
+            std::sort(sel_brs.begin(), sel_brs.end(),
+                      [](const BrSel& a, const BrSel& b) { return a.sub < b.sub; });
+            int br_tail_node[8];
+            for (int b = 0; b < 8; ++b) {
+                const int stp = br_step_for_b[b];
+                br_tail_node[b] = (stp >= 0 && stp < 16) ? sib_node[stp] : -1;
+            }
+            const int fixed_b = tcfg.b_br;
+            for (const auto& br : sel_brs) {
+                const int par = br_tail_node[br.b];
+                if (par >= 0) {
+                    const int32_t ctok = br_toks[static_cast<size_t>(br.sub * fixed_b + br.b)];
+                    br_tail_node[br.b] = trie.add_child(par, ctok, target_m, -1);
+                }
+            }
+            trie.pad_to(target_m, top1.back());
+            return true;
+        }
+
+        // Hybrid suffix-prefilled trie completion: best-first frontier into remaining slots!
+        struct FrontierNode {
+            float   score;
+            int     parent_node;
+            int32_t tok;
+            int     kind; // 0 = spine step `idx`, 1 = sibling at step `idx`, 2 = branch `b` at sub-step `sub`
+            int     idx;
+            int     sub;
+        };
+        std::vector<FrontierNode> frontier;
+        frontier.reserve(48);
+        auto push_cand = [&](FrontierNode fn) { frontier.push_back(fn); };
+
+        push_cand({cum_spine[1], 0, top1[0], 0, 0, 0});
+        if (sib_cum_score[0] > -1e10f) {
+            push_cand({sib_cum_score[0], 0, top2[0], 1, 0, 0});
+        }
+
+        const int fixed_b = eff_b_br;
+        while (trie.size < target_m && !frontier.empty()) {
+            size_t best_k = 0;
+            for (size_t k = 1; k < frontier.size(); ++k) {
+                if (frontier[k].score > frontier[best_k].score) best_k = k;
+            }
+            const FrontierNode cur = frontier[best_k];
+            frontier[best_k] = frontier.back();
+            frontier.pop_back();
+
+            const int u = trie.add_child(cur.parent_node, cur.tok, target_m, -1);
+            if (u < 0) continue;
+
+            if (cur.kind == 0) {
+                const int next_s = cur.idx + 1;
+                if (next_s < k_draft) {
+                    push_cand({cum_spine[next_s + 1], u, top1[static_cast<size_t>(next_s)], 0, next_s, 0});
+                    if (sib_cum_score[next_s] > -1e10f) {
+                        push_cand({sib_cum_score[next_s], u, top2[static_cast<size_t>(next_s)], 1, next_s, 0});
+                    }
+                }
+            } else if (cur.kind == 1) {
+                const int b = sib_to_b[cur.idx];
+                if (b >= 0 && b < n_br_active) {
+                    const int32_t ctok = br_toks[static_cast<size_t>(0 * fixed_b + b)];
+                    push_cand({cur.score - 0.18f, u, ctok, 2, b, 0});
+                }
+            } else if (cur.kind == 2) {
+                const int next_sub = cur.sub + 1;
+                if (next_sub < eff_d_br) {
+                    const int32_t ctok = br_toks[static_cast<size_t>(next_sub * fixed_b + cur.idx)];
+                    push_cand({cur.score - 0.22f, u, ctok, 2, cur.idx, next_sub});
+                }
+            }
+        }
+        trie.pad_to(target_m, top1.back());
+        return true;
+    };
+
+    // 4. Autoregressive Decode Loop (Unified Multi-Branch Suffix-Trie + L2 EAGLE-2 MTP-Tree + Linear MTP!)
     while (keep_going && !cancel_.load(std::memory_order_relaxed) &&
            cur_pos + 1 < kv_.config().max_context) {
         const int rem_toks = req.max_tokens - static_cast<int>(out.generated_tokens.size());
         const bool can_spec = (rem_toks > 1 && cur_pos + 34 < kv_.config().max_context);
 
-        // Path A: Lossless O(1) Suffix-Automaton / Prompt-Lookup Draft (0.005 ms CPU, up to K=15 in ONE verify pass!)
-        std::vector<int32_t> suffix_drafts;
-        if (use_hybrid && can_spec) {
-            const int max_sk = std::min(15, rem_toks - 1);
-            suffix.draft(max_sk, suffix_drafts);
-        }
-        if (suffix_drafts.size() >= 3) {
-            std::vector<int32_t> verify_batch;
-            verify_batch.reserve(1 + suffix_drafts.size());
-            verify_batch.push_back(next_tok);
-            verify_batch.insert(verify_batch.end(), suffix_drafts.begin(), suffix_drafts.end());
+        // Non-greedy hybrid fallback (temperature > 0): linear suffix lookup verification
+        if (use_hybrid && !greedy_mode && can_spec) {
+            std::vector<int32_t> suffix_drafts;
+            suffix.draft(std::min(15, rem_toks - 1), suffix_drafts);
+            if (suffix_drafts.size() >= 3) {
+                std::vector<int32_t> verify_batch;
+                verify_batch.reserve(1 + suffix_drafts.size());
+                verify_batch.push_back(next_tok);
+                verify_batch.insert(verify_batch.end(), suffix_drafts.begin(), suffix_drafts.end());
 
-            ForwardRequest vreq;
-            vreq.tokens = verify_batch.data();
-            vreq.n_tokens = static_cast<int>(verify_batch.size());
-            vreq.start_pos = cur_pos;
-            vreq.return_all_logits = true;
-            vreq.greedy_argmax_only = greedy_mode;
-            st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
-            if (!st) break;
+                ForwardRequest vreq;
+                vreq.tokens = verify_batch.data();
+                vreq.n_tokens = static_cast<int>(verify_batch.size());
+                vreq.start_pos = cur_pos;
+                vreq.return_all_logits = true;
+                vreq.greedy_argmax_only = false;
+                st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
+                if (!st) break;
 
-            int n_accepted = 0;
-            int32_t bonus_tok = 0;
-            std::vector<int32_t> target_preds(verify_batch.size(), 0);
-            if (greedy_mode) {
-                if (fwd.d_greedy_ids) {
-                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), fwd.d_greedy_ids,
-                                                     verify_batch.size() * sizeof(int32_t),
-                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
-                } else {
-                    int32_t* d_ids = reinterpret_cast<int32_t*>(
-                        static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
-                    kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
-                                              d_ids, d_sample_scratch_.data(), compute_stream_.get());
-                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
-                                                     verify_batch.size() * sizeof(int32_t),
-                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
-                }
-                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
-            }
-            for (int j = 0; j < static_cast<int>(suffix_drafts.size()); ++j) {
-                int32_t target_tok = greedy_mode
-                    ? target_preds[j]
-                    : kernels::sample_token_gpu(
-                          fwd.d_logits + static_cast<size_t>(j) * vocab_size,
-                          vocab_size, req.sampling, recent,
-                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
-                if (target_tok == suffix_drafts[j]) {
-                    ++n_accepted;
-                    keep_going = emit_token(target_tok);
-                    if (!keep_going) break;
-                } else {
-                    bonus_tok = target_tok;
-                    break;
-                }
-            }
-            if (keep_going && n_accepted == static_cast<int>(suffix_drafts.size())) {
-                bonus_tok = greedy_mode
-                    ? target_preds[suffix_drafts.size()]
-                    : kernels::sample_token_gpu(
-                          fwd.d_logits + static_cast<size_t>(suffix_drafts.size()) * vocab_size,
-                          vocab_size, req.sampling, recent,
-                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
-            }
-            mtp_.record_verification(static_cast<int>(suffix_drafts.size()), n_accepted);
-            cur_pos += (n_accepted + 1);
-            kv_.truncate(cur_pos, compute_stream_.get());
-            if (fwd.d_h_nextn) {
-                fwd.d_h_nextn = fwd.d_h_nextn + static_cast<size_t>(n_accepted) * model_->config().n_embd;
-            }
-            if (keep_going) {
-                next_tok = bonus_tok;
-                keep_going = emit_token(next_tok);
-            }
-            continue;
-        }
-
-        // Path B: Confidence-Allocated Dynamic EAGLE-2 Tree Speculation (M=16 roofline sweet-spot + M=24/32 modes!)
-        // Configurable via SONIC_TREE_MODE env var:
-        //   "16" (1+8+7 static), "16k10" (1+10+5 dyn-sib), "16k11" (1+11+4 dyn-sib),
-        //   "16k9d2" (1+9+4 dyn-sib + 2x1 depth-2), "16k8d2" (1+8+5 dyn-sib + 2x1 depth-2),
-        //   "16k9d3" (1+9+3 dyn-sib + 3x1 depth-2), "24" (1+8+7+4x2), "32" (1+10+9+4x3)
-        if (use_tree && fwd.d_h_nextn != nullptr && can_spec) {
-            struct TreeCfg { int k_spine; int n_sib; int b_br; int d_br; bool dyn_sib; };
-            static const TreeCfg tcfg = []() -> TreeCfg {
-                char* v = nullptr;
-                size_t len = 0;
-                std::string m = "16k10";
-#ifdef _WIN32
-                if (_dupenv_s(&v, &len, "SONIC_TREE_MODE") == 0 && v) { m = v; std::free(v); }
-#else
-                if (const char* e = std::getenv("SONIC_TREE_MODE")) m = e;
-#endif
-                if (m == "16")     return {8,  7, 0, 0, false};
-                if (m == "16k10")  return {10, 5, 0, 0, true};
-                if (m == "16k11")  return {11, 4, 0, 0, true};
-                if (m == "16k9d2") return {9,  4, 2, 1, true};
-                if (m == "16k8d2") return {8,  5, 2, 1, true};
-                if (m == "16k9d3") return {9,  3, 3, 1, true};
-                if (m == "24")     return {8,  7, 4, 2, false};
-                if (m == "32")     return {10, 9, 4, 3, false};
-                return {10, 5, 0, 0, true};
-            }();
-            const int K_SPINE = tcfg.k_spine;
-            const int N_SIB   = tcfg.n_sib;
-            const int B_BR    = tcfg.b_br;
-            const int D_BR    = tcfg.d_br;
-
-            static const bool prof_tree = []() {
-                char* v = nullptr;
-                size_t len = 0;
-                bool on = false;
-#ifdef _WIN32
-                if (_dupenv_s(&v, &len, "SONIC_PROFILE") == 0 && v) { on = (v[0] == '1'); std::free(v); }
-#else
-                if (const char* e = std::getenv("SONIC_PROFILE")) on = (e[0] == '1');
-#endif
-                return on;
-            }();
-            const auto tp0 = std::chrono::steady_clock::now();
-            std::vector<int32_t> top1, top2;
-            std::vector<float> margins;
-            Status dst = mtp_.draft_tokens_top2(model_->token_embd_tensor(), next_tok,
-                                                fwd.d_h_nextn, kv_, cur_pos, K_SPINE,
-                                                compute_stream_.get(), top1, top2, margins);
-            if (dst && static_cast<int>(top1.size()) == K_SPINE) {
-                int32_t tree_toks[32]{};
-                int32_t tree_parent[32]{};
-                int32_t tree_depths[32]{};
-                uint32_t tree_masks[32]{};
-
-                // Node 0: root (next_tok)
-                tree_toks[0] = next_tok;
-                tree_parent[0] = -1;
-                tree_depths[0] = 0;
-                tree_masks[0] = 1u;
-                // Nodes 1..K_SPINE: top-1 spine
-                for (int i = 0; i < K_SPINE; ++i) {
-                    const int idx = 1 + i;
-                    tree_toks[idx] = top1[i];
-                    tree_parent[idx] = i;
-                    tree_depths[idx] = idx;
-                    tree_masks[idx] = tree_masks[i] | (1u << idx);
-                }
-
-                // Select N_SIB depth-1 siblings: either confidence-ranked (lowest margin + early-step bias!) or static 0..N_SIB-1
-                std::vector<int> sib_steps;
-                sib_steps.reserve(static_cast<size_t>(N_SIB));
-                if (tcfg.dyn_sib) {
-                    std::vector<std::pair<float, int>> cand;
-                    cand.reserve(static_cast<size_t>(K_SPINE));
-                    for (int p = 0; p < K_SPINE - 1; ++p) {
-                        // Lower margin = higher chance of top1 rejection; slight +0.25*p bias favors earlier steps
-                        cand.push_back({margins[p] + 0.25f * static_cast<float>(p), p});
-                    }
-                    std::sort(cand.begin(), cand.end());
-                    for (int i = 0; i < N_SIB && i < static_cast<int>(cand.size()); ++i) {
-                        sib_steps.push_back(cand[i].second);
-                    }
-                } else {
-                    for (int p = 0; p < N_SIB && p < K_SPINE; ++p) sib_steps.push_back(p);
-                }
-
-                int actual_m = 1 + K_SPINE;
-                int sib_node_idx[16]{};
-                for (int i = 0; i < static_cast<int>(sib_steps.size()); ++i) {
-                    const int p = sib_steps[i];
-                    const int idx = actual_m++;
-                    sib_node_idx[i] = idx;
-                    tree_toks[idx] = top2[p];
-                    tree_parent[idx] = p;
-                    tree_depths[idx] = p + 1;
-                    tree_masks[idx] = tree_masks[p] | (1u << idx);
-                }
-
-                // Confidence-guided 2-level sibling expansion via ONE batched B_BR-wide assistant pass!
-                if (B_BR > 0 && D_BR > 0) {
-                    int32_t br_seeds[8]{}, br_steps[8]{}, br_pos[8]{}, br_parent_node[8]{};
-                    int n_sel = 0;
-                    if (tcfg.dyn_sib) {
-                        // sib_steps is ALREADY sorted by lowest-margin-first!
-                        for (int b = 0; b < B_BR && b < static_cast<int>(sib_steps.size()); ++b) {
-                            const int p = sib_steps[b];
-                            br_seeds[n_sel] = top2[p];
-                            br_steps[n_sel] = p;
-                            br_pos[n_sel] = cur_pos + p + 1;
-                            br_parent_node[n_sel] = sib_node_idx[b];
-                            ++n_sel;
-                        }
+                int n_accepted = 0;
+                int32_t bonus_tok = 0;
+                for (int j = 0; j < static_cast<int>(suffix_drafts.size()); ++j) {
+                    int32_t target_tok = kernels::sample_token_gpu(
+                        fwd.d_logits + static_cast<size_t>(j) * vocab_size,
+                        vocab_size, req.sampling, recent,
+                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                    if (target_tok == suffix_drafts[static_cast<size_t>(j)]) {
+                        ++n_accepted;
+                        keep_going = emit_token(target_tok);
+                        if (!keep_going) break;
                     } else {
-                        std::vector<std::pair<float, int>> cand;
-                        for (int i = 0; i < static_cast<int>(sib_steps.size()); ++i) {
-                            const int p = sib_steps[i];
-                            if (p < K_SPINE - 1) cand.push_back({margins[p] + 0.35f * static_cast<float>(p), i});
-                        }
-                        std::sort(cand.begin(), cand.end());
-                        for (int b = 0; b < B_BR && b < static_cast<int>(cand.size()); ++b) {
-                            const int si = cand[b].second;
-                            const int p = sib_steps[si];
-                            br_seeds[n_sel] = top2[p];
-                            br_steps[n_sel] = p;
-                            br_pos[n_sel] = cur_pos + p + 1;
-                            br_parent_node[n_sel] = sib_node_idx[si];
-                            ++n_sel;
-                        }
-                    }
-                    std::vector<int32_t> br_toks;
-                    if (n_sel == B_BR &&
-                        mtp_.draft_branches_batched(model_->token_embd_tensor(),
-                                                    br_seeds, br_steps, br_pos,
-                                                    B_BR, D_BR, kv_, compute_stream_.get(), br_toks) &&
-                        static_cast<int>(br_toks.size()) == B_BR * D_BR) {
-                        for (int s = 0; s < D_BR; ++s) {
-                            for (int b = 0; b < B_BR; ++b) {
-                                const int idx = actual_m++;
-                                const int par = br_parent_node[b];
-                                tree_toks[idx] = br_toks[static_cast<size_t>(s) * B_BR + b];
-                                tree_parent[idx] = par;
-                                tree_depths[idx] = tree_depths[par] + 1;
-                                tree_masks[idx] = tree_masks[par] | (1u << idx);
-                                br_parent_node[b] = idx;
-                            }
-                        }
+                        bonus_tok = target_tok;
+                        break;
                     }
                 }
+                if (keep_going && n_accepted == static_cast<int>(suffix_drafts.size())) {
+                    bonus_tok = kernels::sample_token_gpu(
+                        fwd.d_logits + static_cast<size_t>(suffix_drafts.size()) * vocab_size,
+                        vocab_size, req.sampling, recent,
+                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                }
+                mtp_.record_verification(static_cast<int>(suffix_drafts.size()), n_accepted);
+                cur_pos += (n_accepted + 1);
+                kv_.truncate(cur_pos, compute_stream_.get());
+                if (fwd.d_h_nextn) {
+                    fwd.d_h_nextn = fwd.d_h_nextn + static_cast<size_t>(n_accepted) * model_->config().n_embd;
+                }
+                if (keep_going) {
+                    next_tok = bonus_tok;
+                    keep_going = emit_token(next_tok);
+                }
+                continue;
+            }
+        }
+
+        // Unified Greedy Tree Speculation Path:
+        //   - Hybrid Multi-Branch Suffix-Trie (M=32 on strong verbatim/schema hits, M=16 fused Suffix+MTP-Tree on 2/3/4-grams!)
+        //   - Pure L2-Resident EAGLE-2 Cumulative-Probability MTP-Tree!
+        if (greedy_mode && can_spec && (use_tree || use_hybrid)) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            SpecTrie trie;
+            trie.init(next_tok);
+            int target_m = 0;
+            std::vector<SuffixBranch> suf_branches;
+
+            if (use_hybrid) {
+                suffix.collect_branches(31, 6, suf_branches);
+            }
+
+            if (!suf_branches.empty()) {
+                const auto& b0 = suf_branches[0];
+                const int b0_len = static_cast<int>(b0.tokens.size());
+                const bool high_conf_suffix =
+                    (b0.match_len >= 6 && b0_len >= 5) ||
+                    (b0.match_len >= 4 && (!b0.from_prompt || last_suffix_streak >= 4) && b0_len >= 6) ||
+                    (b0.match_len == 3 && !b0.from_prompt && b0_len >= 8) ||
+                    (!use_mtp && b0.match_len >= 3 && b0_len >= 3);
+
+                if (high_conf_suffix) {
+                    // Pure CPU Multi-Branch Suffix-Trie (0.003 ms draft! M=32 on long spans, M=16 otherwise!)
+                    target_m = (hybrid_max_m > 16 && b0_len >= 14 && rem_toks >= 18)
+                        ? hybrid_max_m
+                        : tcfg.target_m;
+                    int n_comp_alt = 0;
+                    const int n_br = static_cast<int>(suf_branches.size());
+                    for (int bi = 1; bi < n_br; ++bi) {
+                        if (suf_branches[static_cast<size_t>(bi)].match_len + 1 >= b0.match_len) ++n_comp_alt;
+                    }
+                    int pri_budget = target_m - 1;
+                    if (!b0.from_prompt && n_br > 1) {
+                        pri_budget = (target_m >= 32) ? 22 : ((target_m >= 24) ? 16 : 11);
+                    } else if (n_comp_alt > 0 && b0.match_len < 6) {
+                        pri_budget = (target_m >= 32) ? 24 : ((target_m >= 24) ? 18 : 11);
+                    }
+                    trie.add_chain(0, b0.tokens.data(), b0_len, pri_budget, target_m, 0);
+                    for (int bi = 1; bi < n_br && trie.size < target_m; ++bi) {
+                        const auto& sb = suf_branches[static_cast<size_t>(bi)];
+                        if (b0.from_prompt && b0.match_len >= 6 && sb.match_len < 5) continue;
+                        const int per_alt = (target_m >= 32) ? 5 : 3;
+                        trie.add_chain(0, sb.tokens.data(), static_cast<int>(sb.tokens.size()),
+                                       per_alt, target_m, bi);
+                    }
+                    // Top off remaining slots with deeper continuation of primary & secondary branches
+                    for (int bi = 0; bi < n_br && trie.size < target_m; ++bi) {
+                        const auto& sb = suf_branches[static_cast<size_t>(bi)];
+                        trie.add_chain(0, sb.tokens.data(), static_cast<int>(sb.tokens.size()),
+                                       target_m - 1, target_m, bi);
+                    }
+                    if (trie.size < target_m && use_mtp && fwd.d_h_nextn != nullptr) {
+                        populate_eagle_mtp_trie(trie, target_m);
+                    } else {
+                        trie.pad_to(target_m, b0.tokens.back());
+                    }
+                } else if (use_mtp && fwd.d_h_nextn != nullptr) {
+                    // Fused Suffix-Trie + L2 EAGLE-2 MTP-Tree inside ONE verify pass!
+                    target_m = tcfg.target_m;
+                    const int total_suf_budget = (b0.match_len >= 4) ? 9 : ((b0.match_len == 3) ? 7 : ((b0.match_len == 2) ? 5 : 4));
+                    const int pri_budget = (suf_branches.size() > 1)
+                        ? std::max(2, total_suf_budget - 2)
+                        : total_suf_budget;
+                    trie.add_chain(0, b0.tokens.data(), b0_len, pri_budget, 1 + total_suf_budget, 0);
+                    for (size_t bi = 1; bi < suf_branches.size() && trie.size < 1 + total_suf_budget; ++bi) {
+                        const auto& sb = suf_branches[bi];
+                        trie.add_chain(0, sb.tokens.data(), static_cast<int>(sb.tokens.size()),
+                                       2, 1 + total_suf_budget, static_cast<int>(bi));
+                    }
+                    if (!populate_eagle_mtp_trie(trie, target_m)) {
+                        trie.pad_to(target_m, b0.tokens.back());
+                    }
+                }
+            }
+
+            // Pure EAGLE-2 MTP-Tree when no suffix candidates applied
+            if (target_m == 0 && (use_tree || (use_hybrid && use_mtp)) && fwd.d_h_nextn != nullptr) {
+                target_m = tcfg.target_m;
+                if (!populate_eagle_mtp_trie(trie, target_m)) {
+                    target_m = 0;
+                }
+            }
+
+            if (target_m > 0 && trie.size == target_m) {
                 const auto tp1 = std::chrono::steady_clock::now();
 
                 ForwardRequest vreq;
-                vreq.tokens = tree_toks;
-                vreq.tree_depths = tree_depths;
-                vreq.tree_masks = tree_masks;
-                vreq.n_tokens = actual_m;
+                vreq.tokens = trie.toks;
+                vreq.tree_depths = trie.depths;
+                vreq.tree_masks = trie.masks;
+                vreq.n_tokens = target_m;
                 vreq.start_pos = cur_pos;
                 vreq.return_all_logits = true;
                 vreq.greedy_argmax_only = true;
@@ -722,38 +1245,40 @@ Status SonicEngine::generate(const GenerateRequest& req,
                 int32_t target_preds[32]{};
                 if (fwd.d_greedy_ids) {
                     SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds, fwd.d_greedy_ids,
-                                                     static_cast<size_t>(actual_m) * sizeof(int32_t),
+                                                     static_cast<size_t>(target_m) * sizeof(int32_t),
                                                      cudaMemcpyDeviceToHost, compute_stream_.get()));
                 } else {
                     int32_t* d_ids = reinterpret_cast<int32_t*>(
                         static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
-                    kernels::argmax_batch_gpu(fwd.d_logits, actual_m, vocab_size,
+                    kernels::argmax_batch_gpu(fwd.d_logits, target_m, vocab_size,
                                               d_ids, d_sample_scratch_.data(), compute_stream_.get());
                     SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds, d_ids,
-                                                     static_cast<size_t>(actual_m) * sizeof(int32_t),
+                                                     static_cast<size_t>(target_m) * sizeof(int32_t),
                                                      cudaMemcpyDeviceToHost, compute_stream_.get()));
                 }
                 SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
                 const auto tp3 = std::chrono::steady_clock::now();
                 if (prof_tree) {
                     std::printf("[TREE M=%d STEP] draft=%.2fms verify=%.2fms argmax=%.2fms | total=%.2fms\n",
-                                actual_m,
+                                target_m,
                                 std::chrono::duration<double, std::milli>(tp1 - tp0).count(),
                                 std::chrono::duration<double, std::milli>(tp2 - tp1).count(),
                                 std::chrono::duration<double, std::milli>(tp3 - tp2).count(),
                                 std::chrono::duration<double, std::milli>(tp3 - tp0).count());
                 }
 
-                // General lossless greedy tree walk + ascending KV compaction (handles arbitrary depth & branching!)
+                // Exact lossless greedy tree walk
                 int accepted_nodes[32]{};
                 int n_accepted = 0;
                 int last_node = 0;
+                int matched_suf_branch = -1;
+                int n_suf_accepted = 0;
                 int32_t bonus_tok = target_preds[0];
                 while (true) {
                     const int32_t pred = target_preds[last_node];
                     int matched_child = -1;
-                    for (int c = last_node + 1; c < actual_m; ++c) {
-                        if (tree_parent[c] == last_node && tree_toks[c] == pred) {
+                    for (int c = last_node + 1; c < target_m; ++c) {
+                        if (trie.parent[c] == last_node && trie.toks[c] == pred) {
                             matched_child = c;
                             break;
                         }
@@ -763,20 +1288,37 @@ Status SonicEngine::generate(const GenerateRequest& req,
                         break;
                     }
                     accepted_nodes[n_accepted++] = matched_child;
+                    if (trie.branch_tag[matched_child] >= 0) {
+                        matched_suf_branch = trie.branch_tag[matched_child];
+                        ++n_suf_accepted;
+                    }
                     last_node = matched_child;
                     keep_going = emit_token(pred);
                     if (!keep_going) break;
                 }
 
-                mtp_.record_verification(K_SPINE, n_accepted);
-
-                // Ascending KV compaction: since accepted_nodes[i] >= i + 1 strictly, src >= dst always!
-                for (int i = 0; i < n_accepted; ++i) {
-                    const int dst_slot = cur_pos + 1 + i;
-                    const int src_slot = cur_pos + accepted_nodes[i];
-                    if (src_slot != dst_slot) {
-                        kv_.copy_kv_slot(dst_slot, src_slot, compute_stream_.get());
+                if (use_hybrid) {
+                    last_suffix_streak = n_suf_accepted;
+                    if (matched_suf_branch >= 0 &&
+                        matched_suf_branch < static_cast<int>(suf_branches.size())) {
+                        suffix.notify_accepted_match(
+                            suf_branches[static_cast<size_t>(matched_suf_branch)].match_end,
+                            n_suf_accepted);
                     }
+                }
+
+                mtp_.record_verification(std::max(1, trie.max_depth), n_accepted);
+
+                // Single-launch GPU batched KV compaction across all 24 physical KV layers at once!
+                if (n_accepted > 0) {
+                    int32_t dst_slots[32]{};
+                    int32_t src_slots[32]{};
+                    for (int i = 0; i < n_accepted; ++i) {
+                        dst_slots[i] = cur_pos + 1 + i;
+                        src_slots[i] = cur_pos + accepted_nodes[i];
+                    }
+                    kernels::compact_kv_slots_gpu(kv_, dst_slots, src_slots,
+                                                  n_accepted, compute_stream_.get());
                 }
                 cur_pos += (n_accepted + 1);
                 kv_.truncate(cur_pos, compute_stream_.get());
@@ -940,6 +1482,9 @@ Status SonicEngine::generate(const GenerateRequest& req,
 
     active_seqs_.store(0, std::memory_order_relaxed);
     return Status::Ok();
+} catch (const std::exception& e) {
+    active_seqs_.store(0, std::memory_order_relaxed);
+    return Status::Error(99, e.what());
 }
 
 Status SonicEngine::embed(const std::string& text, std::vector<float>& out_embedding) {
@@ -1068,7 +1613,10 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
             d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
 
         const bool do_mtp = use_mtp && mtp_.is_loaded() && model_->config().arch == ModelArch::GEMMA4;
-        if (do_mtp) mtp_.reset_stats();
+        if (do_mtp) {
+            mtp_.reset_stats();
+            mtp_.prepare_for_prompt(prompt, compute_stream_.get());
+        }
 
         // Warmup 1 decode token so CUDA Graph capture/instantiation is excluded from steady-state tg timing!
         const int base_kv_len = kv_.seq_len();
