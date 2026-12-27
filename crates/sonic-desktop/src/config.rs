@@ -275,6 +275,10 @@ impl FilesystemJailMode {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Custom runtime & per-session sandbox preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSandboxPrefs {
@@ -285,6 +289,8 @@ pub struct CustomSandboxPrefs {
     pub auto_worktree_per_thread: bool,
     pub secret_redaction: bool,
     pub hash_chained_audit: bool,
+    #[serde(default = "default_true")]
+    pub browseros_mcp_enabled: bool,
     pub cpu_limit_pct: u32,
     pub memory_limit_gib: u32,
     pub max_pids: u32,
@@ -302,6 +308,7 @@ impl Default for CustomSandboxPrefs {
             auto_worktree_per_thread: true,
             secret_redaction: true,
             hash_chained_audit: true,
+            browseros_mcp_enabled: true,
             cpu_limit_pct: 400,
             memory_limit_gib: 4,
             max_pids: 256,

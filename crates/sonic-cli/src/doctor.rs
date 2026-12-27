@@ -5,7 +5,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sonic_agent::SONIC_LOCAL_BASE_URL;
+use sonic_agent::{
+    BrowserOsMcpDetection, DetectedBrowser, SONIC_LOCAL_BASE_URL, detect_browsers,
+    enrich_browseros_mcp_live,
+};
 use sonic_checkers::CheckerRegistry;
 use sonic_lsp::{ServerCatalog, find_binary_in_path};
 
@@ -55,6 +58,8 @@ pub struct DoctorReport {
     pub checkers_installed: usize,
     pub checkers: Vec<BinaryPresence>,
     pub local_runtimes: Vec<RuntimeStatus>,
+    pub browseros_mcp: Option<BrowserOsMcpDetection>,
+    pub browsers: Vec<DetectedBrowser>,
     pub bottlenecks: Vec<String>,
 }
 
@@ -124,7 +129,15 @@ pub async fn collect_doctor_report(workspace_root: &Path) -> DoctorReport {
         })
     });
 
-    let (host_res, local_runtimes) = tokio::join!(host_probes, probe_local_runtimes());
+    let browser_probe = async {
+        let base = tokio::task::spawn_blocking(detect_browsers)
+            .await
+            .unwrap_or_default();
+        enrich_browseros_mcp_live(base).await
+    };
+
+    let (host_res, local_runtimes, browser_report) =
+        tokio::join!(host_probes, probe_local_runtimes(), browser_probe);
     let (toolchains, wsl_distros, lsp_servers, checkers) = host_res.unwrap_or_default();
 
     let lsp_total = lsp_servers.len();
@@ -175,6 +188,8 @@ pub async fn collect_doctor_report(workspace_root: &Path) -> DoctorReport {
         checkers_installed,
         checkers,
         local_runtimes,
+        browseros_mcp: browser_report.browseros_mcp,
+        browsers: browser_report.browsers,
         bottlenecks,
     }
 }
@@ -217,6 +232,37 @@ pub async fn run_doctor(workspace_root: &Path, json_output: bool) -> Result<(), 
             .map(|ms| format!("{ms}ms"))
             .unwrap_or_else(|| "-".to_owned());
         println!("  {:<14} {:<26} {:<10} {}", rt.id, rt.base_url, status, lat);
+    }
+    println!("\nWeb Browsers & BrowserOS MCP:");
+    if let Some(ref bos) = report.browseros_mcp {
+        let state = if bos.running { "connected" } else { "standby" };
+        let ver = bos.browseros_version.as_deref().unwrap_or("-");
+        let tools = if bos.mcp_tools.is_empty() {
+            "-".to_owned()
+        } else {
+            bos.mcp_tools.join(", ")
+        };
+        println!(
+            "  BrowserOS MCP  {:<26} {:<10} v{} (CDP :{}, tools: {})",
+            bos.mcp_url, state, ver, bos.cdp_port, tools
+        );
+    } else {
+        println!(
+            "  BrowserOS MCP  not detected (checked .browseros/config.json & 127.0.0.1:9010/mcp)"
+        );
+    }
+    for b in &report.browsers {
+        let tag = if b.is_agent_browser {
+            "agent"
+        } else {
+            "browser"
+        };
+        let path = b
+            .executable_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        println!("  {:<14} [{:<7}] {}", b.name, tag, path);
     }
     if !report.bottlenecks.is_empty() {
         println!("\nBottlenecks & Notes:");

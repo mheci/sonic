@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
+use sonic_agent::BrowserEnvironmentReport;
 use sonic_agentd::{
     CatalogFile, CatalogModel, CatalogSource, CompanionKind, DetectedLocalModel, DetectedModule,
     DownloadStatus, DownloadTaskInfo, HardwareProfile, default_local_model_dirs,
@@ -379,6 +380,7 @@ pub struct SonicLinuxApp {
     pub draft_thread_policy: ThreadSandboxPolicy,
     pub model_loaded: bool,
     pub hardware: HardwareProfile,
+    pub browsers: BrowserEnvironmentReport,
     pub onboarding: OnboardingState,
     pub settings_section: SettingsSection,
     pub working_expanded: bool,
@@ -471,6 +473,7 @@ impl SonicLinuxApp {
             draft_thread_policy,
             model_loaded: false,
             hardware: HardwareProfile::default(),
+            browsers: BrowserEnvironmentReport::default(),
             onboarding: OnboardingState::default(),
             settings_section: SettingsSection::LocalLlm,
             working_expanded: true,
@@ -790,6 +793,13 @@ impl SonicLinuxApp {
                 DaemonEvent::HardwareDetected { hardware } => {
                     self.runtime.vram_total_gib = hardware.vram_bytes as f64 / 1_073_741_824.0;
                     self.hardware = hardware;
+                }
+                DaemonEvent::BrowsersDetected { report } => {
+                    let summary = report.summary_line();
+                    self.browsers = *report;
+                    self.harness
+                        .audit_log
+                        .append("browser.detect", &summary, "ALLOW");
                 }
                 DaemonEvent::CatalogSearchResults {
                     source,
@@ -2313,6 +2323,53 @@ impl SonicLinuxApp {
         }
     }
 
+    pub fn refresh_browsers(&mut self) {
+        if let Some(ref bridge) = self.bridge {
+            self.last_notice =
+                Some("Scanning installed web browsers & BrowserOS MCP...".to_owned());
+            bridge.send(DaemonCommand::RefreshBrowsers);
+        } else {
+            self.browsers = sonic_agent::detect_browsers();
+            self.last_notice = Some(self.browsers.summary_line());
+        }
+    }
+
+    pub fn active_browseros_mcp_url(&self) -> Option<String> {
+        self.browsers
+            .browseros_mcp
+            .as_ref()
+            .filter(|b| b.running)
+            .map(|b| b.mcp_url.clone())
+    }
+
+    pub fn active_browseros_prompt_status(&self) -> Option<String> {
+        let bos = self.browsers.browseros_mcp.as_ref()?;
+        if !self.config.sandbox.browseros_mcp_enabled {
+            return Some(format!(
+                "BrowserOS MCP detected at {} (currently disabled in Settings)",
+                bos.mcp_url
+            ));
+        }
+        if bos.running {
+            Some(format!(
+                "BrowserOS MCP ({}) is LIVE at {} (CDP :{}, tools: [{}]) — use `browseros_run` for website tasks.",
+                bos.mcp_server_name,
+                bos.mcp_url,
+                bos.cdp_port,
+                if bos.mcp_tools.is_empty() {
+                    "run".to_owned()
+                } else {
+                    bos.mcp_tools.join(", ")
+                }
+            ))
+        } else {
+            Some(format!(
+                "BrowserOS MCP installed at {} (standby; ask user to start BrowserOS neo if browser automation is needed)",
+                bos.mcp_url
+            ))
+        }
+    }
+
     pub fn run_workspace_checks(&mut self) {
         if let Some(ref bridge) = self.bridge {
             self.checks_running = true;
@@ -2979,6 +3036,7 @@ impl SonicLinuxApp {
                 self.autonomy.description()
             ),
             subagent_focus,
+            browseros_mcp_status: self.active_browseros_prompt_status(),
         };
 
         let (thread_id, messages, policy, generate_title) = {
@@ -3088,6 +3146,8 @@ impl SonicLinuxApp {
                 sessions_snapshot: all_sessions_snapshot,
                 sessions_path,
                 soul_global_path,
+                browseros_mcp_url: self.active_browseros_mcp_url(),
+                browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
             });
         } else if let Some(thr) = self.inbox.selected_mut() {
             // Deterministic immediate response in headless test mode
@@ -3205,6 +3265,8 @@ impl SonicLinuxApp {
                     sessions_snapshot: sessions_snapshot.clone(),
                     sessions_path: sessions_path.clone(),
                     soul_global_path: soul_global_path.clone(),
+                    browseros_mcp_url: self.active_browseros_mcp_url(),
+                    browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
                 })
             });
             let spec = LoadEngineModelSpec {

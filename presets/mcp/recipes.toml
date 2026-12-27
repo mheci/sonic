@@ -78,6 +78,22 @@ merge_pull_request = "deny"
 push_files = "deny"
 
 [[recipes]]
+id = "browseros-neo"
+name = "BrowserOS neo (Agent Browser MCP)"
+description = "Connects directly to BrowserOS / BrowserClaw over local Streamable HTTP MCP with persistent profiles and live logins."
+category = "browser"
+transport = "streamable_http"
+url = "http://127.0.0.1:9010/mcp"
+enabled_by_default = true
+sandbox_profile = "standard"
+network_mode = "allow_list"
+network_allowlist = ["127.0.0.1", "localhost"]
+default_tool_policy = "ask"
+
+[recipes.tool_policies]
+run = "ask"
+
+[[recipes]]
 id = "playwright"
 name = "Playwright Browser Automation"
 description = "Inspect local dev servers, verify UI states, capture screenshots, and run accessibility audits."

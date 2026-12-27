@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use sonic_agent::{BrowserEnvironmentReport, detect_browsers, enrich_browseros_mcp_live};
 use sonic_agentd::{
     CatalogEndpoints, CatalogFile, CatalogModel, CatalogService, CatalogSource,
     CompanionDownloadSpec, DetectedLocalModel, DownloadManager, DownloadStatus, DownloadTaskInfo,
@@ -196,6 +197,8 @@ pub struct PendingChatTurn {
     pub sessions_snapshot: Vec<SessionSnapshot>,
     pub sessions_path: PathBuf,
     pub soul_global_path: PathBuf,
+    pub browseros_mcp_url: Option<String>,
+    pub browseros_mcp_enabled: bool,
 }
 
 /// Specification for spawning/loading a real local model into `sonic-server`.
@@ -220,6 +223,7 @@ pub struct LoadEngineModelSpec {
 #[derive(Debug, Clone)]
 pub enum DaemonCommand {
     RefreshHealth,
+    RefreshBrowsers,
     SendChat {
         thread_id: String,
         model: String,
@@ -235,6 +239,8 @@ pub enum DaemonCommand {
         sessions_snapshot: Vec<SessionSnapshot>,
         sessions_path: PathBuf,
         soul_global_path: PathBuf,
+        browseros_mcp_url: Option<String>,
+        browseros_mcp_enabled: bool,
     },
     LoadModelInEngine {
         spec: Box<LoadEngineModelSpec>,
@@ -339,6 +345,9 @@ pub enum DaemonEvent {
     },
     HardwareDetected {
         hardware: HardwareProfile,
+    },
+    BrowsersDetected {
+        report: Box<BrowserEnvironmentReport>,
     },
     CatalogSearchResults {
         source: CatalogSource,
@@ -445,6 +454,22 @@ impl DaemonBridge {
                     });
                     waker();
 
+                    // Async web browser & BrowserOS MCP detection (never blocks UI startup)
+                    {
+                        let tx_b = evt_tx.clone();
+                        let w_b = waker.clone();
+                        tokio::spawn(async move {
+                            let base = tokio::task::spawn_blocking(detect_browsers)
+                                .await
+                                .unwrap_or_default();
+                            let enriched = enrich_browseros_mcp_live(base).await;
+                            let _ = tx_b.send(DaemonEvent::BrowsersDetected {
+                                report: Box::new(enriched),
+                            });
+                            w_b();
+                        });
+                    }
+
                     let local_dirs = default_local_model_dirs();
                     let default_dl_dir = local_dirs
                         .first()
@@ -478,6 +503,20 @@ impl DaemonBridge {
                                     probe_local_endpoints(&c, &a, &s, &tx, &w).await;
                                 });
                             }
+                            DaemonCommand::RefreshBrowsers => {
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let base = tokio::task::spawn_blocking(detect_browsers)
+                                        .await
+                                        .unwrap_or_default();
+                                    let enriched = enrich_browseros_mcp_live(base).await;
+                                    let _ = tx.send(DaemonEvent::BrowsersDetected {
+                                        report: Box::new(enriched),
+                                    });
+                                    w();
+                                });
+                            }
                             DaemonCommand::SendChat {
                                 thread_id,
                                 model,
@@ -493,6 +532,8 @@ impl DaemonBridge {
                                 sessions_snapshot,
                                 sessions_path,
                                 soul_global_path,
+                                browseros_mcp_url,
+                                browseros_mcp_enabled,
                             } => {
                                 cancel_gen.store(false, Ordering::SeqCst);
                                 let c = client.clone();
@@ -517,6 +558,8 @@ impl DaemonBridge {
                                         sessions_snapshot,
                                         sessions_path,
                                         soul_global_path,
+                                        browseros_mcp_url,
+                                        browseros_mcp_enabled,
                                         cancel,
                                     };
                                     run_agentic_chat_turn(&c, turn, &tx, &w).await;
@@ -1313,6 +1356,8 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             sessions_snapshot: pending.sessions_snapshot,
             sessions_path: pending.sessions_path,
             soul_global_path: pending.soul_global_path,
+            browseros_mcp_url: pending.browseros_mcp_url,
+            browseros_mcp_enabled: pending.browseros_mcp_enabled,
             cancel,
         };
         run_agentic_chat_turn(client, turn, evt_tx, waker).await;
@@ -1385,6 +1430,8 @@ struct AgenticTurnInput {
     sessions_snapshot: Vec<SessionSnapshot>,
     sessions_path: PathBuf,
     soul_global_path: PathBuf,
+    browseros_mcp_url: Option<String>,
+    browseros_mcp_enabled: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1449,6 +1496,8 @@ async fn run_agentic_chat_turn(
                         sessions_snapshot: turn.sessions_snapshot.clone(),
                         sessions_path: turn.sessions_path.clone(),
                         soul_global_path: turn.soul_global_path.clone(),
+                        browseros_mcp_url: turn.browseros_mcp_url.clone(),
+                        browseros_mcp_enabled: turn.browseros_mcp_enabled,
                     };
                     let outcome = execute_sandboxed_tool_with_context(
                         &call,

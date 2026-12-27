@@ -2865,12 +2865,206 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 ),
         );
 
+    // =========================================================================
+    // SECTION 3: WEB BROWSERS & BROWSEROS MCP AUTO-DETECTION
+    // =========================================================================
+    let bos_status_badge = match s.browsers.browseros_mcp.as_ref() {
+        Some(bos) if bos.running => micro_badge(t, "BrowserOS MCP Connected", Tone::Success),
+        Some(_) => micro_badge(t, "BrowserOS Installed (Standby)", Tone::Warning),
+        None => micro_badge(t, "BrowserOS MCP Not Found", Tone::Neutral),
+    };
+
+    let mut browser_rows = col()
+        .w_full()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle);
+
+    if s.browsers.browsers.is_empty() {
+        browser_rows = browser_rows.child(
+            row().w_full().px(14.0).py(10.0).child(
+                text("No local web browsers detected yet — click Rescan browsers.")
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            ),
+        );
+    } else {
+        for (idx, br) in s.browsers.browsers.iter().enumerate() {
+            let is_last = idx + 1 == s.browsers.browsers.len();
+            let detail = br
+                .mcp_url
+                .as_ref()
+                .map(|u| format!("MCP {u} · {}", br.source))
+                .or_else(|| br.executable_path.as_ref().map(|p| p.display().to_string()))
+                .unwrap_or_else(|| br.source.clone());
+            let mut badges = row().gap(5.0).shrink_by(0.0).center_y();
+            if br.is_agent_browser {
+                badges = badges.child(micro_badge(
+                    t,
+                    if br.mcp_reachable {
+                        "MCP Live"
+                    } else {
+                        "Agent Browser"
+                    },
+                    if br.mcp_reachable {
+                        Tone::Success
+                    } else {
+                        Tone::Accent
+                    },
+                ));
+            }
+            if let Some(cdp) = br.cdp_port {
+                badges = badges.child(micro_badge(
+                    t,
+                    if br.cdp_reachable {
+                        format!("CDP :{cdp} live")
+                    } else {
+                        format!("CDP :{cdp}")
+                    },
+                    if br.cdp_reachable {
+                        Tone::Info
+                    } else {
+                        Tone::Neutral
+                    },
+                ));
+            }
+            browser_rows = browser_rows.child(
+                row()
+                    .key(format!("cfg-browser-{idx}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(9.0)
+                    .gap(10.0)
+                    .justify_between()
+                    .center_y()
+                    .border_sides(
+                        [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
+                        t.border_subtle,
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(match br.version.as_deref() {
+                                    Some(v) => format!("{}  v{v}", br.name),
+                                    None => br.name.clone(),
+                                })
+                                .font(t.text_xs_bold())
+                                .color(t.text)
+                                .truncate(),
+                            )
+                            .child(
+                                text(detail)
+                                    .font(t.mono_xs())
+                                    .color(t.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(badges),
+            );
+        }
+    }
+
+    let bos_meta_line = if let Some(ref bos) = s.browsers.browseros_mcp {
+        let tools = if bos.mcp_tools.is_empty() {
+            "run".to_owned()
+        } else {
+            bos.mcp_tools.join(", ")
+        };
+        format!(
+            "Endpoint: {} · Server: {} {} · CDP :{} · Tools: [{}]",
+            bos.mcp_url,
+            bos.mcp_server_name,
+            bos.mcp_server_version
+                .as_deref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_default(),
+            bos.cdp_port,
+            tools
+        )
+    } else {
+        "Install or launch BrowserOS neo to expose local Streamable HTTP MCP on 127.0.0.1:9010/mcp"
+            .to_owned()
+    };
+
+    let browsers_section = col()
+        .key("settings-sandbox-browsers-mcp")
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_strong)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(micro_badge(t, "BROWSERS & MCP", Tone::Info))
+                        .child(
+                            text("Web browsers & BrowserOS MCP")
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        )
+                        .child(bos_status_badge),
+                )
+                .child(pill_button(
+                    t,
+                    "cfg-browsers-rescan",
+                    "Rescan browsers",
+                    false,
+                    false,
+                    |app: &mut SonicLinuxApp| app.refresh_browsers(),
+                )),
+        )
+        .child(
+            text(bos_meta_line)
+                .font(t.mono_xs())
+                .color(t.text_faint)
+                .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_subtle)
+                .child(setting_row(
+                    t,
+                    "Allow BrowserOS MCP (`browseros_run`)",
+                    "Expose detected BrowserOS neo Streamable HTTP MCP to threads with internet enabled",
+                    toggle_pill(
+                        t,
+                        "cfg-browseros-mcp-toggle",
+                        sb.browseros_mcp_enabled,
+                        |app: &mut SonicLinuxApp| {
+                            app.config.sandbox.browseros_mcp_enabled =
+                                !app.config.sandbox.browseros_mcp_enabled;
+                        },
+                    ),
+                    true,
+                )),
+        )
+        .child(browser_rows);
+
     col()
         .w_full()
         .gap(18.0)
         .child(thread_scope_section)
         .child(hairline_h(t))
         .child(global_scope_section)
+        .child(hairline_h(t))
+        .child(browsers_section)
 }
 
 fn render_settings_projects(s: &SonicLinuxApp, t: &SonicTokens) -> El {

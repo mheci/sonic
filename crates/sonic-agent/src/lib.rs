@@ -1,6 +1,7 @@
 //! Sonic agent runtime: git worktrees, Hermes layered memory, context manager, skills, MCP client, multi-agent & cron.
 
 pub mod agent;
+pub mod browser;
 pub mod context;
 pub mod error;
 pub mod inbox;
@@ -18,6 +19,12 @@ pub use agent::{
     AgentApprovalHandler, AgentAttachment, AgentConfig, AgentEvent, AgentSession, AgentTool,
     AgentTurnResult, BoxFuture, CancelHandle, LlmBackend, ToolRegistry, UiCommandHandler,
     make_text_chunk,
+};
+pub use browser::{
+    BrowserEnvironmentReport, BrowserKind, BrowserOsMcpDetection, DEFAULT_BROWSEROS_CDP_PORT,
+    DEFAULT_BROWSEROS_MCP_PORT, DEFAULT_BROWSEROS_SERVER_PORT, DEFAULT_CHROMIUM_CDP_PORT,
+    DetectedBrowser, detect_browsers, detect_browsers_with_roots, enrich_browseros_mcp_live,
+    invoke_browseros_mcp_run, is_loopback_http_url, parse_url_port, probe_loopback_port,
 };
 pub use context::{
     BucketItem, CheckpointInfo, CompactionPreview, CompactionResult, ContextBucket, ContextManager,

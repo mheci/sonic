@@ -1793,10 +1793,13 @@ mod tests {
         rt.frame(0.5);
         assert!(rt.presented("settings-sandbox-current-thread").is_some());
         assert!(rt.presented("settings-sandbox-global-defaults").is_some());
+        assert!(rt.presented("settings-sandbox-browsers-mcp").is_some());
         assert!(rt.find("cfg-sb-reset-thread").is_some());
         assert!(rt.find("cfg-sb-promote-global").is_some());
         assert!(rt.find("cfg-sb-thread-fs-full disk").is_some());
         assert!(rt.find("cfg-sb-global-fs-full disk").is_some());
+        assert!(rt.find("cfg-browseros-mcp-toggle").is_some());
+        assert!(rt.find("cfg-browsers-rescan").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

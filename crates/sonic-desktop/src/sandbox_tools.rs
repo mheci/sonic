@@ -159,13 +159,15 @@ pub struct ToolExecutionOutcome {
     pub duration_ms: u64,
 }
 
-/// Runtime context supplied to sandboxed tools for cross-session inspection and `SOUL.md` access.
+/// Runtime context supplied to sandboxed tools for cross-session inspection, `SOUL.md`, and BrowserOS MCP.
 #[derive(Debug, Clone)]
 pub struct ToolExecutionContext {
     pub current_session_id: String,
     pub sessions_snapshot: Vec<SessionSnapshot>,
     pub sessions_path: PathBuf,
     pub soul_global_path: PathBuf,
+    pub browseros_mcp_url: Option<String>,
+    pub browseros_mcp_enabled: bool,
 }
 
 impl Default for ToolExecutionContext {
@@ -175,12 +177,14 @@ impl Default for ToolExecutionContext {
             sessions_snapshot: Vec::new(),
             sessions_path: InboxState::default_sessions_path(),
             soul_global_path: default_global_soul_path(),
+            browseros_mcp_url: None,
+            browseros_mcp_enabled: true,
         }
     }
 }
 
 /// Extra turn context injected into the system prompt (SOUL.md persona, thinking toggle,
-/// activated skills, catalog index, attached files, cross-session snapshots, and active mode).
+/// activated skills, catalog index, attached files, cross-session snapshots, BrowserOS MCP, and active mode).
 #[derive(Debug, Clone, Default)]
 pub struct TurnPromptContext {
     pub soul_prompt: String,
@@ -193,6 +197,7 @@ pub struct TurnPromptContext {
     pub attached_files: Vec<(String, String)>,
     pub mode_label: String,
     pub subagent_focus: Option<String>,
+    pub browseros_mcp_status: Option<String>,
 }
 
 /// Builds the full multi-turn `Vec<ChatMessage>` for `sonic-server` from the thread's timeline
@@ -247,6 +252,9 @@ pub fn build_thread_chat_messages_with_context(
     }
     if let Some(ref role) = ctx.subagent_focus {
         sys.push_str(&format!("\nActive specialist focus: {role}"));
+    }
+    if let Some(ref bos_status) = ctx.browseros_mcp_status {
+        sys.push_str(&format!("\nDetected web browser / MCP: {bos_status}"));
     }
 
     if !ctx.other_sessions.is_empty() {
@@ -440,7 +448,8 @@ pub fn build_system_prompt(policy: &ThreadSandboxPolicy, workspace_root: &Path) 
          9. run_command: {{\"command\": \"...\", \"cwd\": \"...\"}} — runs a local shell command subject to folder & internet rules.\n\
          10. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\
          11. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
-         12. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\n\
+         12. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\
+         13. browser_status: {{}} / browseros_run: {{\"code\": \"await page.goto('https://...'); return await page.ariaSnapshot()\"}} — inspects detected web browsers and runs Playwright scripts via BrowserOS MCP (browseros-neo) when available.\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED, tell the user clearly which thread permission blocked it so they can adjust it in the header pill.",
         if policy.block_secrets {
             "blocked"
@@ -803,6 +812,8 @@ pub async fn execute_sandboxed_tool_with_context(
         "search_sessions" => return exec_search_sessions(call, workspace_root, ctx, t0),
         "read_soul" => return exec_read_soul(call, workspace_root, ctx, t0),
         "update_soul" => return exec_update_soul(call, workspace_root, ctx, t0),
+        "browser_status" => return exec_browser_status(t0).await,
+        "browseros_run" => return exec_browseros_run(call, policy, ctx, t0).await,
         _ => {}
     }
     match call.name.as_str() {
@@ -1876,6 +1887,151 @@ fn search_dir_recursive(dir: &Path, query_lower: &str, depth: usize, out: &mut V
     }
 }
 
+async fn exec_browser_status(t0: Instant) -> ToolExecutionOutcome {
+    let base = tokio::task::spawn_blocking(sonic_agent::detect_browsers)
+        .await
+        .unwrap_or_default();
+    let report = sonic_agent::enrich_browseros_mcp_live(base).await;
+    let mut lines = vec![report.summary_line()];
+    if let Some(ref bos) = report.browseros_mcp {
+        lines.push(format!(
+            "BrowserOS MCP: {} | running={} | cdp=:{} | version={} | tools=[{}]",
+            bos.mcp_url,
+            bos.running,
+            bos.cdp_port,
+            bos.browseros_version.as_deref().unwrap_or("unknown"),
+            bos.mcp_tools.join(", ")
+        ));
+    }
+    for b in &report.browsers {
+        let exe = b
+            .executable_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        lines.push(format!(
+            "- {} (agent_browser={}, cdp_live={}, mcp_live={}) -> {}",
+            b.name, b.is_agent_browser, b.cdp_reachable, b.mcp_reachable, exe
+        ));
+    }
+    ToolExecutionOutcome {
+        tool_name: "browser_status".to_owned(),
+        target: "local-browsers".to_owned(),
+        allowed: true,
+        exit_ok: true,
+        output: lines.join("\n"),
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+async fn exec_browseros_run(
+    call: &ParsedToolCall,
+    policy: &ThreadSandboxPolicy,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    if !ctx.browseros_mcp_enabled {
+        return ToolExecutionOutcome {
+            tool_name: "browseros_run".to_owned(),
+            target: "browseros-neo".to_owned(),
+            allowed: false,
+            exit_ok: false,
+            output: "SANDBOX BLOCKED: BrowserOS MCP is disabled in Settings -> Safety & Limits."
+                .to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let code = call
+        .arguments
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if code.is_empty() {
+        return ToolExecutionOutcome {
+            tool_name: "browseros_run".to_owned(),
+            target: "browseros-neo".to_owned(),
+            allowed: true,
+            exit_ok: false,
+            output: "Missing `code` argument for `browseros_run`.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    // Enforce thread network policy unless the script only targets local loopback URLs
+    let targets_only_loopback = !code.contains("http://") && !code.contains("https://")
+        || (code.contains("127.0.0.1") || code.contains("localhost")) && !code.contains("https://");
+    if policy.network == ThreadNetworkPolicy::Blocked && !targets_only_loopback {
+        return ToolExecutionOutcome {
+            tool_name: "browseros_run".to_owned(),
+            target: "browseros-neo".to_owned(),
+            allowed: false,
+            exit_ok: false,
+            output: "SANDBOX BLOCKED: This thread's internet access is set to 'No internet'. Allow internet in the top header pill to browse external sites with BrowserOS MCP."
+                .to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let mcp_url = match ctx.browseros_mcp_url.clone() {
+        Some(u) if !u.is_empty() => u,
+        _ => {
+            let det = tokio::task::spawn_blocking(sonic_agent::detect_browsers)
+                .await
+                .unwrap_or_default();
+            match det.browseros_mcp {
+                Some(bos) if bos.running => bos.mcp_url,
+                Some(bos) => {
+                    return ToolExecutionOutcome {
+                        tool_name: "browseros_run".to_owned(),
+                        target: bos.mcp_url,
+                        allowed: true,
+                        exit_ok: false,
+                        output: "BrowserOS MCP is installed but not currently running. Launch BrowserOS neo and retry."
+                            .to_owned(),
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    };
+                }
+                None => {
+                    return ToolExecutionOutcome {
+                        tool_name: "browseros_run".to_owned(),
+                        target: "browseros-neo".to_owned(),
+                        allowed: true,
+                        exit_ok: false,
+                        output: "BrowserOS MCP was not detected on this machine (expected 127.0.0.1:9010/mcp)."
+                            .to_owned(),
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    };
+                }
+            }
+        }
+    };
+
+    match sonic_agent::invoke_browseros_mcp_run(&mcp_url, code).await {
+        Ok(val) => {
+            let rendered = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+            let clipped: String = rendered.chars().take(6000).collect();
+            ToolExecutionOutcome {
+                tool_name: "browseros_run".to_owned(),
+                target: mcp_url,
+                allowed: true,
+                exit_ok: true,
+                output: clipped,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            }
+        }
+        Err(err) => ToolExecutionOutcome {
+            tool_name: "browseros_run".to_owned(),
+            target: mcp_url,
+            allowed: true,
+            exit_ok: false,
+            output: format!("BrowserOS MCP call failed: {err}"),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2058,6 +2214,8 @@ mod tests {
             sessions_snapshot: vec![live_extra],
             sessions_path,
             soul_global_path: global_soul.clone(),
+            browseros_mcp_url: None,
+            browseros_mcp_enabled: true,
         };
         let policy = ThreadSandboxPolicy::default();
         let http = reqwest::Client::new();
