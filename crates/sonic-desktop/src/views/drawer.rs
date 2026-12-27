@@ -15,12 +15,11 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let mut tabs = row()
         .key("drawer-tab-bar")
         .w_full()
-        .px(8.0)
-        .py(7.0)
+        .px(10.0)
+        .py(8.0)
         .gap(4.0)
         .flex_wrap()
-        .center_y()
-        .fill(t.sidebar);
+        .center_y();
 
     for tab in DrawerTab::ALL {
         let active = s.drawer_tab == tab;
@@ -45,10 +44,12 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     col()
         .key("sonic-right-drawer")
-        .w(360.0)
+        .w(340.0)
         .h_full()
         .min_h(0.0)
-        .fill(t.sidebar)
+        .radius(12.0)
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_subtle)
         .child(tabs)
         .child(hairline_h(t))
         .child(

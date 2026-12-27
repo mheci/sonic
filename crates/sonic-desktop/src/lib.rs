@@ -191,7 +191,8 @@ pub fn run_headless_check() -> Result<HeadlessCheckReport, String> {
         "sonic-left-sidebar",
         "sonic-center-pane",
         "sonic-top-header",
-        "sonic-right-drawer",
+        "sonic-pixel-wordmark",
+        "sonic-composer-dock",
     ] {
         let Some((rect, _)) = rt.presented(required_key) else {
             return Err(format!("missing laid-out root region `{required_key}`"));
@@ -201,6 +202,32 @@ pub fn run_headless_check() -> Result<HeadlessCheckReport, String> {
                 "region `{required_key}` has zero geometry: {rect:?}"
             ));
         }
+    }
+
+    // Exercise clicking an inbox thread -> active timeline view, and toggling the right drawer
+    let first_tid = rt.state.inbox.selected_id.clone();
+    let card_key = format!("inbox-card-{first_tid}");
+    let Some((tx, ty)) = rt.find(&card_key) else {
+        return Err(format!("missing inbox thread row `{card_key}`"));
+    };
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    if rt.presented("session-timeline-scroll").is_none() {
+        return Err("missing active thread `session-timeline-scroll`".to_owned());
+    }
+
+    let Some((dx, dy)) = rt.find("hdr-toggle-drawer") else {
+        return Err("missing `hdr-toggle-drawer` button".to_owned());
+    };
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    let Some((drect, _)) = rt.presented("sonic-right-drawer") else {
+        return Err("missing `sonic-right-drawer` after toggle".to_owned());
+    };
+    if drect[2] <= 0.0 || drect[3] <= 0.0 {
+        return Err(format!("`sonic-right-drawer` has zero geometry: {drect:?}"));
     }
 
     // Exercise all 8 center views, all 6 drawer tabs, all 3 themes, and EN/AR RTL layout

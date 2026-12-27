@@ -99,16 +99,16 @@ impl Locale {
     #[must_use]
     pub const fn label_new_session(self) -> &'static str {
         match self {
-            Self::En => "+ New Session",
-            Self::Ar => "+ جلسة جديدة",
+            Self::En => "New session",
+            Self::Ar => "جلسة جديدة",
         }
     }
 
     #[must_use]
     pub const fn label_search_hint(self) -> &'static str {
         match self {
-            Self::En => "Search or jump...  Ctrl+K",
-            Self::Ar => "بحث سريع أو أمر...  Ctrl+K",
+            Self::En => "Search sessions",
+            Self::Ar => "بحث في الجلسات",
         }
     }
 
@@ -116,23 +116,23 @@ impl Locale {
     pub const fn label_settled(self) -> &'static str {
         match self {
             Self::En => "Settled",
-            Self::Ar => "مكتملة ومؤرشفة",
+            Self::Ar => "مؤرشفة",
         }
     }
 
     #[must_use]
     pub const fn label_local_only(self) -> &'static str {
         match self {
-            Self::En => "Local-Only · 127.0.0.1",
-            Self::Ar => "محلي فقط · 127.0.0.1",
+            Self::En => "Local · 127.0.0.1",
+            Self::Ar => "محلي · 127.0.0.1",
         }
     }
 
     #[must_use]
     pub const fn label_composer_placeholder(self) -> &'static str {
         match self {
-            Self::En => "Ask Sonic... (@ files/symbols, / commands, Enter to send)",
-            Self::Ar => "اطلب من سونيك... (@ ملفات، / أوامر، Enter للإرسال)",
+            Self::En => "Ask anything, / for commands, @ for context...",
+            Self::Ar => "اطلب أي شيء، / للأوامر، @ للسياق...",
         }
     }
 
@@ -183,6 +183,13 @@ pub struct HexPalette {
 pub struct SonicTokens {
     pub mode: ThemeMode,
     pub hex: HexPalette,
+    pub frame: Color,
+    pub panel: Color,
+    pub composer_bg: Color,
+    pub border_subtle: Color,
+    pub watermark: Color,
+    pub send_bg: Color,
+    pub send_fg: Color,
     pub canvas: Color,
     pub sidebar: Color,
     pub card: Color,
@@ -301,6 +308,54 @@ impl SonicTokens {
         let diff_del_bg = parse_color(&hex.diff_del_bg, Color::srgb(0x2D1519));
 
         let is_light = matches!(mode, ThemeMode::Light);
+        let is_hc = matches!(mode, ThemeMode::HighContrast);
+        let frame = if is_light {
+            Color::srgb(0xEBEDF2)
+        } else if is_hc {
+            Color::srgb(0x000000)
+        } else {
+            Color::srgb(0x090A0D)
+        };
+        let panel = if is_light {
+            Color::srgb(0xFFFFFF)
+        } else if is_hc {
+            Color::srgb(0x05070B)
+        } else {
+            Color::srgb(0x111317)
+        };
+        let composer_bg = if is_light {
+            Color::srgb(0xF5F6FA)
+        } else if is_hc {
+            Color::srgb(0x0B0F17)
+        } else {
+            Color::srgb(0x181B21)
+        };
+        let border_subtle = if is_light {
+            Color::srgb(0xDFE3EC)
+        } else if is_hc {
+            hairline
+        } else {
+            Color::srgb(0x1F222A)
+        };
+        let watermark = if is_light {
+            Color::srgb(0xE1E4EC)
+        } else if is_hc {
+            Color::srgb(0x2B3342)
+        } else {
+            Color::srgb(0x22252D)
+        };
+        let send_bg = if is_light {
+            Color::srgb(0x1F2430)
+        } else if is_hc {
+            accent
+        } else {
+            Color::srgb(0x8E939E)
+        };
+        let send_fg = if is_light {
+            Color::WHITE
+        } else {
+            Color::srgb(0x111317)
+        };
         let tint_alpha = if is_light { 0.12 } else { 0.14 };
         let on_accent = if accent.luminance() > 0.36 {
             Color::srgb(0x0B0F17)
@@ -311,6 +366,13 @@ impl SonicTokens {
         Self {
             mode,
             hex,
+            frame,
+            panel,
+            composer_bg,
+            border_subtle,
+            watermark,
+            send_bg,
+            send_fg,
             canvas,
             sidebar,
             card,

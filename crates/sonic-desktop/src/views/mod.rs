@@ -1,23 +1,24 @@
-//! Exact 3-pane `opencode-desktop` spatial shell for `sonic-desktop` (Rune):
-//! 1. Left Rail / Inbox Sidebar V2 (`sidebar.rs`)
-//! 2. Center Session Timeline & Docked Composer or Harness View (`session.rs`, `panels.rs`)
-//! 3. Toggleable Right Context Drawer (`drawer.rs`)
-//!
-//! Plus inline `Ctrl+K` Command Palette & Effective-Capabilities Popover.
+//! Minimalist `opencode-desktop` spatial shell for `sonic-desktop` (Rune):
+//! - Deep near-black outer rail (`#090A0D`) hosting the quiet T3 Code Inbox Sidebar V2
+//! - Single rounded inset canvas card (`#111317`, 12px radius) for the calm Home landing,
+//!   active session timeline, or harness views
+//! - Toggleable Right Context Drawer (closed by default, opens cleanly on demand)
+//! - Inline `Ctrl+K` Command Palette & Effective-Capabilities Popover
 
 pub mod drawer;
 pub mod panels;
 pub mod session;
 pub mod sidebar;
 
-use rune::{Cx, El, ScrollSpec, col, edit_access, row, text, text_input};
+use rune::{Color, Cx, El, ScrollSpec, col, edit_access, row, text, text_input};
 
+use crate::inbox::SnoozePreset;
 use crate::state::{CenterView, SonicLinuxApp};
 use crate::theme::{
-    Tone, ghost_button, hairline_h, hairline_v, micro_badge, pill_button, status_dot, surface_card,
+    Tone, ghost_button, hairline_h, micro_badge, pill_button, status_dot, surface_card,
 };
 
-/// Root Rune view function rendering the complete 3-pane `opencode-desktop` shell.
+/// Root Rune view rendering the serene `opencode-desktop` rounded-canvas shell.
 pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
     let t = &s.tokens;
     let is_rtl = s.locale.is_rtl();
@@ -27,30 +28,36 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
     } else {
         None
     };
-    let center_pane = render_center_pane(s, t);
+    let center_card = render_center_card(s, t);
     let right_drawer = if s.drawer_open {
         Some(drawer::render_right_drawer(s, t))
     } else {
         None
     };
 
-    let mut panes = row().key("sonic-panes").w_full().grow(1.0).min_h(0.0);
+    let mut panes = row()
+        .key("sonic-panes")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(8.0)
+        .gap(8.0);
 
     if is_rtl {
         if let Some(dr) = right_drawer {
-            panes = panes.child(dr).child(hairline_v(t));
+            panes = panes.child(dr);
         }
-        panes = panes.child(center_pane);
+        panes = panes.child(center_card);
         if let Some(lr) = left_rail {
-            panes = panes.child(hairline_v(t)).child(lr);
+            panes = panes.child(lr);
         }
     } else {
         if let Some(lr) = left_rail {
-            panes = panes.child(lr).child(hairline_v(t));
+            panes = panes.child(lr);
         }
-        panes = panes.child(center_pane);
+        panes = panes.child(center_card);
         if let Some(dr) = right_drawer {
-            panes = panes.child(hairline_v(t)).child(dr);
+            panes = panes.child(dr);
         }
     }
 
@@ -58,7 +65,7 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
         .key("sonic-desktop-root")
         .w_full()
         .h_full()
-        .fill(t.canvas)
+        .fill(t.frame)
         .child(panes);
 
     if s.palette_open {
@@ -68,8 +75,8 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
     root
 }
 
-fn render_center_pane(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
-    let header = render_slim_header(s, t);
+fn render_center_card(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
+    let header = render_quiet_header(s, t);
 
     let main_body = match s.center_view {
         CenterView::Session => session::render_session_view(s, t),
@@ -88,9 +95,14 @@ fn render_center_pane(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .fill(t.canvas)
-        .child(header)
-        .child(hairline_h(t));
+        .radius(12.0)
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_subtle)
+        .child(header);
+
+    if !(s.center_view == CenterView::Session && s.home_landing) {
+        center = center.child(hairline_h(t));
+    }
 
     if s.capabilities_popover_open {
         center = center
@@ -101,148 +113,153 @@ fn render_center_pane(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
     center.child(main_body)
 }
 
-fn render_slim_header(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
-    let title_str = match s.center_view {
-        CenterView::Session => s
-            .inbox
-            .selected()
-            .map(|thr| thr.title.clone())
-            .unwrap_or_else(|| "Sonic Session".to_owned()),
-        other => other.title().to_owned(),
-    };
-    let branch = s
-        .inbox
-        .selected()
-        .map(|thr| thr.branch.clone())
-        .unwrap_or_else(|| "main".to_owned());
+fn render_quiet_header(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
+    let is_home = s.center_view == CenterView::Session && s.home_landing;
     let profile = s.active_sandbox_profile();
-    let local_online = s.runtime.agentd_online || s.runtime.server_online;
 
-    let sidebar_btn = ghost_button(
-        t,
-        "hdr-toggle-sidebar",
-        if s.sidebar_open { "◧" } else { "☰" },
-        Tone::Neutral,
-        |app: &mut SonicLinuxApp| app.toggle_sidebar(),
-    );
+    let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
 
-    let left_meta = row()
-        .gap(8.0)
-        .center_y()
-        .grow(1.0)
-        .min_w(0.0)
-        .child(sidebar_btn)
-        .child(
-            row()
-                .gap(5.0)
-                .center_y()
-                .child(status_dot(t, Tone::Accent, 7.0))
-                .child(
-                    text("SONIC")
-                        .font(t.mono_xs_bold())
-                        .color(t.accent)
-                        .nowrap(),
-                ),
-        )
-        .child(
+    if !s.sidebar_open {
+        left = left.child(ghost_button(
+            t,
+            "hdr-toggle-sidebar",
+            "◧",
+            Tone::Neutral,
+            |app: &mut SonicLinuxApp| app.toggle_sidebar(),
+        ));
+    }
+
+    if !is_home {
+        let title_str = match s.center_view {
+            CenterView::Session => s
+                .inbox
+                .selected()
+                .map(|thr| thr.title.clone())
+                .unwrap_or_else(|| "New session".to_owned()),
+            other => other.title().to_owned(),
+        };
+        left = left.child(
             text(title_str)
-                .font(t.text_xs_bold())
+                .font(t.text_sm_bold())
                 .color(t.text)
                 .truncate(),
-        )
-        .child(micro_badge(t, format!("wt:{branch}"), Tone::Neutral));
+        );
+        if s.center_view == CenterView::Session
+            && let Some(thr) = s.inbox.selected()
+        {
+            left = left.child(
+                text(format!("· {}", thr.branch))
+                    .font(t.mono_xs())
+                    .color(t.text_muted.alpha(0.75))
+                    .nowrap(),
+            );
+        }
+    }
 
-    let cap_btn = pill_button(
-        t,
-        "hdr-capabilities-pill",
-        format!("Box: {}", profile.label()),
-        s.capabilities_popover_open,
-        false,
-        |app: &mut SonicLinuxApp| {
-            app.capabilities_popover_open = !app.capabilities_popover_open;
-        },
-    );
+    let mut right = row().gap(4.0).center_y();
 
-    let speed_btn = pill_button(
-        t,
-        "hdr-speed-toggle",
-        if s.speed_mode { "⚡ Speed" } else { "Speed" },
-        s.speed_mode,
-        false,
-        |app: &mut SonicLinuxApp| app.toggle_speed_mode(),
-    );
+    // Active thread triage actions only appear when inspecting an active session (never on calm Home)
+    if !is_home
+        && s.center_view == CenterView::Session
+        && let Some(thr) = s.inbox.selected()
+    {
+        let tid = thr.id.clone();
+        let is_settled = thr.is_settled();
+        right = right
+            .child(ghost_button(
+                t,
+                "hdr-snooze-1h",
+                "Snooze",
+                Tone::Neutral,
+                |app: &mut SonicLinuxApp| app.snooze_selected(SnoozePreset::OneHour),
+            ))
+            .child(ghost_button(
+                t,
+                "hdr-settle-toggle",
+                if is_settled { "Unsettle" } else { "Settle" },
+                Tone::Neutral,
+                move |app: &mut SonicLinuxApp| {
+                    let now = chrono::Utc::now();
+                    if is_settled {
+                        app.inbox.unsettle_thread(&tid, now);
+                    } else {
+                        app.inbox.settle_thread(&tid, now);
+                    }
+                },
+            ));
+    }
 
-    let local_pill = row()
-        .key("hdr-local-only-pill")
-        .w_fit()
+    // Whisper-quiet sandbox capability trigger + inspector drawer toggle
+    let cap_btn = row()
+        .key("hdr-capabilities-pill")
+        .role("button")
+        .label("Effective sandbox capabilities")
+        .focusable(true)
         .px(7.0)
-        .py(3.0)
+        .py(4.0)
         .gap(5.0)
         .radius(t.radius_sm)
-        .fill(t.card)
-        .border(t.hairline_width, t.hairline)
+        .fill(if s.capabilities_popover_open {
+            t.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.hover)
         .center_y()
+        .on_press(|app: &mut SonicLinuxApp| {
+            app.capabilities_popover_open = !app.capabilities_popover_open;
+        })
         .child(status_dot(
             t,
-            if local_online {
+            if s.runtime.agentd_online || s.runtime.server_online {
                 Tone::Success
             } else {
-                Tone::Accent
+                Tone::Neutral
             },
-            6.0,
+            5.0,
         ))
-        .child(text("Local").font(t.mono_xs()).color(t.text_muted).nowrap());
+        .child(
+            text(profile.label())
+                .font(t.text_xs())
+                .color(t.text_muted)
+                .nowrap(),
+        );
 
-    let locale_btn = ghost_button(
-        t,
-        "hdr-locale-toggle",
-        s.locale.code(),
-        Tone::Neutral,
-        |app: &mut SonicLinuxApp| app.toggle_locale(),
-    );
-
-    let theme_btn = ghost_button(
-        t,
-        "hdr-theme-toggle",
-        s.theme_mode.label(),
-        Tone::Neutral,
-        |app: &mut SonicLinuxApp| app.cycle_theme(),
-    );
-
-    let drawer_btn = pill_button(
-        t,
-        "hdr-toggle-drawer",
-        if s.drawer_open {
-            "◨ Pane"
+    let drawer_btn = row()
+        .key("hdr-toggle-drawer")
+        .role("button")
+        .label("Toggle inspector pane")
+        .focusable(true)
+        .px(7.0)
+        .py(4.0)
+        .radius(t.radius_sm)
+        .fill(if s.drawer_open {
+            t.hover
         } else {
-            "◨ Show"
-        },
-        s.drawer_open,
-        false,
-        |app: &mut SonicLinuxApp| app.toggle_drawer(),
-    );
-
-    let right_controls = row()
-        .gap(6.0)
+            Color::TRANSPARENT
+        })
+        .hover(t.hover)
         .center_y()
-        .child(cap_btn)
-        .child(speed_btn)
-        .child(local_pill)
-        .child(theme_btn)
-        .child(locale_btn)
-        .child(drawer_btn);
+        .on_press(|app: &mut SonicLinuxApp| app.toggle_drawer())
+        .child(
+            text("◨")
+                .font(t.text_sm())
+                .color(if s.drawer_open { t.text } else { t.text_muted })
+                .nowrap(),
+        );
+
+    right = right.child(cap_btn).child(drawer_btn);
 
     row()
         .key("sonic-top-header")
         .w_full()
-        .h(42.0)
-        .px(12.0)
-        .gap(10.0)
+        .h(38.0)
+        .px(14.0)
+        .gap(8.0)
         .justify_between()
         .center_y()
-        .fill(t.sidebar)
-        .child(left_meta)
-        .child(right_controls)
+        .child(left)
+        .child(right)
 }
 
 fn render_capabilities_popover(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
@@ -268,7 +285,7 @@ fn render_capabilities_popover(s: &SonicLinuxApp, t: &crate::theme::SonicTokens)
                 .justify_between()
                 .center_y()
                 .child(
-                    text("Effective Session Sandbox Capabilities")
+                    text("Session Sandbox & Local Runtime (127.0.0.1)")
                         .font(t.text_sm_bold())
                         .color(t.text),
                 )
@@ -294,25 +311,13 @@ fn render_capabilities_popover(s: &SonicLinuxApp, t: &crate::theme::SonicTokens)
                 .wrap(),
         )
         .child(
-            text(format!("Cgroups v2: {}", caps.cgroups_v2))
-                .font(t.mono_xs())
-                .color(t.text_muted)
-                .wrap(),
-        )
-        .child(
             text(format!("Network:    {}", caps.network))
-                .font(t.mono_xs())
-                .color(t.accent)
-                .wrap(),
-        )
-        .child(
-            text(format!("bwrap:      {}", caps.bwrap_cmd))
                 .font(t.mono_xs())
                 .color(t.text_muted)
                 .wrap(),
         );
 
-    col().w_full().px(12.0).py(8.0).fill(t.sidebar).child(body)
+    col().w_full().px(14.0).py(10.0).child(body)
 }
 
 fn render_command_palette_bar(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) -> El {
@@ -328,11 +333,11 @@ fn render_command_palette_bar(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) 
                 .focusable(true)
                 .w_full()
                 .px(8.0)
-                .py(5.0)
+                .py(6.0)
                 .justify_between()
                 .center_y()
                 .radius(t.radius_sm)
-                .fill(t.card)
+                .fill(t.composer_bg)
                 .hover(t.hover)
                 .on_press(move |app: &mut SonicLinuxApp| app.execute_palette_item(&item_id))
                 .child(
@@ -341,7 +346,7 @@ fn render_command_palette_bar(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) 
                         .center_y()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(micro_badge(t, &item.category, Tone::Accent))
+                        .child(micro_badge(t, &item.category, Tone::Neutral))
                         .child(
                             text(item.title.clone())
                                 .font(t.text_xs_bold())
@@ -361,10 +366,10 @@ fn render_command_palette_bar(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) 
     col()
         .key("sonic-command-palette")
         .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .fill(t.sidebar)
-        .border(t.hairline_width, t.accent.alpha(0.55))
+        .padding(12.0)
+        .gap(8.0)
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_subtle)
         .child(
             row()
                 .w_full()
@@ -372,9 +377,9 @@ fn render_command_palette_bar(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) 
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text("Command Palette (Ctrl+K) · Local-Only")
+                    text("Command Palette (Ctrl+K)")
                         .font(t.text_xs_bold())
-                        .color(t.accent),
+                        .color(t.text),
                 )
                 .child(ghost_button(
                     t,
@@ -389,11 +394,11 @@ fn render_command_palette_bar(s: &SonicLinuxApp, t: &crate::theme::SonicTokens) 
                 .key("palette-search-input")
                 .label("Command palette filter")
                 .w_full()
-                .px(8.0)
-                .py(6.0)
+                .px(10.0)
+                .py(7.0)
                 .radius(t.radius_md)
-                .fill(t.card)
-                .border(t.hairline_width, t.hairline)
+                .fill(t.composer_bg)
+                .border(t.hairline_width, t.border_subtle)
                 .color(t.text)
                 .placeholder(
                     "Jump to session, switch view, or run local action...",

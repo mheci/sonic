@@ -146,8 +146,8 @@ impl AutonomyLevel {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ask => "Ask",
-            Self::AutoSafe => "Auto-Safe",
-            Self::FullAuto => "Full-Auto",
+            Self::AutoSafe => "Build",
+            Self::FullAuto => "Auto",
         }
     }
 
@@ -202,6 +202,8 @@ pub struct SonicLinuxApp {
     pub tokens: SonicTokens,
     pub locale: Locale,
     pub center_view: CenterView,
+    pub home_landing: bool,
+    pub inbox_filters_open: bool,
     pub sidebar_open: bool,
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
@@ -245,8 +247,10 @@ impl SonicLinuxApp {
             tokens,
             locale: Locale::En,
             center_view: CenterView::Session,
+            home_landing: true,
+            inbox_filters_open: false,
             sidebar_open: true,
-            drawer_open: true,
+            drawer_open: false,
             drawer_tab: DrawerTab::Diff,
             capabilities_popover_open: false,
             palette_open: false,
@@ -262,7 +266,7 @@ impl SonicLinuxApp {
                 "deepseek-r1-14b · local".to_owned(),
             ],
             active_subagent_idx: 0,
-            context_pills: vec!["@crates/sonic-desktop/src/lib.rs".to_owned()],
+            context_pills: Vec::new(),
             spinner_tick: 0,
             composer: TextEdit::new(""),
             search_input: TextEdit::new(""),
@@ -465,6 +469,16 @@ impl SonicLinuxApp {
         self.drawer_open = true;
     }
 
+    pub fn open_home(&mut self) {
+        self.center_view = CenterView::Session;
+        self.home_landing = true;
+        self.palette_open = false;
+    }
+
+    pub fn toggle_inbox_filters(&mut self) {
+        self.inbox_filters_open = !self.inbox_filters_open;
+    }
+
     pub fn set_center_view(&mut self, view: CenterView) {
         self.center_view = view;
         self.palette_open = false;
@@ -474,6 +488,7 @@ impl SonicLinuxApp {
         self.inbox.selected_id = id.to_owned();
         self.inbox.mark_read(id);
         self.center_view = CenterView::Session;
+        self.home_landing = false;
         self.palette_open = false;
     }
 
@@ -482,6 +497,7 @@ impl SonicLinuxApp {
         let proj = self.inbox.active_project.clone();
         let id = self.inbox.create_new_session(Some(&proj), &model);
         self.center_view = CenterView::Session;
+        self.home_landing = true;
         self.harness
             .audit_log
             .append("session.create", &id, "ALLOW (bwrap:strict)");
@@ -596,6 +612,7 @@ impl SonicLinuxApp {
             _ => {}
         }
 
+        self.home_landing = false;
         let model = self.active_model().to_owned();
         let speed = self.speed_mode;
         let now = Utc::now();
