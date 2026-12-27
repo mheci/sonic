@@ -1,5 +1,6 @@
 #include "sonic/mtp.h"
 #include "sonic/kernels.h"
+#include "sonic/sonic_format.h"
 
 #include <algorithm>
 #include <cctype>
@@ -771,7 +772,12 @@ void Gemma4MtpDrafter::run_draft_steps_body(const ManagedTensor* target_tok_embd
 
     for (int step = 0; step < n_draft; ++step) {
         // 1. x = target_tok_embd[*d_tok_id] * sqrt(2560)
-        if (target_tok_embd->repacked && target_tok_embd->meta.dtype == DType::Q6_K) {
+        if (target_tok_embd->sonic_weight_fmt == static_cast<uint8_t>(SonicWeightFormat::SONIC_Q4_G32)) {
+            kernels::get_rows_sonic_q4_g32(target_tok_embd->gpu_ptr,
+                                           d_tok_id, d_x_target_.as<float>(),
+                                           1, static_cast<int>(target_tok_embd->meta.dims[1]),
+                                           d_backbone_, target_embd_scale, stream);
+        } else if (target_tok_embd->repacked && target_tok_embd->meta.dtype == DType::Q6_K) {
             kernels::get_rows_repacked_q6_k(target_tok_embd->gpu_ptr,
                                             d_tok_id, d_x_target_.as<float>(),
                                             1, static_cast<int>(target_tok_embd->meta.dims[1]),
@@ -1134,7 +1140,12 @@ void Gemma4MtpDrafter::run_branch_steps_body(const ManagedTensor* target_tok_emb
 
     for (int step = 0; step < n_steps; ++step) {
         // 1. Gather B target token embeddings in one launch
-        if (target_tok_embd->repacked && target_tok_embd->meta.dtype == DType::Q6_K) {
+        if (target_tok_embd->sonic_weight_fmt == static_cast<uint8_t>(SonicWeightFormat::SONIC_Q4_G32)) {
+            kernels::get_rows_sonic_q4_g32(target_tok_embd->gpu_ptr,
+                                           d_br_tok_ids, d_br_x_target_.as<float>(),
+                                           B, static_cast<int>(target_tok_embd->meta.dims[1]),
+                                           d_backbone_, target_embd_scale, stream);
+        } else if (target_tok_embd->repacked && target_tok_embd->meta.dtype == DType::Q6_K) {
             kernels::get_rows_repacked_q6_k(target_tok_embd->gpu_ptr,
                                             d_br_tok_ids, d_br_x_target_.as<float>(),
                                             B, static_cast<int>(target_tok_embd->meta.dims[1]),

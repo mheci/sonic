@@ -27,8 +27,9 @@ use crate::commands::{
     run_skills_command, run_swarm_command,
 };
 use crate::ops_commands::{
-    AutotuneOptions, DebugCommand, McpCommand, MemoryCommand, ServiceCommand, SessionCommand,
-    run_autotune_command, run_debug_command, run_mcp_command, run_memory_command,
+    AutotuneOptions, ConvertOptions, ConvertProfileArg, DebugCommand, McpCommand, MemoryCommand,
+    PermissionsCommand, ServiceCommand, SessionCommand, run_autotune_command, run_convert_command,
+    run_debug_command, run_mcp_command, run_memory_command, run_permissions_command,
     run_service_command, run_session_command, run_stats_command,
 };
 use crate::tui::{TuiOptions, run_tui};
@@ -279,6 +280,31 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, test, and manage 50x Permission Engine rules (`~/.sonic/permissions.toml`).
+    #[command(visible_aliases = ["perm", "perms"])]
+    Permissions {
+        #[command(subcommand)]
+        command: PermissionsCommand,
+    },
+    /// Convert a `.gguf` model into zero-copy 4 KiB-aligned `.sonic` (`SNCM v1`) CUDA format.
+    Convert {
+        /// Path to source `.gguf` model file.
+        input: PathBuf,
+        /// Path to destination `.sonic` file.
+        output: PathBuf,
+        /// Mixed-bit packing profile (`lossless`, `balanced`, or `turbo`).
+        #[arg(long, value_enum, default_value_t = ConvertProfileArg::Balanced)]
+        profile: ConvertProfileArg,
+        /// Verify all tensor CRC32 checksums and embedded tokenizer after conversion.
+        #[arg(long)]
+        verify: bool,
+        /// Force CPU-only quantization path instead of GPU-assisted packing.
+        #[arg(long)]
+        cpu: bool,
+        /// Reduce converter progress output.
+        #[arg(long)]
+        quiet: bool,
+    },
 }
 
 /// Executes `sonic desktop` synchronously on the main OS thread.
@@ -463,6 +489,25 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 no_mtp,
                 apply,
                 json_output: json,
+            },
+        ),
+        Command::Permissions { command } => run_permissions_command(&workspace, cli.home, command),
+        Command::Convert {
+            input,
+            output,
+            profile,
+            verify,
+            cpu,
+            quiet,
+        } => run_convert_command(
+            &workspace,
+            ConvertOptions {
+                input,
+                output,
+                profile,
+                verify,
+                cpu,
+                quiet,
             },
         ),
     }

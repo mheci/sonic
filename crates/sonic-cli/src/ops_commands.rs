@@ -27,7 +27,10 @@ use sonic_desktop::opencode_parity::{
     McpServerConfig, SessionFtsIndex, SonicStatsReport, compute_sonic_stats, export_thread_to_json,
     import_thread_from_json,
 };
-use sonic_sandbox::{PromptInjectionScreener, SecretRedactor};
+use sonic_sandbox::{
+    PermissionAction, PermissionCheckRequest, PermissionPolicyEngine, PermissionRule,
+    PermissionRuleScope, PromptInjectionScreener, SecretRedactor, workspace_permissions_toml_path,
+};
 
 use crate::CliError;
 
@@ -1929,6 +1932,396 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+// ============================================================================
+// 8. `sonic permissions {check|list|allow|deny|reset}`
+// ============================================================================
+
+#[derive(Debug, Subcommand)]
+pub enum PermissionsCommand {
+    /// Analyze a shell command or tool target with AST Threat Analyzer + PermissionPolicyEngine.
+    Check {
+        /// Command string or target path/URL to evaluate.
+        command: String,
+        /// Tool name context (e.g. `run_command`, `write_file`, `delete_file`, `http_get`).
+        #[arg(long, default_value = "run_command")]
+        tool: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active persistent rules from `~/.sonic/permissions.toml` and `<workspace>/.sonic/permissions.toml`.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist an `allow` rule for `<tool>` matching `<pattern>`.
+    Allow {
+        tool: String,
+        pattern: String,
+        #[arg(long, default_value = "Added via sonic permissions allow")]
+        note: String,
+        /// Store rule in `<workspace>/.sonic/permissions.toml` instead of `~/.sonic/permissions.toml`.
+        #[arg(long = "workspace-scope")]
+        workspace_scope: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist a `deny` rule for `<tool>` matching `<pattern>`.
+    Deny {
+        tool: String,
+        pattern: String,
+        #[arg(long, default_value = "Added via sonic permissions deny")]
+        note: String,
+        /// Store rule in `<workspace>/.sonic/permissions.toml` instead of `~/.sonic/permissions.toml`.
+        #[arg(long = "workspace-scope")]
+        workspace_scope: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset all custom persistent permission rules back to clean defaults.
+    Reset {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn load_cli_permission_engine(
+    workspace: &Path,
+    home_dir: Option<&Path>,
+) -> Result<PermissionPolicyEngine, CliError> {
+    let global_path = resolve_sonic_dir(home_dir).join("permissions.toml");
+    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws_path = workspace_permissions_toml_path(&ws_canon);
+    Ok(PermissionPolicyEngine::load_from_paths(
+        Some(ws_canon),
+        Some(global_path),
+        Some(ws_path),
+    )?)
+}
+
+fn build_cli_permission_request(
+    tool: &str,
+    target: &str,
+    workspace: &Path,
+) -> PermissionCheckRequest {
+    let req = match tool {
+        "run_command" | "background_run" | "shell" | "bash" => {
+            PermissionCheckRequest::shell(tool, target)
+        }
+        "write_file" | "edit_file" | "multi_edit" | "delete_file" | "read_file" | "apply_patch" => {
+            PermissionCheckRequest::file_op(tool, target)
+        }
+        "http_get" | "web_search" | "network_check" => {
+            PermissionCheckRequest::network(tool, target)
+        }
+        "codemode_exec" => PermissionCheckRequest::codemode(target),
+        _ => PermissionCheckRequest::mcp_or_browser(tool, target),
+    };
+    req.with_workspace_root(workspace)
+}
+
+pub fn run_permissions_command(
+    workspace: &Path,
+    home_dir: Option<PathBuf>,
+    cmd: PermissionsCommand,
+) -> Result<(), CliError> {
+    let engine = load_cli_permission_engine(workspace, home_dir.as_deref())?;
+    let global_path = resolve_sonic_dir(home_dir.as_deref()).join("permissions.toml");
+
+    match cmd {
+        PermissionsCommand::Check {
+            command,
+            tool,
+            json,
+        } => {
+            let req = build_cli_permission_request(&tool, &command, workspace);
+            let eval = engine.evaluate_tool_call(&req);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&eval)?);
+            } else {
+                println!("Sonic 50x Permission & Threat Check:");
+                println!("  Tool:       {tool}");
+                println!("  Target:     {command}");
+                println!("  Risk Tier:  {}", eval.risk.label());
+                println!("  Verdict:    {}", eval.decision.as_str().to_uppercase());
+                println!("  Reason:     {}", eval.reason);
+                if let Some(ref phrase) = eval.confirmation_phrase {
+                    println!("  Phrase Req: {phrase}");
+                }
+                if !eval.affected_paths.is_empty() {
+                    println!("  Paths:      {}", eval.affected_paths.join(", "));
+                }
+                if let Some(ref rep) = eval.threat_report {
+                    if !rep.normalized_subcommands.is_empty() {
+                        println!(
+                            "  AST Subcmds ({}): {}",
+                            rep.normalized_subcommands.len(),
+                            rep.normalized_subcommands.join(" | ")
+                        );
+                    }
+                    if !rep.decoded_payloads.is_empty() {
+                        println!("  Decoded Payloads ({}):", rep.decoded_payloads.len());
+                        for p in &rep.decoded_payloads {
+                            println!(
+                                "    - [{}] {}",
+                                p.encoding,
+                                truncate_chars(&p.decoded_text, 120)
+                            );
+                        }
+                    }
+                    if rep.findings.is_empty() {
+                        println!("  Findings:   none");
+                    } else {
+                        println!("  Findings ({}):", rep.findings.len());
+                        for f in &rep.findings {
+                            println!(
+                                "    - [{} | {}] {} ({}): {}",
+                                f.risk.label(),
+                                f.category.label(),
+                                f.title,
+                                f.rule_id,
+                                f.remediation
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        PermissionsCommand::List { json } => {
+            let rules = engine.list_persistent_rules();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "global_path": global_path.display().to_string(),
+                        "rule_count": rules.len(),
+                        "rules": rules,
+                    }))?
+                );
+            } else if rules.is_empty() {
+                println!(
+                    "No custom permission rules in {} (default 6-tier safety matrix active).",
+                    global_path.display()
+                );
+            } else {
+                println!(
+                    "Permission Rules ({} total, global={}):",
+                    rules.len(),
+                    global_path.display()
+                );
+                for r in &rules {
+                    println!(
+                        "  {:<10} {:<16} {:<36} id={}  ({})",
+                        r.action.as_str().to_uppercase(),
+                        r.tool_pattern,
+                        r.target_pattern,
+                        &r.id[..r.id.len().min(8)],
+                        r.note
+                    );
+                }
+            }
+        }
+        PermissionsCommand::Allow {
+            tool,
+            pattern,
+            note,
+            workspace_scope,
+            json,
+        } => {
+            let scope = if workspace_scope {
+                PermissionRuleScope::Workspace
+            } else {
+                PermissionRuleScope::Global
+            };
+            let rule = PermissionRule::new(&tool, &pattern, PermissionAction::Allow, &note);
+            engine.add_persistent_rule_in_scope(rule.clone(), scope)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rule)?);
+            } else {
+                println!(
+                    "Added ALLOW rule `{}` for tool `{tool}` matching `{pattern}` ({:?} scope).",
+                    rule.id, scope
+                );
+            }
+        }
+        PermissionsCommand::Deny {
+            tool,
+            pattern,
+            note,
+            workspace_scope,
+            json,
+        } => {
+            let scope = if workspace_scope {
+                PermissionRuleScope::Workspace
+            } else {
+                PermissionRuleScope::Global
+            };
+            let rule = PermissionRule::new(&tool, &pattern, PermissionAction::Deny, &note);
+            engine.add_persistent_rule_in_scope(rule.clone(), scope)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rule)?);
+            } else {
+                println!(
+                    "Added DENY rule `{}` for tool `{tool}` matching `{pattern}` ({:?} scope).",
+                    rule.id, scope
+                );
+            }
+        }
+        PermissionsCommand::Reset { json } => {
+            engine.reset_rules()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "reset": true,
+                        "global_path": global_path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!("Reset all persistent permission rules back to clean defaults.");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 9. `sonic convert <input.gguf> <output.sonic> [--profile lossless|balanced|turbo]`
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConvertProfileArg {
+    Lossless,
+    Balanced,
+    Turbo,
+}
+
+impl ConvertProfileArg {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::Balanced => "balanced",
+            Self::Turbo => "turbo",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConvertOptions {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub profile: ConvertProfileArg,
+    pub verify: bool,
+    pub cpu: bool,
+    pub quiet: bool,
+}
+
+/// Locates `sonic-convert` / `sonic-convert.exe` in `SONIC_CONVERT_BIN`, sibling exe dir,
+/// `<workspace>/build` (and ancestors for worktrees), `engine/build`, or `PATH`.
+#[must_use]
+pub fn find_sonic_convert_binary(workspace: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("SONIC_CONVERT_BIN") {
+        let pb = PathBuf::from(explicit);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "sonic-convert.exe"
+    } else {
+        "sonic-convert"
+    };
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        let sibling = dir.join(exe_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    for anc in workspace.ancestors().take(6) {
+        for cand in [
+            anc.join("build").join(exe_name),
+            anc.join("build").join("Release").join(exe_name),
+            anc.join("engine").join("build").join(exe_name),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    find_executable_in_path(exe_name)
+}
+
+#[must_use]
+pub fn build_sonic_convert_args(opts: &ConvertOptions) -> Vec<String> {
+    let mut args = vec![
+        opts.input.display().to_string(),
+        opts.output.display().to_string(),
+        "--profile".to_owned(),
+        opts.profile.as_str().to_owned(),
+    ];
+    if opts.verify {
+        args.push("--verify".to_owned());
+    }
+    if opts.cpu {
+        args.push("--cpu".to_owned());
+    }
+    if opts.quiet {
+        args.push("--quiet".to_owned());
+    }
+    args
+}
+
+pub fn run_convert_command(workspace: &Path, opts: ConvertOptions) -> Result<(), CliError> {
+    if !opts.input.is_file() {
+        return Err(CliError::Message(format!(
+            "input GGUF file does not exist: {}",
+            opts.input.display()
+        )));
+    }
+    let Some(bin) = find_sonic_convert_binary(workspace) else {
+        return Err(CliError::Message(
+            "could not locate `sonic-convert` binary (build the CUDA engine with `powershell -ExecutionPolicy Bypass -File scripts/build-engine.ps1` or set `SONIC_CONVERT_BIN`)"
+                .to_owned(),
+        ));
+    };
+
+    if let Some(parent) = opts.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let args = build_sonic_convert_args(&opts);
+    if !opts.quiet {
+        println!(
+            "Converting {} -> {} (profile={}, binary={})...",
+            opts.input.display(),
+            opts.output.display(),
+            opts.profile.as_str(),
+            bin.display()
+        );
+    }
+
+    let status = Command::new(&bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()?;
+
+    if !status.success() {
+        return Err(CliError::Message(format!(
+            "sonic-convert exited with status {status}"
+        )));
+    }
+    if !opts.quiet {
+        println!("Wrote .sonic model: {}", opts.output.display());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1997,5 +2390,95 @@ mod tests {
         assert!(!plan.sampling.recommended_thinking);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permissions_cli_check_allow_deny_list_reset_roundtrip() {
+        let tmp =
+            std::env::temp_dir().join(format!("sonic-cli-perms-{}", uuid::Uuid::new_v4().simple()));
+        let ws = tmp.join("ws");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+
+        // Check catastrophic command
+        let engine = load_cli_permission_engine(&ws, Some(&home)).expect("engine");
+        let eval_rm = engine.evaluate_tool_call(&build_cli_permission_request(
+            "run_command",
+            "rm -rf /",
+            &ws,
+        ));
+        assert_eq!(eval_rm.decision, PermissionAction::HardDeny);
+        assert!(eval_rm.confirmation_phrase.is_some());
+
+        // Allow + Deny + List + Reset via CLI command runner
+        run_permissions_command(
+            &ws,
+            Some(home.clone()),
+            PermissionsCommand::Allow {
+                tool: "run_command".to_owned(),
+                pattern: "cargo test*".to_owned(),
+                note: "CI tests".to_owned(),
+                workspace_scope: false,
+                json: true,
+            },
+        )
+        .expect("allow");
+        run_permissions_command(
+            &ws,
+            Some(home.clone()),
+            PermissionsCommand::Deny {
+                tool: "read_file".to_owned(),
+                pattern: "*.secret".to_owned(),
+                note: "Block secrets".to_owned(),
+                workspace_scope: false,
+                json: true,
+            },
+        )
+        .expect("deny");
+
+        let reloaded = load_cli_permission_engine(&ws, Some(&home)).expect("reload");
+        assert_eq!(reloaded.list_persistent_rules().len(), 2);
+        let eval_allow = reloaded.evaluate_tool_call(&build_cli_permission_request(
+            "run_command",
+            "cargo test -p sonic-cli",
+            &ws,
+        ));
+        assert_eq!(eval_allow.decision, PermissionAction::Allow);
+
+        run_permissions_command(
+            &ws,
+            Some(home.clone()),
+            PermissionsCommand::Reset { json: true },
+        )
+        .expect("reset");
+        let after_reset = load_cli_permission_engine(&ws, Some(&home)).expect("after reset");
+        assert!(after_reset.list_persistent_rules().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn convert_args_builder_formats_profiles_and_flags() {
+        let opts = ConvertOptions {
+            input: PathBuf::from("gemma4.gguf"),
+            output: PathBuf::from("gemma4.sonic"),
+            profile: ConvertProfileArg::Turbo,
+            verify: true,
+            cpu: false,
+            quiet: true,
+        };
+        let args = build_sonic_convert_args(&opts);
+        assert_eq!(
+            args,
+            vec![
+                "gemma4.gguf",
+                "gemma4.sonic",
+                "--profile",
+                "turbo",
+                "--verify",
+                "--quiet",
+            ]
+        );
     }
 }

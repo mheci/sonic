@@ -9,6 +9,14 @@
 
 namespace sonic {
 
+// Asymmetric K8_0 (INT8 per-32 scale) + V4_0 (INT4 per-32 scale) KV cache dtype.
+// Uses enum value 5 so it works cleanly with KVCacheDType without requiring edits to types.h.
+inline constexpr KVCacheDType KV_DTYPE_K8V4 = static_cast<KVCacheDType>(5);
+
+inline constexpr bool is_kv_k8v4(KVCacheDType dt) {
+    return static_cast<uint32_t>(dt) == 5u;
+}
+
 struct KVCacheConfig {
     int n_layers = 42;
     int n_kv_heads = 2;
@@ -32,12 +40,21 @@ struct KVLayerMeta {
     int head_dim = 256;
     int max_tokens = 4096;   // Ring size for SWA, max_context for global
     int max_pages = 256;
-    size_t page_bytes_k = 0; // 4 KiB-aligned bytes per K page (and per V page)
+    size_t page_bytes_k = 0; // 4 KiB-aligned bytes per K page
+    size_t page_bytes_v = 0; // 4 KiB-aligned bytes per V page (differs from K in K8V4)
 };
 
-// GPU-side PureLRU Page Table + 4 KiB-aligned Paged KV Cache
-// Supports F16, FP8_E4M3, and Q8_0 KV storage, SWA ring wrap, shared KV layers,
-// prefix hash reuse, rollback for speculative decoding, and NVMe save/load.
+// Page residency tier tracked by SonicPureLRU
+enum class KVPageTier : uint8_t {
+    VRAM       = 0,
+    PINNED_RAM = 1,
+    NVME       = 2,
+};
+
+// GPU-side SonicPureLRU Page Table + 4 KiB-aligned Paged KV Cache + Sparse QSA Page BBoxes
+// Supports F16, FP8_E4M3, Q8_0, Q4_0, and asymmetric K8V4 KV storage, SWA ring wrap,
+// shared KV layers, per-page INT8 min/max key bounding boxes for MFlashKV + Strata-QSA,
+// GPU-resident exact-LRU directory, prefix hash reuse, rollback, and NVMe save/load.
 class PagedKVCache {
 public:
     static constexpr size_t PAGE_ALIGN = 4096;
@@ -63,6 +80,7 @@ public:
 
     // Append new K/V tensors `[n_tokens, n_kv_heads, head_dim]` (F32) into the paged KV cache
     // for logical layer `layer` at positions `[start_pos, start_pos + n_tokens)`.
+    // Automatically updates per-page INT8 min/max key bounding boxes on global layers.
     void append_kv(int layer,
                    const float* d_k,
                    const float* d_v,
@@ -99,22 +117,63 @@ public:
     int* d_seq_len() const { return d_seq_len_.as<int>(); }
 
     // Layer indirection helpers
-    int  physical_layer_of(int layer) const { return layer_meta_[layer].physical_layer; }
-    bool layer_owns_kv(int layer) const;
-    bool layer_is_swa(int layer) const { return layer_meta_[layer].is_swa; }
-    int  layer_head_dim(int layer) const { return layer_meta_[layer].head_dim; }
-    int  layer_max_tokens(int layer) const { return layer_meta_[layer].max_tokens; }
-    int  layer_max_pages(int layer) const { return layer_meta_[layer].max_pages; }
+    int    physical_layer_of(int layer) const { return layer_meta_[layer].physical_layer; }
+    bool   layer_owns_kv(int layer) const;
+    bool   layer_is_swa(int layer) const { return layer_meta_[layer].is_swa; }
+    int    layer_head_dim(int layer) const { return layer_meta_[layer].head_dim; }
+    int    layer_max_tokens(int layer) const { return layer_meta_[layer].max_tokens; }
+    int    layer_max_pages(int layer) const { return layer_meta_[layer].max_pages; }
     size_t layer_page_bytes(int layer) const { return layer_meta_[layer].page_bytes_k; }
+    size_t layer_page_bytes_k(int layer) const { return layer_meta_[layer].page_bytes_k; }
+    size_t layer_page_bytes_v(int layer) const { return layer_meta_[layer].page_bytes_v; }
 
-    // Physical page pool & GPU PureLRU page table pointers for attention kernels
-    void*    k_pool_ptr(int layer) const;
-    void*    v_pool_ptr(int layer) const;
-    float*   k_scale_pool_ptr(int layer) const; // Used for FP8_E4M3 / Q8_0
-    float*   v_scale_pool_ptr(int layer) const;
-    int32_t* d_page_table(int layer) const;
+    // Physical page pool & GPU SonicPureLRU directory pointers for attention kernels
+    void*     k_pool_ptr(int layer) const;
+    void*     v_pool_ptr(int layer) const;
+    float*    k_scale_pool_ptr(int layer) const; // Used for FP8_E4M3 / Q8_0 / Q4_0 / K8V4
+    float*    v_scale_pool_ptr(int layer) const;
+    int32_t*  d_page_table(int layer) const;
     uint32_t* d_lru_clock() const { return d_lru_clock_.as<uint32_t>(); }
     uint32_t* d_lru_stamps(int layer) const;
+    int32_t*  d_lru_prev(int layer) const;
+    int32_t*  d_lru_next(int layer) const;
+    int32_t*  d_lru_state(int layer) const;  // [4]: {head_mru, tail_lru, resident_count, pinned_sink}
+    uint8_t*  d_page_tier(int layer) const;  // [max_pages]: KVPageTier
+
+    // Per-page (16-token) INT8 Min/Max Key Bounding Box pointers for MFlashKV + Strata-QSA
+    // Layout: k_min / k_max `[max_pages, n_kv_heads, head_dim]` (int8_t),
+    //         k_scale       `[max_pages, n_kv_heads, head_dim / 32]` (float, per-32-elem absmax / 127).
+    // Valid on all global (!is_swa) layers; returns nullptr on SWA layers.
+    bool    layer_has_sparse_index(int layer) const;
+    int8_t* sparse_k_min_ptr(int layer) const;
+    int8_t* sparse_k_max_ptr(int layer) const;
+    float*  sparse_k_scale_ptr(int layer) const;
+    size_t  sparse_index_vram_bytes() const { return sparse_vram_bytes_; }
+
+    // Rebuild page bounding boxes directly from the paged KV cache for touched positions.
+    // Call `update_sparse_bboxes_gpu` after fused kernels (e.g. `qkv_norm_rope_append_kv`) that write
+    // straight into `k_pool_ptr` without going through `PagedKVCache::append_kv*`.
+    // 100% CUDA Graph capture-safe (zero host syncs!).
+    void update_sparse_bboxes(int layer, int start_pos, int n_tokens, cudaStream_t stream);
+    void update_sparse_bboxes_gpu(int layer, const int32_t* d_pos, int n_tokens, cudaStream_t stream);
+    void update_sparse_bboxes_batched_gpu(int layer, const int32_t* d_kv_slots, int batch_size, cudaStream_t stream);
+    void rebuild_all_sparse_bboxes(cudaStream_t stream);
+
+    // GPU-Resident Exact-LRU Directory (`SonicPureLRU`) operations (100% CUDA Graph safe!)
+    // Promotes accessed/selected pages to MRU head & refreshes timestamps in GPU memory.
+    void lru_touch_pages(int layer,
+                         const int32_t* d_pages,
+                         const int32_t* d_count,
+                         int max_pages_hint,
+                         cudaStream_t stream);
+    // Selects up to `n_victims` coldest unpinned (non-sink, non-local-window) pages for 4 KiB eviction.
+    void lru_select_eviction_victims(int layer,
+                                     int n_victims,
+                                     int protect_sink_pages,
+                                     int protect_tail_pages,
+                                     int32_t* d_victims_out,
+                                     int32_t* d_victim_count_out,
+                                     cudaStream_t stream) const;
 
     const KVCacheConfig& config() const { return cfg_; }
     KVCacheDType dtype() const { return cfg_.dtype; }
@@ -145,15 +204,28 @@ private:
         int head_dim = 256;
         int max_tokens = 4096;
         int max_pages = 256;
-        size_t page_bytes = 4096;
+        size_t page_bytes_k = 4096;
+        size_t page_bytes_v = 4096;
         size_t scale_elems_per_page = 0;
 
-        CudaBuffer k_pool;       // [max_pages, page_bytes]
-        CudaBuffer v_pool;       // [max_pages, page_bytes]
-        CudaBuffer k_scales;     // [max_pages, scale_elems_per_page] (F32 for FP8/Q8)
+        CudaBuffer k_pool;       // [max_pages, page_bytes_k]
+        CudaBuffer v_pool;       // [max_pages, page_bytes_v]
+        CudaBuffer k_scales;     // [max_pages, scale_elems_per_page] (F32 for FP8/Q8/Q4/K8V4)
         CudaBuffer v_scales;
-        CudaBuffer d_page_table; // [max_pages] logical_page -> physical_page (identity or PureLRU)
-        CudaBuffer d_lru_stamps; // [max_pages] uint32 timestamps updated by GPU PureLRU
+        CudaBuffer d_page_table; // [max_pages] logical_page -> physical_page (identity or SonicPureLRU)
+
+        // GPU-Resident Exact-LRU Directory (`SonicPureLRU`)
+        CudaBuffer d_lru_stamps; // [max_pages] uint32 timestamps
+        CudaBuffer d_lru_prev;   // [max_pages] int32 DLL prev (-1 = head)
+        CudaBuffer d_lru_next;   // [max_pages] int32 DLL next (-1 = tail)
+        CudaBuffer d_lru_state;  // [4] int32: {head_mru, tail_lru, resident_count, pinned_sink}
+        CudaBuffer d_page_tier;  // [max_pages] uint8_t KVPageTier
+
+        // Per-page INT8 Min/Max Key Bounding Boxes for MFlashKV + Strata-QSA (Global layers only)
+        CudaBuffer sparse_k_min;   // [max_pages, n_kv_heads, head_dim] int8_t
+        CudaBuffer sparse_k_max;   // [max_pages, n_kv_heads, head_dim] int8_t
+        CudaBuffer sparse_k_scale; // [max_pages, n_kv_heads, head_dim / 32] float
+
         std::vector<int32_t> h_page_table;
     };
 
@@ -168,6 +240,7 @@ private:
     uint64_t prefix_hash_ = 0;
 
     size_t total_vram_bytes_ = 0;
+    size_t sparse_vram_bytes_ = 0;
     uint32_t total_pages_vram_ = 0;
     uint32_t total_pages_ram_ = 0;
     uint32_t total_pages_nvme_ = 0;

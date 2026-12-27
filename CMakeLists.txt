@@ -59,6 +59,11 @@ if(SONIC_ENGINE_SOURCES)
         target_link_libraries(sonic-bench PRIVATE sonic_core)
     endif()
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/cli/sonic_convert.cpp")
+        add_executable(sonic-convert engine/cli/sonic_convert.cpp)
+        target_link_libraries(sonic-convert PRIVATE sonic_core)
+    endif()
+
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/test_engine.cu")
         enable_testing()
         add_executable(sonic_tests engine/tests/test_engine.cu)

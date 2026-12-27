@@ -13,7 +13,11 @@ use rune::{
     text_input,
 };
 
-use crate::daemon_client::{EngineLoadPhase, GenerationPhase};
+use sonic_sandbox::{PermissionAction, RiskTier};
+
+use crate::daemon_client::{
+    EngineLoadPhase, GenerationPhase, LivePermissionRequest, PermissionGrantChoice,
+};
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
 use crate::opencode_parity::{PendingQuestion, TodoItem, TodoPriority, TodoStatus};
@@ -337,7 +341,17 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         );
     }
 
-    if let Some(req) = pending_approval {
+    if let Some(ref live_req) = s.live_permission_request {
+        view = view.child(
+            row()
+                .key("session-live-permission-wrap")
+                .w_full()
+                .center()
+                .px(28.0)
+                .pb(10.0)
+                .child(render_live_permission_approval_card(s, t, live_req)),
+        );
+    } else if let Some(req) = pending_approval {
         view = view.child(
             row()
                 .key("session-approval-wrap")
@@ -1458,6 +1472,436 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
     }
 
     stack.child(composer_card)
+}
+
+fn risk_tier_tone(risk: RiskTier) -> Tone {
+    match risk {
+        RiskTier::Safe => Tone::Success,
+        RiskTier::Low => Tone::Info,
+        RiskTier::Medium => Tone::Accent,
+        RiskTier::High => Tone::Warning,
+        RiskTier::Critical | RiskTier::HardDeny => Tone::Danger,
+    }
+}
+
+/// High-contrast Enterprise Live Permission Approval Card docked above the composer
+/// while the tool call is genuinely paused on a blocking `tokio::sync::oneshot`.
+fn render_live_permission_approval_card(
+    s: &SonicLinuxApp,
+    t: &SonicTokens,
+    req: &LivePermissionRequest,
+) -> El {
+    let eval = &req.evaluation;
+    let risk_tone = risk_tier_tone(eval.risk);
+    let accent_color = t.tone_fg(risk_tone);
+    let is_hard_deny = eval.decision == PermissionAction::HardDeny;
+    let queue_extra = s.pending_permission_queue.len();
+
+    // Collect distinct threat categories from AST report
+    let mut categories: Vec<&'static str> = Vec::new();
+    if let Some(ref rep) = eval.threat_report {
+        for f in &rep.findings {
+            let lbl = f.category.label();
+            if !categories.contains(&lbl) {
+                categories.push(lbl);
+            }
+        }
+    }
+
+    let mut header_badges = row()
+        .key("live-perm-badges")
+        .gap(6.0)
+        .shrink_by(0.0)
+        .flex_wrap()
+        .center_y()
+        .child(micro_badge(t, eval.risk.label(), risk_tone));
+    for (idx, cat) in categories.iter().take(2).enumerate() {
+        header_badges = header_badges.child(
+            row()
+                .key(format!("live-perm-cat-{idx}"))
+                .child(micro_badge(t, *cat, Tone::Warning)),
+        );
+    }
+    if queue_extra > 0 {
+        header_badges = header_badges.child(row().key("live-perm-queue-cnt").child(micro_badge(
+            t,
+            format!("+{queue_extra} queued"),
+            Tone::Neutral,
+        )));
+    }
+
+    let mut card = col()
+        .key(format!("live-permission-card-{}", req.request_id))
+        .w_full()
+        .max_w(860.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.composer_bg)
+        .border(1.25, accent_color.alpha(0.75))
+        .child(
+            row()
+                .key("live-perm-hdr")
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .child(svg_icon(
+                            if is_hard_deny || eval.risk == RiskTier::Critical {
+                                &icons::WARNING
+                            } else {
+                                &icons::SHIELD
+                            },
+                            16.0,
+                            accent_color,
+                        ))
+                        .child(
+                            text(format!("Approval Required · {}", req.tool_name))
+                                .font(t.text_sm_bold())
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("paused {}", req.created_at))
+                                .font(t.mono_xs())
+                                .color(t.text_faint)
+                                .nowrap(),
+                        ),
+                )
+                .child(header_badges),
+        )
+        // Exact target command / path box
+        .child(
+            row()
+                .key("live-perm-target-box")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, accent_color.alpha(0.35))
+                .center_y()
+                .child(svg_icon(&icons::TERMINAL, 13.0, accent_color))
+                .child(
+                    text(req.target.clone())
+                        .font(t.mono_xs_bold())
+                        .color(t.text)
+                        .grow(1.0)
+                        .selectable(true)
+                        .wrap(),
+                ),
+        )
+        // Primary policy explanation
+        .child(
+            text(eval.reason.clone())
+                .key("live-perm-reason")
+                .font(t.text_xs())
+                .color(t.text_muted)
+                .wrap(),
+        );
+
+    // AST subcommands & decoded obfuscated payloads + threat findings
+    if let Some(ref rep) = eval.threat_report {
+        if !rep.normalized_subcommands.is_empty() {
+            let mut ast_row = row()
+                .key("live-perm-ast-row")
+                .w_full()
+                .gap(5.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("AST subcommands:")
+                        .font(t.text_2xs())
+                        .color(t.text_faint)
+                        .nowrap(),
+                );
+            for (idx, sub) in rep.normalized_subcommands.iter().take(6).enumerate() {
+                let clipped: String = sub.chars().take(64).collect();
+                ast_row = ast_row.child(
+                    row()
+                        .key(format!("live-perm-sub-{idx}"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(t.panel_subtle)
+                        .border(t.hairline_width, t.border_subtle)
+                        .child(text(clipped).font(t.mono_xs()).color(t.text_muted)),
+                );
+            }
+            card = card.child(ast_row);
+        }
+
+        if !rep.decoded_payloads.is_empty() {
+            let mut dec_col = col()
+                .key("live-perm-decoded-box")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(t.danger_subtle)
+                .border(t.hairline_width, t.danger.alpha(0.45))
+                .child(
+                    text(format!(
+                        "Obfuscated / Nested Payload Decoded ({})",
+                        rep.decoded_payloads.len()
+                    ))
+                    .font(t.text_xs_bold())
+                    .color(t.danger),
+                );
+            for (idx, dec) in rep.decoded_payloads.iter().take(3).enumerate() {
+                let preview: String = dec.decoded_text.chars().take(140).collect();
+                dec_col = dec_col.child(
+                    text(format!("[{}] {}", dec.encoding, preview))
+                        .key(format!("live-perm-dec-{idx}"))
+                        .font(t.mono_xs())
+                        .color(t.text)
+                        .wrap(),
+                );
+            }
+            card = card.child(dec_col);
+        }
+
+        if !rep.findings.is_empty() {
+            let mut findings_col = col()
+                .key("live-perm-findings")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_subtle);
+            for (idx, f) in rep.findings.iter().take(4).enumerate() {
+                findings_col = findings_col.child(
+                    row()
+                        .key(format!("live-perm-finding-{idx}"))
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(micro_badge(t, f.risk.label(), risk_tier_tone(f.risk)))
+                        .child(
+                            text(format!("{} — {}", f.title, f.detail))
+                                .font(t.text_xs())
+                                .color(t.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        ),
+                );
+            }
+            card = card.child(findings_col);
+        }
+    }
+
+    // Affected paths
+    if !eval.affected_paths.is_empty() {
+        let mut paths_row = row()
+            .key("live-perm-paths")
+            .w_full()
+            .gap(5.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text("Affected paths:")
+                    .font(t.text_2xs())
+                    .color(t.text_faint)
+                    .nowrap(),
+            );
+        for (idx, p) in eval.affected_paths.iter().take(5).enumerate() {
+            paths_row = paths_row.child(
+                row()
+                    .key(format!("live-perm-path-{idx}"))
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .fill(t.code_bg)
+                    .border(t.hairline_width, t.border_subtle)
+                    .child(text(p.clone()).font(t.mono_xs()).color(t.text)),
+            );
+        }
+        card = card.child(paths_row);
+    }
+
+    // Pre-execution snapshot guarantee
+    if req.snapshot_guaranteed {
+        card = card.child(
+            row()
+                .key("live-perm-snapshot-guarantee")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(svg_icon(&icons::CIRCLE_CHECK, 12.5, t.success))
+                .child(
+                    text("Pre-execution workspace snapshot & rollback guarantee active before any file mutation.")
+                        .font(t.text_2xs())
+                        .color(t.success),
+                ),
+        );
+    }
+
+    // Required typed confirmation input box for HardDeny overrides
+    if is_hard_deny {
+        let expected_phrase = eval
+            .confirmation_phrase
+            .as_deref()
+            .unwrap_or("CONFIRM DESTRUCTIVE ACTION");
+        let phrase_matches = eval.verify_hard_deny_phrase(&s.permission_phrase_input.text);
+        card = card.child(
+            col()
+                .key("live-perm-hard-deny-box")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(t.danger_subtle)
+                .border(1.0, t.danger.alpha(0.6))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "HARD DENY OVERRIDE: Type exact phrase `{expected_phrase}` to approve once:"
+                            ))
+                            .font(t.text_xs_bold())
+                            .color(t.danger),
+                        )
+                        .child(micro_badge(
+                            t,
+                            if phrase_matches {
+                                "Phrase verified"
+                            } else {
+                                "Phrase required"
+                            },
+                            if phrase_matches {
+                                Tone::Success
+                            } else {
+                                Tone::Danger
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(9.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(t.composer_bg)
+                        .border(t.hairline_width, t.border_strong)
+                        .child(
+                            text_input(&s.permission_phrase_input, t.mono_xs_bold())
+                                .key("live-perm-phrase-input")
+                                .label("HardDeny confirmation phrase")
+                                .w_full()
+                                .fill(Color::TRANSPARENT)
+                                .color(t.text)
+                                .placeholder(expected_phrase, t.text_faint)
+                                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                    &mut app.permission_phrase_input
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    // Action buttons row
+    let mut right_btns = row()
+        .key("live-perm-action-btns")
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(pill_button(
+            t,
+            "live-perm-deny",
+            "Deny",
+            false,
+            false,
+            |app: &mut SonicLinuxApp| app.resolve_live_permission(PermissionGrantChoice::Deny),
+        ))
+        .child(pill_button(
+            t,
+            "live-perm-once",
+            "Approve Once",
+            false,
+            is_hard_deny,
+            |app: &mut SonicLinuxApp| {
+                app.resolve_live_permission(PermissionGrantChoice::ApproveOnce);
+            },
+        ));
+
+    if !is_hard_deny {
+        right_btns = right_btns
+            .child(pill_button(
+                t,
+                "live-perm-session",
+                "Allow Session",
+                false,
+                false,
+                |app: &mut SonicLinuxApp| {
+                    app.resolve_live_permission(PermissionGrantChoice::AllowSession);
+                },
+            ))
+            .child(pill_button(
+                t,
+                "live-perm-always",
+                "Always Allow",
+                false,
+                true,
+                |app: &mut SonicLinuxApp| {
+                    app.resolve_live_permission(PermissionGrantChoice::AlwaysAllow);
+                },
+            ));
+    }
+
+    let emergency_btn = row()
+        .key("live-perm-emergency-stop")
+        .role("button")
+        .label("Emergency Stop All")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(10.0)
+        .py(5.5)
+        .gap(5.0)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(t.danger)
+        .border(1.0, t.danger)
+        .hover(t.danger.brightness(1.1))
+        .center_y()
+        .on_press(|app: &mut SonicLinuxApp| app.emergency_kill_all())
+        .child(svg_icon(&icons::STOP, 11.5, t.on_accent))
+        .child(
+            text("Emergency Stop All")
+                .font(t.text_xs_bold())
+                .color(t.on_accent)
+                .nowrap(),
+        );
+
+    apply_composer_elevation(
+        t,
+        card.child(
+            row()
+                .key("live-perm-footer")
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .flex_wrap()
+                .child(emergency_btn)
+                .child(right_btns),
+        ),
+    )
 }
 
 fn render_inline_approval_dock(t: &SonicTokens, req: &PendingApproval) -> El {

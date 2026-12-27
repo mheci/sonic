@@ -38,6 +38,7 @@ sonic::KVCacheDType parse_kv_dtype(const std::string& s) {
     if (s == "fp8" || s == "FP8" || s == "fp8_e4m3") return sonic::KVCacheDType::FP8_E4M3;
     if (s == "q8" || s == "Q8" || s == "q8_0") return sonic::KVCacheDType::Q8_0;
     if (s == "q4" || s == "Q4" || s == "q4_0") return sonic::KVCacheDType::Q4_0;
+    if (s == "k8v4" || s == "K8V4") return sonic::KV_DTYPE_K8V4;
     return sonic::KVCacheDType::F16;
 }
 
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
         else if (a == "--tier") tier_mode = parse_tier_bench(next());
         else if (a == "--kv-dtype") kv_dtype = parse_kv_dtype(next());
         else if (a == "--lm-head-q4") lm_head_q4 = true;
+        else if (a == "--no-thinking") { /* already default in bench_128k */ }
         else if (a == "--ctx") max_ctx = std::stoi(next());
         else if (a == "--quick") quick = true;
         else if (a == "--no-tiers") all_tiers = false;
@@ -99,10 +101,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: sonic-bench --model <gguf> [--mmproj <gguf>] [--mtp <gguf>] "
+            std::printf("Usage: sonic-bench --model <gguf|sonic> [--mmproj <gguf>] [--mtp <gguf>] "
                         "[--image <path>] [--audio <path>] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
-                        "[--kv-dtype f16|fp8|q8] [--ctx 4352] [--quick] [--no-tiers] [--profile] "
-                        "[--bench-128k] [--depths 0,16384,32768,65536,120000] [--gen-tokens 64] "
+                        "[--kv-dtype f16|fp8|q8|q4|k8v4] [--ctx 4352] [--quick] [--no-tiers] [--profile] "
+                        "[--bench-128k] [--depths 0,16384,32768,65536,120000] [--gen-tokens 64] [--no-thinking] "
                         "[--json-out <file>] [--json [file|-]]\n");
             return 0;
         }
@@ -758,20 +760,58 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // 4. Stochastic Leviathan MTP (temp=0.7, top_p=0.95, top_k=64 — exact rejection sampling!)
+            sonic::GenerateResult res_stoch;
+            if (engine.mtp().is_loaded()) {
+                sonic::GenerateRequest r_st = r_tg;
+                r_st.use_mtp = true;
+                r_st.use_spec_tree = true;
+                r_st.mtp_draft_tokens = 8;
+                r_st.sampling.temperature = 0.7f;
+                r_st.sampling.top_p = 0.95f;
+                r_st.sampling.top_k = 64;
+                r_st.sampling.seed = 42;
+                r_st.reset_kv = false;
+                r_st.reuse_prefix_kv = true;
+                engine.generate(r_st, res_stoch);
+            }
+
             const bool has_needle = (depth >= 16384) && (res_tg.text.find("NOVA-8472-QUARTZ") != std::string::npos);
             const auto tel = engine.telemetry();
-            std::printf("d=%6d (ptok=%6d, cached=%6d) | pp=%7.1f | tg=%6.2f | tree=%6.2f (%.2fx, exact=%s) | hyb=%6.2f (%.2fx, exact=%s) | VRAM=%.0f MiB%s\n",
+            std::printf("d=%6d (ptok=%6d, cached=%6d) | pp=%7.1f | tg=%6.2f | tree=%6.2f (%.2fx, exact=%s) | hyb=%6.2f (%.2fx, exact=%s) | stoch=%6.2f (%.2fx) | VRAM=%.0f MiB%s\n",
                         depth, res_tg.prompt_tokens, res_tg.prefix_cached_tokens,
                         res_tg.prefill_tok_per_sec,
                         res_tg.decode_tok_per_sec,
                         res_tree.decode_tok_per_sec, res_tree.mtp_speedup, tree_exact ? "YES" : "NO",
                         res_hyb.decode_tok_per_sec, res_hyb.mtp_speedup, hyb_exact ? "YES" : "NO",
+                        res_stoch.decode_tok_per_sec, res_stoch.mtp_speedup,
                         tel.vram_used_bytes / (1024.0 * 1024.0),
                         (depth >= 16384) ? (has_needle ? " | NIAH=PASS" : " | NIAH=MISS") : "");
             if (depth >= 16384 && !has_needle) {
                 std::string snip = res_tg.text.substr(0, 140);
                 for (char& ch : snip) if (ch == '\n' || ch == '\r') ch = ' ';
                 std::printf("   [NIAH_MISS_OUT d=%d]: %s\n", depth, snip.c_str());
+            }
+            auto debug_exact_enabled = []() -> bool {
+#ifdef _WIN32
+                char* buf = nullptr;
+                size_t len = 0;
+                const bool on = (_dupenv_s(&buf, &len, "SONIC_DEBUG_EXACT") == 0 && buf != nullptr && buf[0] != '\0');
+                if (buf) std::free(buf);
+                return on;
+#else
+                const char* v = std::getenv("SONIC_DEBUG_EXACT");
+                return v != nullptr && v[0] != '\0';
+#endif
+            };
+            if (debug_exact_enabled() && !tree_exact && !res_tree.generated_tokens.empty()) {
+                size_t diff_i = 0;
+                const size_t min_n = std::min(res_tg.generated_tokens.size(), res_tree.generated_tokens.size());
+                while (diff_i < min_n && res_tg.generated_tokens[diff_i] == res_tree.generated_tokens[diff_i]) ++diff_i;
+                std::printf("   [EXACT_DIFF d=%d] first_diff=%zu/%zu (tg=%d vs tree=%d)\n",
+                            depth, diff_i, min_n,
+                            (diff_i < res_tg.generated_tokens.size()) ? res_tg.generated_tokens[diff_i] : -1,
+                            (diff_i < res_tree.generated_tokens.size()) ? res_tree.generated_tokens[diff_i] : -1);
             }
             std::fflush(stdout);
 

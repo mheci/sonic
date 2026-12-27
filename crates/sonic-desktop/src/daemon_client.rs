@@ -4,6 +4,7 @@
 //! Enforces loopback-only endpoints (`127.0.0.1`, `localhost`, `[::1]`) — zero cloud auth,
 //! zero remote sync, and zero outbound telemetry.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,15 +20,19 @@ use sonic_agentd::{
     HardwareProfile, StartDownloadRequest, default_local_model_dirs, inspect_local_model_path,
 };
 use sonic_protocol::{ChatCompletionRequest, ChatMessage, ChatRole, MessageContent};
+use sonic_sandbox::{
+    AgentSafetyWatchdog, PermissionAction, PermissionCheckRequest, PermissionEvaluation,
+    PermissionPolicyEngine, PermissionRule, RiskTier, WatchdogStatus,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Mutex, mpsc as tokio_mpsc};
+use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
 
 use crate::config::BlastRadiusConfig;
 use crate::harness::{DiagSeverity, DiagnosticItem};
 use crate::inbox::ThreadSandboxPolicy;
 use crate::opencode_parity::{
-    BackgroundJobInfo, BackgroundJobManager, PendingQuestion, QuestionOption, SnapshotFileEntry,
-    TodoItem, TurnSnapshot, TurnSnapshotCollector, parse_all_tool_calls,
+    BackgroundJobInfo, BackgroundJobManager, BackgroundJobStatus, PendingQuestion, QuestionOption,
+    SnapshotFileEntry, TodoItem, TurnSnapshot, TurnSnapshotCollector, parse_all_tool_calls,
 };
 use crate::sandbox_tools::{
     ParsedToolCall, SessionSnapshot, ToolExecutionContext, ToolExecutionOutcome,
@@ -260,6 +265,69 @@ pub struct SendChatCommand {
     pub snapshot_label: String,
 }
 
+/// User decision choice on a live blocking permission approval card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionGrantChoice {
+    ApproveOnce,
+    AllowSession,
+    AlwaysAllow,
+    Deny,
+}
+
+impl PermissionGrantChoice {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ApproveOnce => "Approve Once",
+            Self::AllowSession => "Allow Session",
+            Self::AlwaysAllow => "Always Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
+/// Resolution payload sent across the blocking `tokio::sync::oneshot` channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionDecision {
+    pub grant: PermissionGrantChoice,
+    pub typed_phrase: Option<String>,
+}
+
+/// Live blocking permission request surfaced in the Session Approval Card while the tool awaits `oneshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LivePermissionRequest {
+    pub request_id: String,
+    pub thread_id: String,
+    pub tool_name: String,
+    pub target: String,
+    pub evaluation: PermissionEvaluation,
+    pub snapshot_guaranteed: bool,
+    pub created_at: String,
+}
+
+/// Shared map of active blocking `oneshot` approval waiters keyed by `request_id`.
+pub type PendingApprovalMap = Arc<Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>>;
+
+/// Shared runtime permission gate state passed across turns, terminal commands, and subagents.
+#[derive(Clone)]
+pub struct PermissionGateContext {
+    pub engine: PermissionPolicyEngine,
+    pub watchdog: AgentSafetyWatchdog,
+    pub pending_approvals: PendingApprovalMap,
+}
+
+impl PermissionGateContext {
+    #[must_use]
+    pub fn new(engine: PermissionPolicyEngine, watchdog: AgentSafetyWatchdog) -> Self {
+        Self {
+            engine,
+            watchdog,
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
 /// Commands dispatched from the Rune UI thread to the background Tokio runtime.
 #[derive(Debug, Clone)]
 pub enum DaemonCommand {
@@ -271,6 +339,38 @@ pub enum DaemonCommand {
     },
     StopEngine,
     CancelGeneration,
+    /// Resolves a paused tool execution blocked on a `tokio::sync::oneshot` approval waiter.
+    ResolvePermission {
+        request_id: String,
+        grant: PermissionGrantChoice,
+        typed_phrase: Option<String>,
+    },
+    /// Emergency kill switch: cancels generation, denies all pending approvals, and terminates all background jobs.
+    EmergencyKillAll,
+    /// Resets a tripped `AgentSafetyWatchdog` circuit breaker.
+    ResetSafetyWatchdog,
+    /// Persists a new Allow or Deny permission rule into `~/.sonic/permissions.toml`.
+    AddPermissionRule {
+        tool_pattern: String,
+        target_pattern: String,
+        action: PermissionAction,
+        note: String,
+    },
+    /// Revokes a permission rule by ID from persistent and session storage.
+    RemovePermissionRule {
+        rule_id: String,
+    },
+    /// Clears all persisted and session permission rules back to clean defaults.
+    ResetPermissionRules,
+    /// Requests a fresh snapshot of persistent rules, session grant count, and watchdog status.
+    RefreshPermissionState,
+    /// Converts a local `.gguf` file into zero-copy 4 KiB-aligned `.sonic` (`SNCM v1`) format.
+    ConvertGgufToSonic {
+        input_path: PathBuf,
+        output_path: PathBuf,
+        profile: String,
+        workspace_root: PathBuf,
+    },
     RunLocalCommand {
         command: String,
         workspace_root: PathBuf,
@@ -457,6 +557,42 @@ pub enum DaemonEvent {
         ok: bool,
         detail: String,
     },
+    /// Tool execution is paused on a blocking `oneshot` awaiting human approval.
+    PermissionRequested {
+        thread_id: String,
+        request: Box<LivePermissionRequest>,
+    },
+    /// Auditable permission engine verdict recorded for a tool call.
+    PermissionAudited {
+        thread_id: String,
+        tool_name: String,
+        target: String,
+        decision: String,
+        risk: RiskTier,
+        reason: String,
+    },
+    /// Live sync of `~/.sonic/permissions.toml` rules, session grant count, and watchdog telemetry.
+    PermissionStateUpdated {
+        rules: Vec<PermissionRule>,
+        session_grants: usize,
+        watchdog: WatchdogStatus,
+    },
+    /// Runaway agent circuit breaker tripped and blocked further execution.
+    SafetyWatchdogTripped {
+        thread_id: String,
+        status: WatchdogStatus,
+    },
+    /// Emergency kill switch completed across generation, pending approvals, and background jobs.
+    EmergencyStopped {
+        denied_approvals: usize,
+        cancelled_jobs: usize,
+    },
+    /// `.gguf` -> `.sonic` format conversion completed.
+    SonicConvertFinished {
+        success: bool,
+        output_path: PathBuf,
+        summary: String,
+    },
 }
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -581,6 +717,13 @@ impl DaemonBridge {
                         Arc::new(Mutex::new(None));
                     let cancel_gen = Arc::new(AtomicBool::new(false));
                     let bg_jobs = BackgroundJobManager::new();
+                    let perm_engine = std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| PermissionPolicyEngine::load_for_workspace(cwd).ok())
+                        .unwrap_or_default();
+                    let watchdog = AgentSafetyWatchdog::default();
+                    let perm_gate = PermissionGateContext::new(perm_engine, watchdog);
+                    emit_permission_state(&perm_gate, &evt_tx, &waker);
 
                     // Initial local loopback probe
                     probe_local_endpoints(&client, &safe_agentd, &safe_server, &evt_tx, &waker)
@@ -643,6 +786,7 @@ impl DaemonBridge {
                                 let w = waker.clone();
                                 let cancel = cancel_gen.clone();
                                 let jobs = bg_jobs.clone();
+                                let gate = perm_gate.clone();
                                 tokio::spawn(async move {
                                     let turn = AgenticTurnInput {
                                         server_url: s,
@@ -668,6 +812,7 @@ impl DaemonBridge {
                                         snapshot_timeline_len,
                                         snapshot_label,
                                         bg_jobs: jobs,
+                                        perm_gate: gate,
                                         subagent_depth: 0,
                                         cancel,
                                     };
@@ -682,6 +827,7 @@ impl DaemonBridge {
                                     server_url: safe_server.clone(),
                                     managed_slot: managed_server.clone(),
                                     bg_jobs: bg_jobs.clone(),
+                                    perm_gate: perm_gate.clone(),
                                     cancel: cancel_gen.clone(),
                                     evt_tx: evt_tx.clone(),
                                     waker: waker.clone(),
@@ -692,6 +838,104 @@ impl DaemonBridge {
                             }
                             DaemonCommand::CancelGeneration => {
                                 cancel_gen.store(true, Ordering::SeqCst);
+                            }
+                            DaemonCommand::ResolvePermission {
+                                request_id,
+                                grant,
+                                typed_phrase,
+                            } => {
+                                let waiters = perm_gate.pending_approvals.clone();
+                                tokio::spawn(async move {
+                                    if let Some(tx) = waiters.lock().await.remove(&request_id) {
+                                        let _ = tx.send(PermissionDecision {
+                                            grant,
+                                            typed_phrase,
+                                        });
+                                    }
+                                });
+                            }
+                            DaemonCommand::EmergencyKillAll => {
+                                cancel_gen.store(true, Ordering::SeqCst);
+                                let waiters = perm_gate.pending_approvals.clone();
+                                let jobs = bg_jobs.clone();
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let denied_approvals = {
+                                        let mut map = waiters.lock().await;
+                                        let count = map.len();
+                                        for (_, sender) in map.drain() {
+                                            let _ = sender.send(PermissionDecision {
+                                                grant: PermissionGrantChoice::Deny,
+                                                typed_phrase: None,
+                                            });
+                                        }
+                                        count
+                                    };
+                                    let mut cancelled_jobs = 0usize;
+                                    for job in jobs.list() {
+                                        if job.status == BackgroundJobStatus::Running
+                                            && jobs.cancel(&job.id).is_ok()
+                                        {
+                                            cancelled_jobs += 1;
+                                        }
+                                    }
+                                    let _ = tx.send(DaemonEvent::EmergencyStopped {
+                                        denied_approvals,
+                                        cancelled_jobs,
+                                    });
+                                    w();
+                                });
+                            }
+                            DaemonCommand::ResetSafetyWatchdog => {
+                                perm_gate.watchdog.reset();
+                                emit_permission_state(&perm_gate, &evt_tx, &waker);
+                            }
+                            DaemonCommand::AddPermissionRule {
+                                tool_pattern,
+                                target_pattern,
+                                action,
+                                note,
+                            } => {
+                                let rule =
+                                    PermissionRule::new(tool_pattern, target_pattern, action, note);
+                                let _ = perm_gate.engine.add_persistent_rule(rule);
+                                emit_permission_state(&perm_gate, &evt_tx, &waker);
+                            }
+                            DaemonCommand::RemovePermissionRule { rule_id } => {
+                                let _ = perm_gate.engine.remove_rule(&rule_id);
+                                emit_permission_state(&perm_gate, &evt_tx, &waker);
+                            }
+                            DaemonCommand::ResetPermissionRules => {
+                                let _ = perm_gate.engine.reset_rules();
+                                emit_permission_state(&perm_gate, &evt_tx, &waker);
+                            }
+                            DaemonCommand::RefreshPermissionState => {
+                                emit_permission_state(&perm_gate, &evt_tx, &waker);
+                            }
+                            DaemonCommand::ConvertGgufToSonic {
+                                input_path,
+                                output_path,
+                                profile,
+                                workspace_root,
+                            } => {
+                                let tx = evt_tx.clone();
+                                let w = waker.clone();
+                                tokio::spawn(async move {
+                                    let (success, summary) = run_sonic_convert_cli(
+                                        &input_path,
+                                        &output_path,
+                                        &profile,
+                                        &workspace_root,
+                                    )
+                                    .await;
+                                    let _ = tx.send(DaemonEvent::SonicConvertFinished {
+                                        success,
+                                        output_path,
+                                        summary,
+                                    });
+                                    w();
+                                });
                             }
                             DaemonCommand::StopEngine => {
                                 let slot = managed_server.clone();
@@ -735,17 +979,43 @@ impl DaemonBridge {
                                 let a = safe_agentd.clone();
                                 let tx = evt_tx.clone();
                                 let w = waker.clone();
+                                let gate = perm_gate.clone();
+                                let cancel = cancel_gen.clone();
                                 tokio::spawn(async move {
-                                    let lines = execute_agentd_sandbox_cmd(
-                                        &c,
-                                        &a,
-                                        &command,
-                                        &workspace_root,
-                                        &policy,
+                                    let req = PermissionCheckRequest::shell("run_command", &command)
+                                        .with_workspace_root(&workspace_root);
+                                    match enforce_permission_gate(
+                                        &gate,
+                                        "terminal",
+                                        &req,
+                                        &cancel,
+                                        &tx,
+                                        &w,
                                     )
-                                    .await;
-                                    let _ = tx.send(DaemonEvent::TerminalOutput { lines });
-                                    w();
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            let lines = execute_agentd_sandbox_cmd(
+                                                &c,
+                                                &a,
+                                                &command,
+                                                &workspace_root,
+                                                &policy,
+                                            )
+                                            .await;
+                                            let _ = tx.send(DaemonEvent::TerminalOutput { lines });
+                                            w();
+                                        }
+                                        Err(denied) => {
+                                            let _ = tx.send(DaemonEvent::TerminalOutput {
+                                                lines: vec![
+                                                    format!("$ {command}"),
+                                                    denied,
+                                                ],
+                                            });
+                                            w();
+                                        }
+                                    }
                                 });
                             }
                             DaemonCommand::RunNpxSkills {
@@ -1281,6 +1551,7 @@ struct EngineSpawnCtx {
     server_url: String,
     managed_slot: Arc<Mutex<Option<tokio::process::Child>>>,
     bg_jobs: BackgroundJobManager,
+    perm_gate: PermissionGateContext,
     cancel: Arc<AtomicBool>,
     evt_tx: Sender<DaemonEvent>,
     waker: rune::Waker,
@@ -1292,6 +1563,7 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
     let server_url = ctx.server_url.as_str();
     let managed_slot = ctx.managed_slot;
     let bg_jobs = ctx.bg_jobs;
+    let perm_gate = ctx.perm_gate;
     let cancel = ctx.cancel;
     let evt_tx = &ctx.evt_tx;
     let waker = &ctx.waker;
@@ -1558,6 +1830,7 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             snapshot_timeline_len: pending.snapshot_timeline_len,
             snapshot_label: pending.snapshot_label,
             bg_jobs,
+            perm_gate,
             subagent_depth: 0,
             cancel,
         };
@@ -1639,11 +1912,474 @@ struct AgenticTurnInput {
     snapshot_timeline_len: usize,
     snapshot_label: String,
     bg_jobs: BackgroundJobManager,
+    perm_gate: PermissionGateContext,
     subagent_depth: u8,
     cancel: Arc<AtomicBool>,
 }
 
 const MAX_SUBAGENT_DEPTH: u8 = 3;
+
+fn emit_permission_state(
+    gate: &PermissionGateContext,
+    evt_tx: &Sender<DaemonEvent>,
+    waker: &rune::Waker,
+) {
+    let _ = evt_tx.send(DaemonEvent::PermissionStateUpdated {
+        rules: gate.engine.list_persistent_rules(),
+        session_grants: gate.engine.session_rule_count(),
+        watchdog: gate.watchdog.status(),
+    });
+    waker();
+}
+
+/// Converts any parsed tool invocation into a structured `PermissionCheckRequest`
+/// evaluated by `sonic_sandbox::PermissionPolicyEngine`.
+#[must_use]
+pub fn build_permission_request(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+) -> PermissionCheckRequest {
+    let name = call.name.as_str();
+    let req = match name {
+        "run_command" | "background_run" => {
+            let cmd = call
+                .arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            PermissionCheckRequest::shell(name, cmd)
+        }
+        "write_file" | "edit_file" | "multi_edit" | "delete_file" | "read_file" | "list_dir"
+        | "grep_files" | "glob_files" | "update_soul" => {
+            let path = call
+                .arguments
+                .get("path")
+                .or_else(|| call.arguments.get("file_path"))
+                .or_else(|| call.arguments.get("target"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(".")
+                .trim();
+            PermissionCheckRequest::file_op(name, path)
+        }
+        "apply_patch" => {
+            let patch = call
+                .arguments
+                .get("patch")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mut paths = Vec::new();
+            for line in patch.lines() {
+                let trimmed = line.trim();
+                for prefix in [
+                    "*** Update File: ",
+                    "*** Add File: ",
+                    "*** Delete File: ",
+                    "+++ b/",
+                    "+++ ",
+                ] {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        let clean = rest.trim();
+                        if !clean.is_empty()
+                            && clean != "/dev/null"
+                            && !paths.iter().any(|p| p == clean)
+                        {
+                            paths.push(clean.to_owned());
+                        }
+                    }
+                }
+            }
+            if paths.is_empty() {
+                paths.push("apply_patch".to_owned());
+            }
+            PermissionCheckRequest::file_ops("apply_patch", paths)
+        }
+        "http_get" | "web_search" | "network_check" => {
+            let target = call
+                .arguments
+                .get("url")
+                .or_else(|| call.arguments.get("host"))
+                .or_else(|| call.arguments.get("query"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            PermissionCheckRequest::network(name, target)
+        }
+        "codemode_exec" => {
+            let code = call
+                .arguments
+                .get("code")
+                .or_else(|| call.arguments.get("script"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            PermissionCheckRequest::codemode(code)
+        }
+        _ => {
+            let target = call
+                .arguments
+                .get("url")
+                .or_else(|| call.arguments.get("script"))
+                .or_else(|| call.arguments.get("prompt"))
+                .or_else(|| call.arguments.get("role"))
+                .or_else(|| call.arguments.get("path"))
+                .or_else(|| call.arguments.get("command"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(name)
+                .trim();
+            PermissionCheckRequest::mcp_or_browser(name, target)
+        }
+    };
+    req.with_workspace_root(workspace_root)
+}
+
+/// Real blocking `tokio::sync::oneshot` permission approval gate enforced before ANY
+/// dangerous or policy-gated tool call can execute.
+pub async fn enforce_permission_gate(
+    gate: &PermissionGateContext,
+    thread_id: &str,
+    req: &PermissionCheckRequest,
+    cancel: &Arc<AtomicBool>,
+    evt_tx: &Sender<DaemonEvent>,
+    waker: &rune::Waker,
+) -> Result<(), String> {
+    if gate.watchdog.is_tripped() {
+        let status = gate.watchdog.status();
+        let reason = status
+            .trip_reason
+            .clone()
+            .unwrap_or_else(|| "Runaway agent circuit breaker tripped.".to_owned());
+        let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+            thread_id: thread_id.to_owned(),
+            status,
+        });
+        let _ = evt_tx.send(DaemonEvent::PermissionAudited {
+            thread_id: thread_id.to_owned(),
+            tool_name: req.tool_name.clone(),
+            target: req.target.clone(),
+            decision: "DENY (watchdog)".to_owned(),
+            risk: RiskTier::Critical,
+            reason: reason.clone(),
+        });
+        waker();
+        return Err(format!(
+            "SAFETY WATCHDOG TRIPPED: {reason} Reset the watchdog in Settings -> Safety & Limits before continuing."
+        ));
+    }
+
+    let eval = gate.engine.evaluate_tool_call(req);
+    match eval.decision {
+        PermissionAction::Allow => {
+            let st = gate.watchdog.record_decision(&req.tool_name, &eval, true);
+            if st.tripped {
+                let reason = st
+                    .trip_reason
+                    .clone()
+                    .unwrap_or_else(|| "Safety watchdog rate ceiling exceeded.".to_owned());
+                let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+                    thread_id: thread_id.to_owned(),
+                    status: st,
+                });
+                emit_permission_state(gate, evt_tx, waker);
+                return Err(format!("SAFETY WATCHDOG TRIPPED: {reason}"));
+            }
+            Ok(())
+        }
+        PermissionAction::Deny => {
+            let st = gate.watchdog.record_decision(&req.tool_name, &eval, false);
+            let _ = evt_tx.send(DaemonEvent::PermissionAudited {
+                thread_id: thread_id.to_owned(),
+                tool_name: req.tool_name.clone(),
+                target: req.target.clone(),
+                decision: "DENY (policy)".to_owned(),
+                risk: eval.risk,
+                reason: eval.reason.clone(),
+            });
+            if st.tripped {
+                let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+                    thread_id: thread_id.to_owned(),
+                    status: st,
+                });
+            }
+            emit_permission_state(gate, evt_tx, waker);
+            Err(format!(
+                "PERMISSION DENIED [{}]: {} (tool=`{}`, target=`{}`). Do not retry without changing approach or asking the user to update `~/.sonic/permissions.toml`.",
+                eval.risk.label(),
+                eval.reason,
+                req.tool_name,
+                req.target
+            ))
+        }
+        PermissionAction::AskOnce | PermissionAction::AskAlways | PermissionAction::HardDeny => {
+            let request_id = format!("perm-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+            let (tx, mut rx) = oneshot::channel::<PermissionDecision>();
+            gate.pending_approvals
+                .lock()
+                .await
+                .insert(request_id.clone(), tx);
+
+            let live_req = LivePermissionRequest {
+                request_id: request_id.clone(),
+                thread_id: thread_id.to_owned(),
+                tool_name: req.tool_name.clone(),
+                target: req.target.clone(),
+                evaluation: eval.clone(),
+                snapshot_guaranteed: true,
+                created_at: chrono::Utc::now().format("%H:%M:%S").to_string(),
+            };
+            let _ = evt_tx.send(DaemonEvent::PermissionRequested {
+                thread_id: thread_id.to_owned(),
+                request: Box::new(live_req),
+            });
+            waker();
+
+            let decision = loop {
+                tokio::select! {
+                    res = &mut rx => break res.ok(),
+                    _ = tokio::time::sleep(Duration::from_millis(75)) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            gate.pending_approvals.lock().await.remove(&request_id);
+                            break None;
+                        }
+                    }
+                }
+            };
+            gate.pending_approvals.lock().await.remove(&request_id);
+
+            let Some(decision) = decision else {
+                let st = gate.watchdog.record_decision(&req.tool_name, &eval, false);
+                let _ = evt_tx.send(DaemonEvent::PermissionAudited {
+                    thread_id: thread_id.to_owned(),
+                    tool_name: req.tool_name.clone(),
+                    target: req.target.clone(),
+                    decision: "DENY (cancelled)".to_owned(),
+                    risk: eval.risk,
+                    reason: "Approval cancelled or emergency-stopped by user.".to_owned(),
+                });
+                if st.tripped {
+                    let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+                        thread_id: thread_id.to_owned(),
+                        status: st,
+                    });
+                }
+                emit_permission_state(gate, evt_tx, waker);
+                return Err(format!(
+                    "PERMISSION DENIED (cancelled/stopped) for `{}` ({}).",
+                    req.tool_name, req.target
+                ));
+            };
+
+            if decision.grant == PermissionGrantChoice::Deny {
+                let st = gate.watchdog.record_decision(&req.tool_name, &eval, false);
+                let _ = evt_tx.send(DaemonEvent::PermissionAudited {
+                    thread_id: thread_id.to_owned(),
+                    tool_name: req.tool_name.clone(),
+                    target: req.target.clone(),
+                    decision: "DENY (user)".to_owned(),
+                    risk: eval.risk,
+                    reason: eval.reason.clone(),
+                });
+                if st.tripped {
+                    let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+                        thread_id: thread_id.to_owned(),
+                        status: st,
+                    });
+                }
+                emit_permission_state(gate, evt_tx, waker);
+                return Err(format!(
+                    "PERMISSION DENIED by user [{}] for `{}` (`{}`): {}",
+                    eval.risk.label(),
+                    req.tool_name,
+                    req.target,
+                    eval.reason
+                ));
+            }
+
+            if eval.decision == PermissionAction::HardDeny {
+                let typed = decision.typed_phrase.as_deref().unwrap_or("");
+                if !eval.verify_hard_deny_phrase(typed) {
+                    let st = gate.watchdog.record_decision(&req.tool_name, &eval, false);
+                    let expected = eval
+                        .confirmation_phrase
+                        .as_deref()
+                        .unwrap_or("CONFIRM DESTRUCTIVE ACTION");
+                    let _ = evt_tx.send(DaemonEvent::PermissionAudited {
+                        thread_id: thread_id.to_owned(),
+                        tool_name: req.tool_name.clone(),
+                        target: req.target.clone(),
+                        decision: "DENY (phrase mismatch)".to_owned(),
+                        risk: eval.risk,
+                        reason: format!("Missing exact HardDeny confirmation phrase `{expected}`."),
+                    });
+                    if st.tripped {
+                        let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+                            thread_id: thread_id.to_owned(),
+                            status: st,
+                        });
+                    }
+                    emit_permission_state(gate, evt_tx, waker);
+                    return Err(format!(
+                        "PERMISSION DENIED [HARD DENY]: Exact confirmation phrase `{expected}` was not provided for `{}` (`{}`).",
+                        req.tool_name, req.target
+                    ));
+                }
+            } else {
+                match decision.grant {
+                    PermissionGrantChoice::AllowSession => {
+                        gate.engine.grant_session_rule(PermissionRule::new(
+                            req.tool_name.clone(),
+                            req.target.clone(),
+                            PermissionAction::Allow,
+                            "Granted for current desktop session",
+                        ));
+                    }
+                    PermissionGrantChoice::AlwaysAllow => {
+                        let _ = gate.engine.add_persistent_rule(PermissionRule::new(
+                            req.tool_name.clone(),
+                            req.target.clone(),
+                            PermissionAction::Allow,
+                            "Granted permanently via Sonic Desktop approval card",
+                        ));
+                    }
+                    PermissionGrantChoice::ApproveOnce | PermissionGrantChoice::Deny => {}
+                }
+            }
+
+            let st = gate.watchdog.record_decision(&req.tool_name, &eval, true);
+            let decision_label = match decision.grant {
+                PermissionGrantChoice::ApproveOnce => "ALLOW (once)",
+                PermissionGrantChoice::AllowSession => "ALLOW (session)",
+                PermissionGrantChoice::AlwaysAllow => "ALLOW (always)",
+                PermissionGrantChoice::Deny => "DENY (user)",
+            };
+            let _ = evt_tx.send(DaemonEvent::PermissionAudited {
+                thread_id: thread_id.to_owned(),
+                tool_name: req.tool_name.clone(),
+                target: req.target.clone(),
+                decision: decision_label.to_owned(),
+                risk: eval.risk,
+                reason: eval.reason.clone(),
+            });
+            if st.tripped {
+                let reason = st
+                    .trip_reason
+                    .clone()
+                    .unwrap_or_else(|| "Safety watchdog rate ceiling exceeded.".to_owned());
+                let _ = evt_tx.send(DaemonEvent::SafetyWatchdogTripped {
+                    thread_id: thread_id.to_owned(),
+                    status: st,
+                });
+                emit_permission_state(gate, evt_tx, waker);
+                return Err(format!("SAFETY WATCHDOG TRIPPED: {reason}"));
+            }
+            emit_permission_state(gate, evt_tx, waker);
+            Ok(())
+        }
+    }
+}
+
+/// Locates the local `sonic-convert` executable (`.gguf` -> `.sonic` zero-copy converter).
+#[must_use]
+pub fn locate_sonic_convert_binary(workspace_root: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("SONIC_CONVERT_BIN") {
+        let pb = PathBuf::from(explicit);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        "sonic-convert.exe"
+    } else {
+        "sonic-convert"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    for anc in workspace_root.ancestors().take(6) {
+        for rel in [
+            Path::new("build").join(bin_name),
+            Path::new("build").join("Release").join(bin_name),
+            Path::new("engine").join("build").join(bin_name),
+        ] {
+            let cand = anc.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+async fn run_sonic_convert_cli(
+    input_path: &Path,
+    output_path: &Path,
+    profile: &str,
+    workspace_root: &Path,
+) -> (bool, String) {
+    let Some(bin) = locate_sonic_convert_binary(workspace_root) else {
+        return (
+            false,
+            "sonic-convert binary not found. Build the CUDA engine with `scripts/build-engine.ps1` or run `sonic convert` once built.".to_owned(),
+        );
+    };
+    if !input_path.is_file() {
+        return (
+            false,
+            format!("Input GGUF file not found: {}", input_path.display()),
+        );
+    }
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg(input_path)
+        .arg(output_path)
+        .arg("--profile")
+        .arg(profile)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    match cmd.output().await {
+        Ok(out) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let tail = combined
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("conversion finished")
+                .trim()
+                .to_owned();
+            if out.status.success() {
+                (
+                    true,
+                    format!("Converted to {} ({profile}): {tail}", output_path.display()),
+                )
+            } else {
+                (
+                    false,
+                    format!("sonic-convert failed ({}): {tail}", out.status),
+                )
+            }
+        }
+        Err(err) => (false, format!("Failed to launch sonic-convert: {err}")),
+    }
+}
 
 async fn run_agentic_chat_turn(
     client: &reqwest::Client,
@@ -1653,6 +2389,7 @@ async fn run_agentic_chat_turn(
 ) {
     const MAX_TOOL_STEPS: usize = 12;
     let mut total_tokens: u64 = 0;
+    turn.perm_gate.watchdog.begin_turn();
     let blast_tracker = TurnBlastRadiusTracker::new();
     let snapshot_collector = TurnSnapshotCollector::new();
     let session_todos = Arc::new(std::sync::Mutex::new(turn.initial_todos.clone()));
@@ -1866,7 +2603,8 @@ async fn run_agentic_chat_turn(
                         subagent_depth: turn.subagent_depth,
                     };
 
-                    // Execute all parsed tool calls concurrently via join_all!
+                    // Execute all parsed tool calls concurrently via join_all, each gated through
+                    // the real blocking `tokio::sync::oneshot` PermissionPolicyEngine + Watchdog!
                     let futs = calls.iter().map(|call| {
                         let policy_c = turn.policy.clone();
                         let cwd_c = active_cwd.clone();
@@ -1878,8 +2616,25 @@ async fn run_agentic_chat_turn(
                         let tx_c = evt_tx.clone();
                         let wk_c = waker.clone();
                         let cancel_c = turn.cancel.clone();
+                        let gate_c = turn.perm_gate.clone();
                         let call_c = call.clone();
                         async move {
+                            let t0 = Instant::now();
+                            let perm_req = build_permission_request(&call_c, &cwd_c);
+                            if let Err(denied) = enforce_permission_gate(
+                                &gate_c, &tid_c, &perm_req, &cancel_c, &tx_c, &wk_c,
+                            )
+                            .await
+                            {
+                                return ToolExecutionOutcome {
+                                    tool_name: call_c.name.clone(),
+                                    target: perm_req.target,
+                                    allowed: false,
+                                    exit_ok: false,
+                                    output: denied,
+                                    duration_ms: t0.elapsed().as_millis() as u64,
+                                };
+                            }
                             if call_c.name == "background_run" {
                                 return exec_background_run_tool(
                                     &call_c, &tid_c, &policy_c, &cwd_c, &ctx_c, tx_c, wk_c,
@@ -1892,9 +2647,13 @@ async fn run_agentic_chat_turn(
                                         client: &http_c,
                                         server_url: &server_url_c,
                                         model: &model_c,
+                                        thread_id: &tid_c,
                                         policy: &policy_c,
                                         workspace_root: &cwd_c,
                                         ctx: &ctx_c,
+                                        perm_gate: &gate_c,
+                                        evt_tx: &tx_c,
+                                        waker: &wk_c,
                                         cancel: cancel_c,
                                     },
                                 )
@@ -2128,9 +2887,13 @@ struct SubagentRunParams<'a> {
     client: &'a reqwest::Client,
     server_url: &'a str,
     model: &'a str,
+    thread_id: &'a str,
     policy: &'a ThreadSandboxPolicy,
     workspace_root: &'a Path,
     ctx: &'a ToolExecutionContext,
+    perm_gate: &'a PermissionGateContext,
+    evt_tx: &'a Sender<DaemonEvent>,
+    waker: &'a rune::Waker,
     cancel: Arc<AtomicBool>,
 }
 
@@ -2142,9 +2905,13 @@ async fn exec_spawn_subagent_tool(
         client,
         server_url,
         model,
+        thread_id,
         policy,
         workspace_root,
         ctx,
+        perm_gate,
+        evt_tx,
+        waker,
         cancel,
     } = params;
     let t0 = Instant::now();
@@ -2294,9 +3061,31 @@ async fn exec_spawn_subagent_tool(
         });
         for (idx, sc) in sub_calls.iter().enumerate() {
             tool_steps += 1;
-            let res =
-                execute_sandboxed_tool_with_context(sc, policy, workspace_root, client, &child_ctx)
-                    .await;
+            let sc_req = build_permission_request(sc, workspace_root);
+            let res = match enforce_permission_gate(
+                perm_gate, thread_id, &sc_req, &cancel, evt_tx, waker,
+            )
+            .await
+            {
+                Ok(()) => {
+                    execute_sandboxed_tool_with_context(
+                        sc,
+                        policy,
+                        workspace_root,
+                        client,
+                        &child_ctx,
+                    )
+                    .await
+                }
+                Err(denied) => ToolExecutionOutcome {
+                    tool_name: sc.name.clone(),
+                    target: sc_req.target,
+                    allowed: false,
+                    exit_ok: false,
+                    output: denied,
+                    duration_ms: 0,
+                },
+            };
             sub_messages.push(ChatMessage {
                 role: ChatRole::Tool,
                 content: Some(MessageContent::Text(format!(
@@ -2979,5 +3768,188 @@ mod tests {
         assert_eq!(empty.decode_tok_per_sec, None);
         assert_eq!(empty.vram_used_gib, None);
         assert_eq!(empty.vram_total_gib, None);
+    }
+
+    #[tokio::test]
+    async fn blocking_oneshot_gate_pauses_dangerous_command_until_resolved() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sonic-perm-gate-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let global_toml = tmp.join("global_permissions.toml");
+        let engine = PermissionPolicyEngine::load_from_paths(
+            Some(tmp.clone()),
+            Some(global_toml.clone()),
+            None,
+        )
+        .expect("engine");
+        let gate = PermissionGateContext::new(engine, AgentSafetyWatchdog::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (evt_tx, evt_rx) = mpsc::channel::<DaemonEvent>();
+        let waker: rune::Waker = Arc::new(|| {});
+
+        // 1. Safe read-only command passes immediately without blocking
+        let safe_req =
+            PermissionCheckRequest::shell("run_command", "git status").with_workspace_root(&tmp);
+        assert!(
+            enforce_permission_gate(&gate, "thr-1", &safe_req, &cancel, &evt_tx, &waker)
+                .await
+                .is_ok()
+        );
+
+        async fn wait_for_perm_req(rx: &Receiver<DaemonEvent>) -> LivePermissionRequest {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Ok(ev) = rx.try_recv() {
+                    if let DaemonEvent::PermissionRequested { request, .. } = ev {
+                        return *request;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for DaemonEvent::PermissionRequested"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // 2. Dangerous `rm -rf ./dist` blocks on oneshot until user resolves Deny
+        let risky_req =
+            PermissionCheckRequest::shell("run_command", "rm -rf ./dist").with_workspace_root(&tmp);
+        let gate_bg = gate.clone();
+        let cancel_bg = cancel.clone();
+        let tx_bg = evt_tx.clone();
+        let wk_bg = waker.clone();
+        let handle = tokio::spawn(async move {
+            enforce_permission_gate(&gate_bg, "thr-1", &risky_req, &cancel_bg, &tx_bg, &wk_bg).await
+        });
+
+        let req_ev = wait_for_perm_req(&evt_rx).await;
+        assert!(req_ev.evaluation.risk >= RiskTier::Critical);
+        let req_id = req_ev.request_id;
+        // Still blocked while pending
+        assert!(!handle.is_finished());
+        let sender = gate
+            .pending_approvals
+            .lock()
+            .await
+            .remove(&req_id)
+            .expect("pending waiter");
+        sender
+            .send(PermissionDecision {
+                grant: PermissionGrantChoice::Deny,
+                typed_phrase: None,
+            })
+            .expect("send deny");
+        let outcome = handle.await.expect("join");
+        assert!(outcome.is_err());
+        assert!(outcome.unwrap_err().contains("PERMISSION DENIED"));
+
+        // 3. HardDeny (`rm -rf /`) rejects wrong phrase and allows ONLY exact phrase
+        let hard_req =
+            PermissionCheckRequest::shell("run_command", "rm -rf /").with_workspace_root(&tmp);
+        let gate_hd = gate.clone();
+        let cancel_hd = cancel.clone();
+        let tx_hd = evt_tx.clone();
+        let wk_hd = waker.clone();
+        let hard_handle = tokio::spawn(async move {
+            enforce_permission_gate(&gate_hd, "thr-1", &hard_req, &cancel_hd, &tx_hd, &wk_hd).await
+        });
+        let hd_ev = wait_for_perm_req(&evt_rx).await;
+        assert_eq!(hd_ev.evaluation.decision, PermissionAction::HardDeny);
+        let hd_id = hd_ev.request_id;
+        let expected_phrase = hd_ev
+            .evaluation
+            .confirmation_phrase
+            .expect("confirmation phrase");
+        let sender = gate
+            .pending_approvals
+            .lock()
+            .await
+            .remove(&hd_id)
+            .expect("hard waiter");
+        sender
+            .send(PermissionDecision {
+                grant: PermissionGrantChoice::ApproveOnce,
+                typed_phrase: Some("WRONG PHRASE".to_owned()),
+            })
+            .expect("send wrong phrase");
+        assert!(hard_handle.await.expect("join").is_err());
+
+        // Watchdog should have accumulated risk score from previous Critical/HardDeny blocks;
+        // reset watchdog cleanly to test exact HardDeny confirmation phrase override.
+        gate.watchdog.reset();
+
+        // Now send exact phrase -> succeeds once
+        let hard_req2 =
+            PermissionCheckRequest::shell("run_command", "rm -rf /").with_workspace_root(&tmp);
+        let gate_hd2 = gate.clone();
+        let cancel_hd2 = cancel.clone();
+        let tx_hd2 = evt_tx.clone();
+        let wk_hd2 = waker.clone();
+        let hard_handle2 = tokio::spawn(async move {
+            enforce_permission_gate(
+                &gate_hd2,
+                "thr-1",
+                &hard_req2,
+                &cancel_hd2,
+                &tx_hd2,
+                &wk_hd2,
+            )
+            .await
+        });
+        let hd_id2 = wait_for_perm_req(&evt_rx).await.request_id;
+        let sender = gate
+            .pending_approvals
+            .lock()
+            .await
+            .remove(&hd_id2)
+            .expect("hard waiter 2");
+        sender
+            .send(PermissionDecision {
+                grant: PermissionGrantChoice::ApproveOnce,
+                typed_phrase: Some(expected_phrase),
+            })
+            .expect("send valid phrase");
+        assert!(hard_handle2.await.expect("join").is_ok());
+
+        // 4. AlwaysAllow persists rule to permissions.toml (using a Medium-risk mutating command)
+        let perm_req = PermissionCheckRequest::shell("run_command", "git commit -m release")
+            .with_workspace_root(&tmp);
+        let gate_aa = gate.clone();
+        let cancel_aa = cancel.clone();
+        let tx_aa = evt_tx.clone();
+        let wk_aa = waker.clone();
+        let aa_handle = tokio::spawn(async move {
+            enforce_permission_gate(&gate_aa, "thr-1", &perm_req, &cancel_aa, &tx_aa, &wk_aa).await
+        });
+        let aa_id = wait_for_perm_req(&evt_rx).await.request_id;
+        let sender = gate
+            .pending_approvals
+            .lock()
+            .await
+            .remove(&aa_id)
+            .expect("aa waiter");
+        sender
+            .send(PermissionDecision {
+                grant: PermissionGrantChoice::AlwaysAllow,
+                typed_phrase: None,
+            })
+            .expect("send always allow");
+        assert!(aa_handle.await.expect("join").is_ok());
+        assert!(global_toml.is_file());
+        assert_eq!(gate.engine.list_persistent_rules().len(), 1);
+
+        // Subsequent invocation of the exact same command now passes without prompting!
+        let perm_req_again = PermissionCheckRequest::shell("run_command", "git commit -m release")
+            .with_workspace_root(&tmp);
+        assert!(
+            enforce_permission_gate(&gate, "thr-1", &perm_req_again, &cancel, &evt_tx, &waker)
+                .await
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

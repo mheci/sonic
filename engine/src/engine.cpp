@@ -1,4 +1,5 @@
 #include "sonic/engine.h"
+#include "sonic/sonic_format.h"
 
 #include <algorithm>
 #include <cctype>
@@ -6,11 +7,180 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <unordered_map>
+
+namespace sonic::kernels {
+bool verify_stochastic_spec_gpu(const float* d_logits,
+                                int K,
+                                int vocab_size,
+                                const int32_t* h_draft_toks,
+                                const SamplingParams& params,
+                                const std::vector<int32_t>& recent_tokens,
+                                uint64_t& rng_state,
+                                int& out_n_accepted,
+                                int32_t& out_bonus_tok,
+                                cudaStream_t stream);
+} // namespace sonic::kernels
 
 namespace sonic {
 
+void bind_pending_sonic_file(const InferenceModel* model, const SonicFormatFile* sf);
+bool model_has_sonic_q4_tok_embd(const InferenceModel* model);
+
 namespace {
+
+std::mutex g_engine_sonic_mu;
+std::unordered_map<const SonicEngine*, std::unique_ptr<SonicFormatFile>> g_engine_sonic_files;
+
+double next_u01_cpu(uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// Exact CPU fallback for Leviathan rejection sampling (invoked only if GPU cand buffer > 4096 overflows)
+void verify_stochastic_spec_cpu(const float* d_logits,
+                                int K,
+                                int vocab_size,
+                                const int32_t* draft_toks,
+                                const SamplingParams& params,
+                                const std::vector<int32_t>& recent_tokens,
+                                uint64_t& rng_state,
+                                int& out_n_accepted,
+                                int32_t& out_bonus_tok,
+                                cudaStream_t stream) {
+    const int M = K + 1;
+    std::vector<float> h_logits(static_cast<size_t>(M) * vocab_size);
+    SONIC_CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), d_logits,
+                                     h_logits.size() * sizeof(float),
+                                     cudaMemcpyDeviceToHost, stream));
+    SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::unordered_map<int32_t, int> counts;
+    if (params.has_penalties()) {
+        for (int32_t t : recent_tokens) ++counts[t];
+    }
+
+    const double inv_temp = 1.0 / static_cast<double>(std::max(params.temperature, 1e-5f));
+    std::vector<std::pair<float, int32_t>> items(static_cast<size_t>(vocab_size));
+    std::vector<double> probs;
+
+    out_n_accepted = 0;
+    out_bonus_tok = 0;
+    for (int r = 0; r <= K; ++r) {
+        const float* row = h_logits.data() + static_cast<size_t>(r) * vocab_size;
+        for (int i = 0; i < vocab_size; ++i) {
+            float v = row[i];
+            if (params.has_penalties()) {
+                auto it = counts.find(i);
+                if (it != counts.end() && it->second > 0) {
+                    if (params.repeat_penalty > 1.0f) {
+                        v = (v > 0.0f) ? (v / params.repeat_penalty) : (v * params.repeat_penalty);
+                    }
+                    if (params.frequency_penalty != 0.0f) v -= params.frequency_penalty * static_cast<float>(it->second);
+                    if (params.presence_penalty != 0.0f) v -= params.presence_penalty;
+                }
+            }
+            items[static_cast<size_t>(i)] = {v, i};
+        }
+
+        int n_keep = vocab_size;
+        if (params.top_k > 0 && params.top_k < n_keep) {
+            std::nth_element(items.begin(), items.begin() + params.top_k, items.end(),
+                             [](const auto& a, const auto& b) {
+                                 return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                             });
+            n_keep = params.top_k;
+        }
+        std::sort(items.begin(), items.begin() + n_keep,
+                  [](const auto& a, const auto& b) {
+                      return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                  });
+
+        probs.resize(static_cast<size_t>(n_keep));
+        const double max_v = static_cast<double>(items[0].first);
+        double sum = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            const double e = std::exp((static_cast<double>(items[static_cast<size_t>(i)].first) - max_v) * inv_temp);
+            probs[static_cast<size_t>(i)] = e;
+            sum += e;
+        }
+        if (params.min_p > 0.0f && params.min_p < 1.0f && n_keep > 1) {
+            const double thresh = static_cast<double>(params.min_p) * probs[0];
+            int nk = 1;
+            while (nk < n_keep && probs[static_cast<size_t>(nk)] >= thresh) ++nk;
+            if (nk < n_keep) {
+                n_keep = nk;
+                sum = 0.0;
+                for (int i = 0; i < n_keep; ++i) sum += probs[static_cast<size_t>(i)];
+            }
+        }
+        if (params.top_p > 0.0f && params.top_p < 1.0f && n_keep > 1 && sum > 0.0) {
+            double cum = 0.0;
+            int nk = n_keep;
+            for (int i = 0; i < n_keep; ++i) {
+                cum += probs[static_cast<size_t>(i)] / sum;
+                if (cum >= static_cast<double>(params.top_p)) { nk = i + 1; break; }
+            }
+            if (nk < n_keep) {
+                n_keep = nk;
+                sum = 0.0;
+                for (int i = 0; i < n_keep; ++i) sum += probs[static_cast<size_t>(i)];
+            }
+        }
+
+        if (r < K) {
+            const int32_t dtok = draft_toks[r];
+            int d_pos = -1;
+            for (int i = 0; i < n_keep; ++i) {
+                if (items[static_cast<size_t>(i)].second == dtok) { d_pos = i; break; }
+            }
+            const double p_draft = (d_pos >= 0 && sum > 0.0) ? (probs[static_cast<size_t>(d_pos)] / sum) : 0.0;
+            const double u_acc = next_u01_cpu(rng_state);
+            if (u_acc < p_draft) {
+                ++out_n_accepted;
+                if (params.has_penalties()) ++counts[dtok];
+                continue;
+            }
+            if (d_pos >= 0) {
+                sum -= probs[static_cast<size_t>(d_pos)];
+                probs[static_cast<size_t>(d_pos)] = 0.0;
+            }
+            int32_t bonus = items[0].second;
+            if (sum > 0.0) {
+                const double target = next_u01_cpu(rng_state) * sum;
+                double acc = 0.0;
+                bonus = items[static_cast<size_t>(n_keep - 1)].second;
+                for (int i = 0; i < n_keep; ++i) {
+                    if (probs[static_cast<size_t>(i)] <= 0.0) continue;
+                    acc += probs[static_cast<size_t>(i)];
+                    if (acc >= target) { bonus = items[static_cast<size_t>(i)].second; break; }
+                }
+            } else if (n_keep > 1 && d_pos == 0) {
+                bonus = items[1].second;
+            }
+            out_bonus_tok = bonus;
+            return;
+        } else {
+            int32_t bonus = items[0].second;
+            if (sum > 0.0) {
+                const double target = next_u01_cpu(rng_state) * sum;
+                double acc = 0.0;
+                bonus = items[static_cast<size_t>(n_keep - 1)].second;
+                for (int i = 0; i < n_keep; ++i) {
+                    acc += probs[static_cast<size_t>(i)];
+                    if (acc >= target) { bonus = items[static_cast<size_t>(i)].second; break; }
+                }
+            }
+            out_bonus_tok = bonus;
+            return;
+        }
+    }
+}
 
 uint64_t now_us() {
     return static_cast<uint64_t>(
@@ -330,6 +500,10 @@ void SonicEngine::unload() {
     mem_.shutdown();
     gguf_.close();
     safetensors_.close();
+    {
+        std::lock_guard<std::mutex> slk(g_engine_sonic_mu);
+        g_engine_sonic_files.erase(this);
+    }
     d_sample_scratch_.free();
     d_mm_mixed_.free();
     compute_stream_.destroy();
@@ -349,6 +523,7 @@ Status SonicEngine::load(const LoadOptions& opts) {
     }
 
     const bool is_gguf = fs::is_regular_file(mp, ec) && mp.extension() == ".gguf";
+    const bool is_sonic = fs::is_regular_file(mp, ec) && mp.extension() == ".sonic";
 
     // Auto-discover sibling mmproj and/or mtp GGUFs when requested (unless explicitly disabled with "NONE")
     const bool suppress_mm = (opts_.mmproj_path == "NONE");
@@ -396,7 +571,29 @@ Status SonicEngine::load(const LoadOptions& opts) {
     Status st = mem_.init(opts_.tier_mode, vram_budget, opts_.ram_cache_bytes);
     if (!st) return st;
 
-    if (is_gguf) {
+    if (is_sonic) {
+        auto sf = std::make_unique<SonicFormatFile>();
+        st = sf->open(opts_.model_path, true);
+        if (!st) return st;
+
+        st = sf->load_tokenizer(tokenizer_);
+        if (!st) return st;
+
+        ModelConfig cfg = sf->model_config();
+        model_ = create_model_for_arch(cfg.arch);
+        model_->set_lm_head_q4(opts_.lm_head_q4);
+        bind_pending_sonic_file(model_.get(), sf.get());
+        st = model_->load_gguf(gguf_, mem_);
+        bind_pending_sonic_file(model_.get(), nullptr);
+        if (!st) {
+            model_.reset();
+            return st;
+        }
+        {
+            std::lock_guard<std::mutex> slk(g_engine_sonic_mu);
+            g_engine_sonic_files[this] = std::move(sf);
+        }
+    } else if (is_gguf) {
         st = gguf_.open(opts_.model_path);
         if (!st) return st;
 
@@ -668,10 +865,15 @@ Status SonicEngine::generate(const GenerateRequest& req,
     last_pp_tps_.store(out.prefill_tok_per_sec, std::memory_order_relaxed);
 
     const int vocab_size = model_->config().n_vocab;
-    const bool use_mtp = req.use_mtp && mtp_.is_loaded() && model_->config().arch == ModelArch::GEMMA4;
+    // MTP natively supports both RepackedQ6K and SONIC_Q4_G32 tied embeddings via get_rows_sonic_q4_g32!
+    const bool mtp_kv_ok = !is_kv_k8v4(kv_.dtype());
+    const bool use_mtp = req.use_mtp && mtp_.is_loaded() && mtp_kv_ok && model_->config().arch == ModelArch::GEMMA4;
     const bool use_hybrid = req.use_spec_hybrid && model_->config().arch == ModelArch::GEMMA4;
     const bool greedy_mode = req.sampling.is_pure_greedy();
     const bool use_tree = req.use_spec_tree && use_mtp && greedy_mode;
+    uint64_t spec_rng_state = (req.sampling.seed != 0)
+                                  ? static_cast<uint64_t>(req.sampling.seed) ^ 0x9E3779B97F4A7C15ULL
+                                  : (now_us() ^ 0xD1B54A32D192ED03ULL);
     if (use_mtp || use_hybrid) mtp_.reset_stats();
     if (use_mtp) mtp_.prepare_for_prompt(prompt_tokens, compute_stream_.get());
 
@@ -1355,6 +1557,13 @@ Status SonicEngine::generate(const GenerateRequest& req,
                     }
                     kernels::compact_kv_slots_gpu(kv_, dst_slots, src_slots,
                                                   n_accepted, compute_stream_.get());
+                    // Refresh global sparse bboxes on the compacted tail range
+                    const auto& mcfg = model_->config();
+                    for (int il = 0; il < mcfg.n_layers; ++il) {
+                        if (!mcfg.is_swa[il] && kv_.layer_owns_kv(il) && kv_.layer_has_sparse_index(il)) {
+                            kv_.update_sparse_bboxes(il, cur_pos + 1, n_accepted, compute_stream_.get());
+                        }
+                    }
                 }
                 cur_pos += (n_accepted + 1);
                 kv_.truncate(cur_pos, compute_stream_.get());
@@ -1370,13 +1579,17 @@ Status SonicEngine::generate(const GenerateRequest& req,
             }
         }
 
-        // Path C: Linear Deep MTP Speculation (K = req.mtp_draft_tokens, L2-pinned FP8 4L + Q4_G32 LM Head!)
+        // Path C: Linear Deep MTP Speculation (Greedy OR Exact Stochastic Leviathan Rejection Sampling!)
+        const int stoch_k = (!greedy_mode && req.use_spec_tree && req.mtp_draft_tokens <= 4)
+                                ? 8
+                                : std::clamp(req.mtp_draft_tokens, 1, 12);
+        const int active_k = greedy_mode ? req.mtp_draft_tokens : stoch_k;
         if (use_mtp && fwd.d_h_nextn != nullptr &&
-            cur_pos + req.mtp_draft_tokens + 2 < kv_.config().max_context &&
+            cur_pos + active_k + 2 < kv_.config().max_context &&
             static_cast<int>(out.generated_tokens.size()) + 1 < req.max_tokens) {
 
-            // Step A: Always draft fixed K = req.mtp_draft_tokens so draft & verify CUDA Graphs never recapture!
-            const int K = req.mtp_draft_tokens;
+            // Step A: Always draft fixed K so draft & verify CUDA Graphs never recapture!
+            const int K = active_k;
             std::vector<int32_t> draft_toks;
             Status dst = mtp_.draft_tokens(model_->token_embd_tensor(), next_tok,
                                            fwd.d_h_nextn, kv_, cur_pos, K,
@@ -1403,7 +1616,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
             verify_batch.push_back(next_tok);
             verify_batch.insert(verify_batch.end(), draft_toks.begin(), draft_toks.end());
 
-            const bool greedy_verify = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
+            const bool greedy_verify = req.sampling.is_pure_greedy();
             ForwardRequest vreq;
             vreq.tokens = verify_batch.data();
             vreq.n_tokens = static_cast<int>(verify_batch.size());
@@ -1413,11 +1626,11 @@ Status SonicEngine::generate(const GenerateRequest& req,
             st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
             if (!st) break;
 
-            // Step C: Verify each draft token against target logits (fused zero-logits argmax when greedy!)
+            // Step C: Verify draft tokens (fused zero-logits argmax when greedy; exact Leviathan rejection sampling when stochastic!)
             int n_accepted = 0;
             int32_t bonus_tok = 0;
-            std::vector<int32_t> target_preds(verify_batch.size(), 0);
             if (greedy_verify) {
+                std::vector<int32_t> target_preds(verify_batch.size(), 0);
                 if (fwd.d_greedy_ids) {
                     SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), fwd.d_greedy_ids,
                                                      verify_batch.size() * sizeof(int32_t),
@@ -1432,31 +1645,61 @@ Status SonicEngine::generate(const GenerateRequest& req,
                                                      cudaMemcpyDeviceToHost, compute_stream_.get()));
                 }
                 SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
-            }
-            for (int j = 0; j < static_cast<int>(draft_toks.size()); ++j) {
-                int32_t target_tok = greedy_verify
-                    ? target_preds[j]
-                    : kernels::sample_token_gpu(
-                          fwd.d_logits + static_cast<size_t>(j) * vocab_size,
-                          vocab_size, req.sampling, recent,
-                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
-                if (target_tok == draft_toks[j]) {
-                    ++n_accepted;
-                    keep_going = emit_token(target_tok);
-                    if (!keep_going) break;
-                } else {
-                    bonus_tok = target_tok;
-                    break;
+                for (int j = 0; j < static_cast<int>(draft_toks.size()); ++j) {
+                    if (target_preds[static_cast<size_t>(j)] == draft_toks[static_cast<size_t>(j)]) {
+                        ++n_accepted;
+                        keep_going = emit_token(draft_toks[static_cast<size_t>(j)]);
+                        if (!keep_going) break;
+                    } else {
+                        bonus_tok = target_preds[static_cast<size_t>(j)];
+                        break;
+                    }
                 }
-            }
-            if (keep_going && n_accepted == static_cast<int>(draft_toks.size())) {
-                // All K drafts accepted! Take bonus token from position K
-                bonus_tok = greedy_verify
-                    ? target_preds[draft_toks.size()]
-                    : kernels::sample_token_gpu(
-                          fwd.d_logits + static_cast<size_t>(draft_toks.size()) * vocab_size,
-                          vocab_size, req.sampling, recent,
-                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                if (keep_going && n_accepted == static_cast<int>(draft_toks.size())) {
+                    bonus_tok = target_preds[draft_toks.size()];
+                }
+            } else if (req.sampling.temperature > 1e-5f) {
+                // Exact GPU-native Leviathan Rejection Sampling + Residual Resampling (0% distribution drift!)
+                int gpu_acc = 0;
+                int32_t gpu_bonus = 0;
+                const bool gpu_ok = kernels::verify_stochastic_spec_gpu(
+                    fwd.d_logits, static_cast<int>(draft_toks.size()), vocab_size,
+                    draft_toks.data(), req.sampling, recent, spec_rng_state,
+                    gpu_acc, gpu_bonus, compute_stream_.get());
+                if (!gpu_ok) {
+                    verify_stochastic_spec_cpu(
+                        fwd.d_logits, static_cast<int>(draft_toks.size()), vocab_size,
+                        draft_toks.data(), req.sampling, recent, spec_rng_state,
+                        gpu_acc, gpu_bonus, compute_stream_.get());
+                }
+                for (int j = 0; j < gpu_acc; ++j) {
+                    ++n_accepted;
+                    keep_going = emit_token(draft_toks[static_cast<size_t>(j)]);
+                    if (!keep_going) break;
+                }
+                bonus_tok = gpu_bonus;
+            } else {
+                // Temperature == 0 with penalties: sequential exact GPU sampler
+                for (int j = 0; j < static_cast<int>(draft_toks.size()); ++j) {
+                    int32_t target_tok = kernels::sample_token_gpu(
+                        fwd.d_logits + static_cast<size_t>(j) * vocab_size,
+                        vocab_size, req.sampling, recent,
+                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                    if (target_tok == draft_toks[static_cast<size_t>(j)]) {
+                        ++n_accepted;
+                        keep_going = emit_token(target_tok);
+                        if (!keep_going) break;
+                    } else {
+                        bonus_tok = target_tok;
+                        break;
+                    }
+                }
+                if (keep_going && n_accepted == static_cast<int>(draft_toks.size())) {
+                    bonus_tok = kernels::sample_token_gpu(
+                        fwd.d_logits + static_cast<size_t>(draft_toks.size()) * vocab_size,
+                        vocab_size, req.sampling, recent,
+                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                }
             }
 
             mtp_.record_verification(static_cast<int>(draft_toks.size()), n_accepted);

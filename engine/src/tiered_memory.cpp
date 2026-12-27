@@ -689,8 +689,14 @@ Status TieredMemoryManager::init(MemoryTierMode mode,
         scratch_resident_[i] = nullptr;
     }
     upload_slot_ = 0;
+    row_stage_slot_ = 0;
     row_ring_slot_ = 0;
-    row_staging_.allocate(8ULL * 1024 * 1024); // 8 MiB aligned staging for PLE/embedding row gathers
+    for (int i = 0; i < STAGING_SLOTS; ++i) {
+        row_staging_done_[i].create(cudaEventDisableTiming);
+        row_staging_pending_[i] = false;
+        row_staging_[i].allocate(8ULL * 1024 * 1024); // 8 MiB aligned double-buffered staging for PLE/embedding gathers
+    }
+    row_nvme_ring_.allocate(2ULL * 1024 * 1024);
 
     return Status::Ok();
 }
@@ -733,11 +739,20 @@ void TieredMemoryManager::shutdown() {
         upload_cursor_[i] = 0;
         scratch_resident_[i] = nullptr;
     }
-    row_staging_.free();
+    for (int i = 0; i < STAGING_SLOTS; ++i) {
+        if (row_staging_pending_[i]) {
+            row_staging_done_[i].synchronize();
+            row_staging_pending_[i] = false;
+        }
+        row_staging_[i].free();
+        row_staging_done_[i].destroy();
+    }
+    row_nvme_ring_.free();
     dma_stream_.destroy();
     vram_used_ = 0;
     ram_used_ = 0;
     upload_slot_ = 0;
+    row_stage_slot_ = 0;
     row_ring_slot_ = 0;
 }
 
@@ -1047,15 +1062,23 @@ Status TieredMemoryManager::gather_raw_rows_to_gpu(ManagedTensor* t,
                 cudaMemcpyHostToDevice, stream));
             return Status::Ok();
         }
-        if (row_staging_.size() < align_up_4k(total_bytes + 8192)) {
-            row_staging_.allocate(align_up_4k(total_bytes + 8192));
+        const int s = row_stage_slot_;
+        row_stage_slot_ = (row_stage_slot_ + 1) % STAGING_SLOTS;
+        if (row_staging_pending_[s]) {
+            row_staging_done_[s].synchronize();
+            row_staging_pending_[s] = false;
         }
-        uint8_t* stage = row_staging_.as<uint8_t>();
+        if (row_staging_[s].size() < align_up_4k(total_bytes + 8192)) {
+            row_staging_[s].allocate(align_up_4k(total_bytes + 8192));
+        }
+        uint8_t* stage = row_staging_[s].as<uint8_t>();
         for (int i = 0; i < n_rows; ++i) {
             const uint64_t r = static_cast<uint64_t>(host_row_ids[i]);
             std::memcpy(stage + i * row_bytes, base + r * row_bytes, row_bytes);
         }
         SONIC_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, stage, total_bytes, cudaMemcpyHostToDevice, stream));
+        row_staging_done_[s].record(stream);
+        row_staging_pending_[s] = true;
         return Status::Ok();
     }
 
@@ -1096,12 +1119,13 @@ Status TieredMemoryManager::gather_raw_rows_to_gpu(ManagedTensor* t,
         const size_t need_slot = align_up_4k(row_bytes + 4096);
         constexpr int RING_SLOTS = 8;
         const size_t ring_stride = std::max<size_t>(65536, need_slot);
-        if (row_staging_.size() < ring_stride * RING_SLOTS) {
-            row_staging_.allocate(ring_stride * RING_SLOTS);
+        if (row_nvme_ring_.size() < ring_stride * RING_SLOTS) {
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            row_nvme_ring_.allocate(ring_stride * RING_SLOTS);
         }
         const int rslot = row_ring_slot_;
         row_ring_slot_ = (row_ring_slot_ + 1) % RING_SLOTS;
-        uint8_t* aligned_slot = row_staging_.as<uint8_t>() + static_cast<size_t>(rslot) * ring_stride;
+        uint8_t* aligned_slot = row_nvme_ring_.as<uint8_t>() + static_cast<size_t>(rslot) * ring_stride;
 
         const uint8_t* slice_ptr = nullptr;
         if (t->file_id < files_.size()) {
@@ -1124,12 +1148,19 @@ Status TieredMemoryManager::gather_raw_rows_to_gpu(ManagedTensor* t,
     }
 
     // Fast Path B: Multi-token prefill / verify batch (n_rows > 1)
-    // Zero-alloc fast path when all rows hit the L2 LRU cache; lazily deduplicate unique misses!
-    const size_t stage_bytes = align_up_4k(total_bytes + 4096);
-    if (row_staging_.size() < stage_bytes) {
-        row_staging_.allocate(stage_bytes);
+    // Event-synchronized double-buffered pinned staging (zero host-overwrite race across back-to-back chunks!)
+    const int s = row_stage_slot_;
+    row_stage_slot_ = (row_stage_slot_ + 1) % STAGING_SLOTS;
+    if (row_staging_pending_[s]) {
+        row_staging_done_[s].synchronize();
+        row_staging_pending_[s] = false;
     }
-    uint8_t* stage = row_staging_.as<uint8_t>();
+
+    const size_t stage_bytes = align_up_4k(total_bytes + 4096);
+    if (row_staging_[s].size() < stage_bytes) {
+        row_staging_[s].allocate(stage_bytes);
+    }
+    uint8_t* stage = row_staging_[s].as<uint8_t>();
 
     int first_miss = -1;
     if (cache) {
@@ -1144,6 +1175,8 @@ Status TieredMemoryManager::gather_raw_rows_to_gpu(ManagedTensor* t,
         if (first_miss < 0) {
             // 100% cache hit across the entire batch — zero allocations, zero NVMe IOs!
             SONIC_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, stage, total_bytes, cudaMemcpyHostToDevice, stream));
+            row_staging_done_[s].record(stream);
+            row_staging_pending_[s] = true;
             return Status::Ok();
         }
     } else {
@@ -1151,15 +1184,15 @@ Status TieredMemoryManager::gather_raw_rows_to_gpu(ManagedTensor* t,
     }
 
     const size_t need_staging = stage_bytes + align_up_4k(total_bytes + 4096);
-    if (row_staging_.size() < need_staging) {
-        // Preserve already-copied prefix [0, first_miss) if row_staging_ reallocates
+    if (row_staging_[s].size() < need_staging) {
+        // Preserve already-copied prefix [0, first_miss) if row_staging_[s] reallocates
         std::vector<uint8_t> saved;
         if (first_miss > 0) {
             saved.resize(static_cast<size_t>(first_miss) * row_bytes);
             std::memcpy(saved.data(), stage, saved.size());
         }
-        row_staging_.allocate(need_staging);
-        stage = row_staging_.as<uint8_t>();
+        row_staging_[s].allocate(need_staging);
+        stage = row_staging_[s].as<uint8_t>();
         if (!saved.empty()) {
             std::memcpy(stage, saved.data(), saved.size());
         }
@@ -1225,6 +1258,8 @@ Status TieredMemoryManager::gather_raw_rows_to_gpu(ManagedTensor* t,
     }
 
     SONIC_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, stage, total_bytes, cudaMemcpyHostToDevice, stream));
+    row_staging_done_[s].record(stream);
+    row_staging_pending_[s] = true;
     return Status::Ok();
 }
 

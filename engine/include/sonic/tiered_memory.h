@@ -26,9 +26,10 @@ struct ManagedTensor {
     uint32_t file_id = 0;
 
     // Valid when tier == VRAM
-    void*  gpu_ptr = nullptr;
-    bool   repacked = false;     // true when converted at load time to GPU-native SuperTileQ4K / SuperTileQ6K!
-    float* d_fp8_scale = nullptr; // Precomputed device scalar max(|W|)/448.0f for sm_89 FP8 TC prefill!
+    void*   gpu_ptr = nullptr;
+    bool    repacked = false;     // true when converted at load time to GPU-native SuperTileQ4K / SuperTileQ6K!
+    uint8_t sonic_weight_fmt = 0; // SonicWeightFormat tag when loaded from a .sonic (SNCM v1) container
+    float*  d_fp8_scale = nullptr; // Precomputed device scalar max(|W|)/448.0f for sm_89 FP8 TC prefill!
 
     // Valid when tier == PINNED_RAM
     void* ram_ptr = nullptr;
@@ -180,9 +181,14 @@ private:
     ManagedTensor* scratch_resident_[STAGING_SLOTS] = {nullptr, nullptr};
     int next_slot_ = 0;
 
-    // Small pinned buffer for row gathers (with ring cursor for zero-copy single-row NVMe reads)
-    PinnedBuffer row_staging_;
-    int row_ring_slot_ = 0;
+    // Event-synchronized double-buffered pinned staging for multi-row gathers
+    // (plus dedicated ring buffer for zero-copy single-row NVMe reads).
+    PinnedBuffer row_staging_[STAGING_SLOTS];
+    CudaEvent    row_staging_done_[STAGING_SLOTS];
+    bool         row_staging_pending_[STAGING_SLOTS] = {false, false};
+    int          row_stage_slot_ = 0;
+    PinnedBuffer row_nvme_ring_;
+    int          row_ring_slot_ = 0;
 
     // O(1) pinned-RAM hot-token LRU cache for sparse NVMe lookup tables in GPU_RAM_NVME mode
     struct RowLruCache;

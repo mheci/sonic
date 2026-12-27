@@ -9,6 +9,7 @@ pub mod fs_ops;
 pub mod guardrails;
 pub mod os_isolation;
 pub mod overlay;
+pub mod permission_engine;
 pub mod policy;
 pub mod profiles;
 pub mod vault;
@@ -39,6 +40,7 @@ pub use os_isolation::{
 pub use overlay::{
     OverlayChangeKind, OverlayDiffReport, OverlayFileChange, OverlayPromoteReport, OverlayWorkspace,
 };
+pub use permission_engine::*;
 pub use policy::{
     ApprovalCallback, ApprovalDecision, ApprovalMode, ApprovalRequest, NetworkPolicy,
     PolicyDecision, ResourceLimits, RuleSet, SandboxPolicy,
