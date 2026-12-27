@@ -1904,4 +1904,66 @@ mod tests {
         assert!(rt.find("cfg-system-prompt-save").is_some());
         assert!(rt.find("cfg-system-prompt-reset").is_some());
     }
+
+    #[test]
+    fn attaching_image_or_file_and_pressing_enter_sends_and_clears_pills() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sonic_ui_attach_send_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let img = tmp.join("screenshot.png");
+        let code = tmp.join("snippet.txt");
+        std::fs::write(&img, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).expect("write png");
+        std::fs::write(&code, "hello from attached file\n").expect("write txt");
+
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        app.attach_local_file(&img);
+        app.attach_local_file(&code);
+        assert_eq!(app.context_pills.len(), 2);
+
+        // Press Enter with empty text -> still sends with attachment chips and clears pills!
+        app.submit_composer();
+        assert!(
+            app.context_pills.is_empty(),
+            "sent attachment pills must clear from composer after submit"
+        );
+        let thr = app.inbox.selected().expect("new session created");
+        let user_entry = thr
+            .timeline
+            .iter()
+            .find(|e| matches!(e.kind, crate::inbox::TimelineEntryKind::UserPrompt))
+            .expect("UserPrompt recorded");
+        assert_eq!(user_entry.attachments.len(), 2);
+        assert_eq!(
+            user_entry.attachments[0].kind,
+            crate::inbox::AttachmentKind::Image
+        );
+        assert_eq!(user_entry.attachments[0].image_paths.len(), 1);
+        assert_eq!(
+            user_entry.attachments[1].kind,
+            crate::inbox::AttachmentKind::TextFile
+        );
+        assert!(
+            user_entry.attachments[1]
+                .text_content
+                .as_deref()
+                .unwrap_or("")
+                .contains("hello from attached file")
+        );
+
+        // Render and verify attachment chips appear in the UserPrompt bubble
+        let uid = user_entry.id.clone();
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.presented(&format!("u-att-{uid}-0")).is_some());
+        assert!(rt.presented(&format!("u-att-{uid}-1")).is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

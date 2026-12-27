@@ -39,11 +39,15 @@ pub struct ImageUrl {
     pub detail: Option<String>,
 }
 
-/// Audio input payload (WAV / base64 PCM).
+/// Audio input payload (WAV / base64 PCM or local file path for `sonic-server`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputAudio {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Multimodal content part in an OpenAI chat message.
@@ -99,6 +103,30 @@ impl ContentPart {
             input_audio: InputAudio {
                 data: encoded,
                 format: "wav".to_owned(),
+                path: None,
+            },
+        }
+    }
+
+    /// Creates a local-path `ImageUrl` content part understood directly by `sonic-server`.
+    #[must_use]
+    pub fn from_local_image_path(path: impl Into<String>) -> Self {
+        Self::ImageUrl {
+            image_url: ImageUrl {
+                url: path.into(),
+                detail: Some("high".to_owned()),
+            },
+        }
+    }
+
+    /// Creates a local-path `InputAudio` content part understood directly by `sonic-server`.
+    #[must_use]
+    pub fn from_local_audio_path(path: impl Into<String>) -> Self {
+        Self::InputAudio {
+            input_audio: InputAudio {
+                data: String::new(),
+                format: "wav".to_owned(),
+                path: Some(path.into()),
             },
         }
     }

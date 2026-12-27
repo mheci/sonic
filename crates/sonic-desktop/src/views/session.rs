@@ -664,6 +664,28 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         let mut ctx_row = row().w_full().gap(5.0).flex_wrap().center_y();
         for pill in &s.context_pills {
             let p_rm = pill.clone();
+            let (badge_txt, badge_tone, short_label) =
+                if let Some(sid) = pill.strip_prefix("@session:") {
+                    ("SES", Tone::Info, format!("session:{sid}"))
+                } else {
+                    let raw = pill.trim_start_matches('@').trim();
+                    let path = std::path::Path::new(raw);
+                    let kind = crate::inbox::AttachmentKind::classify_path(path);
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(raw)
+                        .to_owned();
+                    let tone = match kind {
+                        crate::inbox::AttachmentKind::Image => Tone::Accent,
+                        crate::inbox::AttachmentKind::Video => Tone::Info,
+                        crate::inbox::AttachmentKind::Audio => Tone::Warning,
+                        crate::inbox::AttachmentKind::TextFile => Tone::Success,
+                        crate::inbox::AttachmentKind::BinaryFile => Tone::Neutral,
+                    };
+                    (kind.badge_label(), tone, fname)
+                };
             ctx_row = ctx_row.child(
                 row()
                     .key(format!("ctx-pill-{pill}"))
@@ -672,16 +694,16 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .px(7.0)
-                    .py(3.0)
-                    .gap(5.0)
-                    .radius(6.0)
+                    .py(3.5)
+                    .gap(5.5)
+                    .radius(7.0)
                     .fill(t.panel_subtle)
-                    .border(t.hairline_width, t.border_subtle)
+                    .border(t.hairline_width, t.border_strong)
                     .hover(t.hover)
                     .center_y()
                     .on_press(move |app: &mut SonicLinuxApp| app.remove_context_pill(&p_rm))
-                    .child(svg_icon(&icons::CODE, 11.0, t.accent))
-                    .child(text(pill.clone()).font(t.mono_xs()).color(t.text))
+                    .child(micro_badge(t, badge_txt, badge_tone))
+                    .child(text(short_label).font(t.mono_xs()).color(t.text).nowrap())
                     .child(svg_icon(&icons::CLOSE, 10.0, t.text_faint)),
             );
         }
@@ -1412,34 +1434,75 @@ fn render_timeline_entry(
     let eid = entry.id.clone();
 
     match &entry.kind {
-        // Right-aligned sleek user message bubble with Copy / Edit / Fork controls
+        // Right-aligned sleek user message bubble with attachment chips + Copy / Edit / Fork controls
         TimelineEntryKind::UserPrompt => {
             let copy_body = entry.body.clone();
             let eid_edit = eid.clone();
             let eid_fork = eid.clone();
+            let mut bubble = col()
+                .max_w(600.0)
+                .px(16.0)
+                .py(11.0)
+                .gap(8.0)
+                .radius(14.0)
+                .continuous_corners()
+                .fill(t.composer_bg)
+                .border(t.hairline_width, t.border_strong);
+
+            if !entry.attachments.is_empty() {
+                let mut att_row = row().w_full().gap(6.0).flex_wrap().center_y();
+                for (aidx, att) in entry.attachments.iter().enumerate() {
+                    let tone = match att.kind {
+                        crate::inbox::AttachmentKind::Image => Tone::Accent,
+                        crate::inbox::AttachmentKind::Video => Tone::Info,
+                        crate::inbox::AttachmentKind::Audio => Tone::Warning,
+                        crate::inbox::AttachmentKind::TextFile => Tone::Success,
+                        crate::inbox::AttachmentKind::BinaryFile => Tone::Neutral,
+                    };
+                    let mut chip = row()
+                        .key(format!("u-att-{eid}-{aidx}"))
+                        .px(7.0)
+                        .py(3.5)
+                        .gap(5.0)
+                        .radius(7.0)
+                        .fill(t.panel_subtle)
+                        .border(t.hairline_width, t.border_strong)
+                        .center_y()
+                        .child(micro_badge(t, att.kind.badge_label(), tone))
+                        .child(
+                            text(att.display_name.clone())
+                                .font(t.mono_xs_bold())
+                                .color(t.text)
+                                .nowrap(),
+                        );
+                    if let Some(ref detail) = att.detail {
+                        chip = chip.child(
+                            text(detail.clone())
+                                .font(t.text_2xs())
+                                .color(t.text_faint)
+                                .nowrap(),
+                        );
+                    }
+                    att_row = att_row.child(chip);
+                }
+                bubble = bubble.child(att_row);
+            }
+
+            if !entry.body.is_empty() {
+                bubble = bubble.child(
+                    text(entry.body.clone())
+                        .font(t.text_body())
+                        .color(t.text)
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+
             col()
                 .key(format!("tl-user-{eid}"))
                 .w_full()
                 .gap(4.0)
-                .child(
-                    row().w_full().justify_end().child(
-                        col()
-                            .max_w(540.0)
-                            .px(16.0)
-                            .py(11.0)
-                            .radius(14.0)
-                            .continuous_corners()
-                            .fill(t.composer_bg)
-                            .border(t.hairline_width, t.border_strong)
-                            .child(
-                                text(entry.body.clone())
-                                    .font(t.text_body())
-                                    .color(t.text)
-                                    .selectable(true)
-                                    .wrap(),
-                            ),
-                    ),
-                )
+                .child(row().w_full().justify_end().child(bubble))
                 .child(
                     row()
                         .w_full()

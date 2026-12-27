@@ -597,6 +597,65 @@ pub enum TimelineEntryKind {
     },
 }
 
+/// Kind of file/media attached to a user prompt turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AttachmentKind {
+    Image,
+    Video,
+    Audio,
+    TextFile,
+    BinaryFile,
+}
+
+impl AttachmentKind {
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Image => "IMG",
+            Self::Video => "VID",
+            Self::Audio => "AUD",
+            Self::TextFile => "FILE",
+            Self::BinaryFile => "BIN",
+        }
+    }
+
+    #[must_use]
+    pub fn classify_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "ppm" | "heic"
+            | "heif" | "avif" => Self::Image,
+            "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "wmv" | "flv" | "ts" => Self::Video,
+            "wav" | "mp3" | "m4a" | "ogg" | "flac" | "aac" | "opus" | "wma" => Self::Audio,
+            "pdf" | "zip" | "tar" | "gz" | "7z" | "rar" | "exe" | "dll" | "so" | "dylib"
+            | "gguf" | "safetensors" | "bin" | "wasm" => Self::BinaryFile,
+            _ => Self::TextFile,
+        }
+    }
+}
+
+/// Persisted file/media attachment delivered with a `UserPrompt` turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAttachment {
+    pub kind: AttachmentKind,
+    pub display_name: String,
+    pub path: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub text_content: Option<String>,
+    #[serde(default)]
+    pub image_paths: Vec<String>,
+    #[serde(default)]
+    pub audio_paths: Vec<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// Single entry in the center chronological session timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineEntry {
@@ -605,6 +664,8 @@ pub struct TimelineEntry {
     pub kind: TimelineEntryKind,
     pub body: String,
     pub collapsed: bool,
+    #[serde(default)]
+    pub attachments: Vec<TurnAttachment>,
 }
 
 fn default_context_window_k() -> u32 {
@@ -878,6 +939,7 @@ impl InboxState {
                         kind: TimelineEntryKind::UserPrompt,
                         body: "Unify Sonic onto a single native GPU-rendered Rune desktop app replicating opencode-desktop's exact look and feel with T3 Code's Inbox Sidebar V2 integration. Keep everything local-only.".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                     TimelineEntry {
                         id: "tl-2".to_owned(),
@@ -888,6 +950,7 @@ impl InboxState {
                         },
                         body: "Canvas #0E0E10, sidebar #131316, cards #18181C, 1px #26262C hairlines, restrained #00D4FF Sonic focus cyan. Enforce loopback-only endpoints (127.0.0.1:11436 / 11435).".to_owned(),
                         collapsed: true,
+                        attachments: Vec::new(),
                     },
                     TimelineEntry {
                         id: "tl-3".to_owned(),
@@ -900,6 +963,7 @@ impl InboxState {
                         },
                         body: "sandbox=Standard (AppContainer/bwrap) -> 0 warnings, all layout + inbox + audit tests passed".to_owned(),
                         collapsed: true,
+                        attachments: Vec::new(),
                     },
                     TimelineEntry {
                         id: "tl-4".to_owned(),
@@ -911,6 +975,7 @@ impl InboxState {
                         },
                         body: "crates/sonic-desktop/src/{theme,inbox,harness,daemon_client,state,lib,main}.rs + views/*".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                     TimelineEntry {
                         id: "tl-5".to_owned(),
@@ -922,6 +987,7 @@ impl InboxState {
                         },
                         body: "0 errors, 0 warnings across workspace (--all-targets -D warnings).".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                     TimelineEntry {
                         id: "tl-6".to_owned(),
@@ -931,6 +997,7 @@ impl InboxState {
                     },
                         body: "Sonic Desktop is live on **Rune** with layered obsidian surfaces, Inter & IBM Plex Mono typography, and a strictly local loopback bridge (`127.0.0.1:11436` for `sonic-agentd`, `127.0.0.1:11435` for `sonic-server`).\n\n### Ready for review\n- **Inbox triage**: Press `j`/`k` to step threads, `S` to settle, `U` to restore, `/` to filter, or `Ctrl+K` for the command palette.\n- **Diff & checks**: Open the right review pane (`Ctrl+I`) to inspect worktree diffs, PTY output, 15 swarm roles, and the SHA-256 sandbox audit chain.\n\n```bash\ncargo test -p sonic-desktop && cargo run -p sonic-desktop -- --headless-check\n```".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                 ],
             },
@@ -979,6 +1046,7 @@ impl InboxState {
                         kind: TimelineEntryKind::UserPrompt,
                         body: "Audit Windows AppContainer & Linux seccomp profiles and verify hash-chained audit records stay tamper-evident.".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                     TimelineEntry {
                         id: "tl-s2".to_owned(),
@@ -988,6 +1056,7 @@ impl InboxState {
                     },
                         body: "Ready to tighten Strict mode: denies `ptrace`, `kexec_load`, and raw `io_uring_setup` on Linux plus zero outbound sockets in Windows AppContainer while preserving `cargo test` and `git`. Approve below to land `.sonic/sandbox.toml`.".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                 ],
             },
@@ -1036,6 +1105,7 @@ impl InboxState {
                         },
                         body: "warning: register count 96 exceeds 64-reg occupancy budget on sm_89".to_owned(),
                         collapsed: false,
+                        attachments: Vec::new(),
                     },
                 ],
             },
@@ -1077,6 +1147,7 @@ impl InboxState {
                     },
                     body: "Unified `sonic-desktop` packaging wired for MSIX, WiX v5 MSI, Debian Stable `.deb`, Fedora Stable `.rpm`, and NixOS `flake.nix`.".to_owned(),
                     collapsed: false,
+                    attachments: Vec::new(),
                 }],
             },
             InboxThread {
@@ -1117,6 +1188,7 @@ impl InboxState {
                     },
                     body: "PR #128 merged cleanly into main; auto-settled into archive.".to_owned(),
                     collapsed: false,
+                    attachments: Vec::new(),
                 }],
             },
             InboxThread {
@@ -1157,6 +1229,7 @@ impl InboxState {
                     },
                     body: "Captured 521.5 tok/s hybrid decode numbers in docs/BENCHMARKS.md.".to_owned(),
                     collapsed: false,
+                    attachments: Vec::new(),
                 }],
             },
         ];
@@ -1401,6 +1474,7 @@ impl InboxState {
                 },
                 body: format!("{verdict} ({})", req.scope),
                 collapsed: false,
+                attachments: Vec::new(),
             });
             return true;
         }
@@ -1741,6 +1815,7 @@ impl InboxState {
             },
             body: highlights.join("\n"),
             collapsed: true,
+            attachments: Vec::new(),
         };
         thr.timeline.insert(0, summary_entry);
         let prev_tokens = thr.tokens_used;

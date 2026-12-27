@@ -597,9 +597,11 @@ impl SonicLinuxApp {
                     decode_tok_per_sec,
                     vram_used_gib,
                     vram_total_gib,
+                    mmproj_loaded,
                 } => {
                     self.runtime.agentd_online = agentd_online;
                     self.runtime.server_online = server_online;
+                    self.runtime.mmproj_loaded = mmproj_loaded;
                     if let Some(tps) = decode_tok_per_sec {
                         self.runtime.decode_tok_per_sec = tps;
                     }
@@ -640,6 +642,7 @@ impl SonicLinuxApp {
                             kind: TimelineEntryKind::AssistantReply { tok_per_sec_tenths },
                             body: reply,
                             collapsed: false,
+                            attachments: Vec::new(),
                         });
                     }
                     self.persist_sessions();
@@ -648,6 +651,30 @@ impl SonicLinuxApp {
                         let next_prompt = self.queued_prompts.remove(0);
                         self.submit_prompt_text(next_prompt);
                     }
+                }
+                DaemonEvent::ChatError { thread_id, error } => {
+                    if self.live_gen.thread_id == thread_id {
+                        self.live_gen.active = false;
+                        self.live_gen.partial_text.clear();
+                    }
+                    self.last_notice = Some(format!("Inference error: {error}"));
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.status = ThreadStatus::Failed;
+                        thr.updated_at = Utc::now();
+                        thr.next_action = "Review engine error".to_owned();
+                        let next_id = format!("tl-{}", thr.timeline.len() + 1);
+                        thr.timeline.push(TimelineEntry {
+                            id: next_id,
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            kind: TimelineEntryKind::AssistantReply {
+                                tok_per_sec_tenths: None,
+                            },
+                            body: format!("**Local engine error:** {error}"),
+                            collapsed: false,
+                            attachments: Vec::new(),
+                        });
+                    }
+                    self.persist_sessions();
                 }
                 DaemonEvent::ChatStreamProgress { state } => {
                     if state.tok_per_sec > 0.1 {
@@ -699,6 +726,7 @@ impl SonicLinuxApp {
                             },
                             body: output,
                             collapsed: false,
+                            attachments: Vec::new(),
                         });
                     }
                 }
@@ -742,6 +770,7 @@ impl SonicLinuxApp {
                                 },
                                 body: String::new(),
                                 collapsed: false,
+                                attachments: Vec::new(),
                             });
                         }
                     }
@@ -2475,13 +2504,36 @@ impl SonicLinuxApp {
     }
 
     pub fn attach_local_file(&mut self, path: &Path) {
-        let rel = path
-            .strip_prefix(&self.workspace_root)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.display().to_string());
-        let pill = format!("@{rel}");
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let clean_abs = {
+            let s = abs.to_string_lossy().into_owned();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        };
+        let display_ref = self
+            .effective_project_dir()
+            .and_then(|proj| {
+                let proj_canon = std::fs::canonicalize(&proj).unwrap_or(proj);
+                let proj_clean = {
+                    let s = proj_canon.to_string_lossy().into_owned();
+                    PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+                };
+                Path::new(&clean_abs)
+                    .strip_prefix(&proj_clean)
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .unwrap_or_else(|| clean_abs.clone());
+        let pill = format!("@{display_ref}");
         self.add_context_pill(&pill);
-        self.last_notice = Some(format!("Attached `{rel}` to prompt context."));
+        let kind = crate::inbox::AttachmentKind::classify_path(Path::new(&clean_abs));
+        let fname = Path::new(&clean_abs)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&display_ref);
+        self.last_notice = Some(format!(
+            "Attached [{}] `{fname}` to next message.",
+            kind.badge_label()
+        ));
     }
 
     /// Detects active `/`, `@`, or `$` trigger token at the end of the composer and returns ranked suggestions.
@@ -2831,9 +2883,12 @@ impl SonicLinuxApp {
     /// smart skill auto-recognition, `@file` attachments, follow-up queueing while streaming,
     /// or dispatches to local `sonic-server` on `127.0.0.1:11435`).
     pub fn submit_composer(&mut self) {
-        let prompt = self.composer.text.trim().to_owned();
+        let mut prompt = self.composer.text.trim().to_owned();
         if prompt.is_empty() {
-            return;
+            if self.context_pills.is_empty() {
+                return;
+            }
+            prompt = "Analyze the attached file(s).".to_owned();
         }
         self.composer.text.clear();
         self.composer.focus = 0;
@@ -2996,10 +3051,13 @@ impl SonicLinuxApp {
             None
         };
 
-        // Read real contents of attached `@file` pills & resolve `@session:<id>` attachments
+        // Resolve attached file/image/video/audio pills & `@session:<id>` references
+        let mut turn_attachments: Vec<crate::inbox::TurnAttachment> = Vec::new();
         let mut attached_files = Vec::new();
         let mut referenced_session_ids: Vec<String> = Vec::new();
-        for pill in &self.context_pills {
+        let proj_dir_for_resolve = self.effective_project_dir();
+        let pills_to_send = std::mem::take(&mut self.context_pills);
+        for pill in &pills_to_send {
             if let Some(sid) = pill.strip_prefix("@session:") {
                 let clean = sid.trim();
                 if !clean.is_empty() && !referenced_session_ids.iter().any(|x| x == clean) {
@@ -3007,18 +3065,25 @@ impl SonicLinuxApp {
                 }
                 continue;
             }
-            let rel = pill.trim_start_matches('@').trim();
-            let candidate = Path::new(rel);
+            let raw_ref = pill.trim_start_matches('@').trim();
+            if raw_ref.is_empty() {
+                continue;
+            }
+            let candidate = Path::new(raw_ref);
             let full = if candidate.is_absolute() {
                 candidate.to_path_buf()
+            } else if let Some(ref pdir) = proj_dir_for_resolve
+                && pdir.join(candidate).is_file()
+            {
+                pdir.join(candidate)
             } else {
                 self.workspace_root.join(candidate)
             };
-            if full.is_file()
-                && let Ok(content) = std::fs::read_to_string(&full)
-            {
-                attached_files.push((rel.to_owned(), content));
+            let att = crate::sandbox_tools::prepare_turn_attachment(&full);
+            if let Some(ref txt) = att.text_content {
+                attached_files.push((att.display_name.clone(), txt.clone()));
             }
+            turn_attachments.push(att);
         }
         for word in prompt.split_whitespace() {
             if let Some(sid) = word.strip_prefix("@session:") {
@@ -3115,7 +3180,7 @@ impl SonicLinuxApp {
             browseros_mcp_status: self.active_browseros_prompt_status(),
         };
 
-        let (thread_id, messages, policy, generate_title) = {
+        let (thread_id, messages, policy, generate_title, needs_mmproj) = {
             let Some(thr) = self.inbox.selected_mut() else {
                 return;
             };
@@ -3135,12 +3200,16 @@ impl SonicLinuxApp {
             let thread_id = thr.id.clone();
             let ts = now.format("%H:%M").to_string();
             let next_id = format!("tl-{}", thr.timeline.len() + 1);
+            let needs_mmproj = turn_attachments
+                .iter()
+                .any(|a| !a.image_paths.is_empty() || !a.audio_paths.is_empty());
             thr.timeline.push(TimelineEntry {
                 id: next_id,
                 timestamp: ts.clone(),
                 kind: TimelineEntryKind::UserPrompt,
                 body: prompt.clone(),
                 collapsed: false,
+                attachments: turn_attachments.clone(),
             });
             for sk in &activated_skills {
                 let sk_entry_id = format!("tl-{}", thr.timeline.len() + 1);
@@ -3156,6 +3225,7 @@ impl SonicLinuxApp {
                     },
                     body: sk.instructions.chars().take(1800).collect(),
                     collapsed: true,
+                    attachments: Vec::new(),
                 });
                 self.harness.audit_log.append(
                     "skill.activate",
@@ -3170,10 +3240,21 @@ impl SonicLinuxApp {
                 .iter()
                 .map(|s| s.token_estimate as u64)
                 .sum();
-            let prompt_tokens = ((prompt.len() / 4) as u64).max(8) + skill_tokens;
+            let media_tokens: u64 = turn_attachments
+                .iter()
+                .map(|a| {
+                    (a.image_paths.len() as u64) * 280
+                        + (a.audio_paths.len() as u64) * 400
+                        + (a.text_content.as_deref().map(str::len).unwrap_or(0) as u64 / 4)
+                })
+                .sum();
+            let prompt_tokens = ((prompt.len() / 4) as u64).max(8) + skill_tokens + media_tokens;
             thr.tokens_used = thr.tokens_used.saturating_add(prompt_tokens);
 
             if has_real_model && !server_online {
+                if needs_mmproj {
+                    self.config.engine.load_vision_projector = true;
+                }
                 thr.status = ThreadStatus::NeedsMe;
                 thr.next_action = "Load model to answer".to_owned();
                 let action_id = format!("tl-{}", thr.timeline.len() + 1);
@@ -3186,6 +3267,7 @@ impl SonicLinuxApp {
                     },
                     body: String::new(),
                     collapsed: false,
+                    attachments: Vec::new(),
                 });
                 self.persist_sessions();
                 return;
@@ -3198,7 +3280,13 @@ impl SonicLinuxApp {
                 &tool_root,
                 &turn_ctx,
             );
-            (thread_id, messages, policy, is_first_user_turn)
+            (
+                thread_id,
+                messages,
+                policy,
+                is_first_user_turn,
+                needs_mmproj,
+            )
         };
         self.persist_sessions();
 
@@ -3206,6 +3294,43 @@ impl SonicLinuxApp {
             if !has_real_model {
                 self.open_onboarding(OnboardingTab::Download);
                 return;
+            }
+            if needs_mmproj && !self.runtime.mmproj_loaded {
+                let has_mmproj_file = self
+                    .active_model_entry()
+                    .and_then(|m| m.vision_path.as_deref())
+                    .is_some_and(|p| Path::new(p).exists());
+                if has_mmproj_file {
+                    self.config.engine.load_vision_projector = true;
+                    self.last_notice = Some(
+                        "Enabling Vision/Audio projector (mmproj) and reloading local engine to process attached media..."
+                            .to_owned(),
+                    );
+                    self.start_loading_active_model(Some((thread_id, prompt)));
+                    return;
+                } else {
+                    self.last_notice = Some(
+                        "No Vision/Audio projector (mmproj) file is linked to this model. Open Model Setup to link its mmproj GGUF."
+                            .to_owned(),
+                    );
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.status = ThreadStatus::NeedsMe;
+                        thr.next_action = "Link Vision mmproj file".to_owned();
+                        let next_id = format!("tl-{}", thr.timeline.len() + 1);
+                        thr.timeline.push(TimelineEntry {
+                            id: next_id,
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            kind: TimelineEntryKind::AssistantReply {
+                                tok_per_sec_tenths: None,
+                            },
+                            body: "This local model doesn't have a companion Vision/Audio (`mmproj`) GGUF configured yet, so image/video/audio media cannot be encoded. Link the model's `mmproj` file in **Settings -> Models & Speed -> Use local file** (Sonic auto-detects sibling `mmproj*.gguf` files).".to_owned(),
+                            collapsed: false,
+                            attachments: Vec::new(),
+                        });
+                    }
+                    self.persist_sessions();
+                    return;
+                }
             }
             bridge.send(DaemonCommand::SendChat(Box::new(SendChatCommand {
                 thread_id,
@@ -3239,6 +3364,7 @@ impl SonicLinuxApp {
                     "[local headless] Recorded prompt for {model} (speed={speed}). Connect sonic-server at {DEFAULT_SERVER_URL}."
                 ),
                 collapsed: false,
+                attachments: Vec::new(),
             });
             thr.status = ThreadStatus::Completed;
             thr.next_action = "Review response".to_owned();

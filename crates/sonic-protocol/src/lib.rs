@@ -148,6 +148,7 @@ mod tests {
                         input_audio: InputAudio {
                             data: "UklGRg==".to_owned(),
                             format: "wav".to_owned(),
+                            path: None,
                         },
                     },
                 ])),

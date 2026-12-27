@@ -201,12 +201,26 @@ void parse_openai_messages(const json::Value& msgs, GenerateRequest& greq) {
                     cm.content += part.at("text").as_string();
                 } else if (ptype == "image_url") {
                     std::string url = part.at("image_url").at("url").as_string();
+                    if (url.rfind("file:///", 0) == 0) url = url.substr(8);
+                    else if (url.rfind("file://", 0) == 0) url = url.substr(7);
                     if (!url.empty()) {
                         greq.image_paths.push_back(url);
                         cm.num_images++;
                     }
+                } else if (ptype == "image_path") {
+                    std::string path = part.at("path").as_string();
+                    if (!path.empty()) {
+                        greq.image_paths.push_back(path);
+                        cm.num_images++;
+                    }
                 } else if (ptype == "input_audio") {
                     std::string path = part.at("input_audio").at("path").as_string();
+                    if (!path.empty()) {
+                        greq.audio_paths.push_back(path);
+                        cm.num_audios++;
+                    }
+                } else if (ptype == "audio_path") {
+                    std::string path = part.at("path").as_string();
                     if (!path.empty()) {
                         greq.audio_paths.push_back(path);
                         cm.num_audios++;
@@ -550,7 +564,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 GenerateResult gres;
                 bool sent_finish = false;
                 bool client_alive = true;
-                engine_.generate(greq, gres, [&](const TokenDelta& d) {
+                Status gen_st = engine_.generate(greq, gres, [&](const TokenDelta& d) {
                     sse_buf.clear();
                     sse_buf.append("data: {\"choices\":[{\"delta\":{");
                     if (!d.is_eos) {
@@ -566,6 +580,14 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                     client_alive = send_all(s, sse_buf.data(), sse_buf.size());
                     return client_alive;
                 });
+                if (client_alive && !gen_st) {
+                    sse_buf.clear();
+                    sse_buf.append("data: {\"error\":{\"message\":");
+                    append_json_escaped(sse_buf, gen_st.message);
+                    sse_buf.append(",\"type\":\"engine_error\"}}\n\n");
+                    send_all(s, sse_buf.data(), sse_buf.size());
+                    sent_finish = true;
+                }
                 if (client_alive && !sent_finish) {
                     const std::string reason = gres.finish_reason.empty() ? "stop" : gres.finish_reason;
                     sse_buf.clear();

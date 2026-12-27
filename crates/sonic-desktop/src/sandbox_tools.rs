@@ -15,14 +15,14 @@ use globset::Glob;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sonic_protocol::{ChatMessage, ChatRole, MessageContent};
+use sonic_protocol::{ChatMessage, ChatRole, ContentPart, MessageContent};
 use walkdir::WalkDir;
 
 use crate::config::BlastRadiusConfig;
 use crate::harness::{ActivatedSkill, discover_real_skills};
 use crate::inbox::{
-    FilesystemAccessPreset, InboxState, InboxThread, ThreadNetworkPolicy, ThreadSandboxPolicy,
-    TimelineEntry, TimelineEntryKind,
+    AttachmentKind, FilesystemAccessPreset, InboxState, InboxThread, ThreadNetworkPolicy,
+    ThreadSandboxPolicy, TimelineEntry, TimelineEntryKind, TurnAttachment,
 };
 use crate::soul::{SoulDocument, default_global_soul_path};
 
@@ -325,6 +325,391 @@ pub struct TurnPromptContext {
     pub browseros_mcp_status: Option<String>,
 }
 
+/// Inspects a local file (image, video, audio, text/code, or binary) and prepares a
+/// structured `TurnAttachment` ready for both UI display and multimodal `sonic-server` delivery.
+///
+/// - **Images** (`png`, `jpg`, `jpeg`, `bmp`, `gif`, `tif`, `ppm`): passed directly by path to
+///   `sonic-server`; `webp`/`heic`/`heif`/`avif` are converted to PNG via `ffmpeg` when available
+///   so Windows WIC decoding never fails.
+/// - **Videos** (`mp4`, `mov`, `mkv`, `webm`, `avi`, etc.): extracts up to 6 evenly spaced JPEG
+///   keyframes (and a 16 kHz mono WAV audio track when present) via `ffmpeg`/`ffprobe` into
+///   `~/.sonic/tmp/media/<id>/` so Gemma 4's Vision + Audio encoder sees and hears the video.
+/// - **Audio**: `.wav` passed directly; `.mp3`/`.m4a`/`.ogg`/`.flac`/`.aac`/`.opus` transcoded to
+///   16 kHz mono WAV via `ffmpeg`.
+/// - **Text / Code files**: read inline (up to 24 KiB) directly into the user turn message.
+#[must_use]
+pub fn prepare_turn_attachment(path: &Path) -> TurnAttachment {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Strip Windows extended-length `\\?\` prefix so Windows WIC / ffmpeg handle the path cleanly.
+    let clean_path_str = {
+        let raw = abs.to_string_lossy().into_owned();
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+    };
+    let clean_path = PathBuf::from(&clean_path_str);
+    let display_name = clean_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&clean_path_str)
+        .to_owned();
+    let size_bytes = std::fs::metadata(&clean_path).map(|m| m.len()).unwrap_or(0);
+    let mut kind = AttachmentKind::classify_path(&clean_path);
+
+    if !clean_path.is_file() {
+        return TurnAttachment {
+            kind,
+            display_name,
+            path: clean_path_str,
+            size_bytes: 0,
+            text_content: None,
+            image_paths: Vec::new(),
+            audio_paths: Vec::new(),
+            detail: Some("Attachment file was not found on disk.".to_owned()),
+        };
+    }
+
+    match kind {
+        AttachmentKind::Image => {
+            let ext = clean_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let needs_transcode = matches!(ext.as_str(), "webp" | "heic" | "heif" | "avif");
+            let mut image_path = clean_path_str.clone();
+            let mut detail = format!("Image ({})", sonic_agentd::format_bytes_human(size_bytes));
+            if needs_transcode && let Some(png_out) = transcode_image_to_png(&clean_path) {
+                image_path = png_out;
+                detail.push_str(" · converted to PNG");
+            }
+            TurnAttachment {
+                kind,
+                display_name,
+                path: clean_path_str,
+                size_bytes,
+                text_content: None,
+                image_paths: vec![image_path],
+                audio_paths: Vec::new(),
+                detail: Some(detail),
+            }
+        }
+        AttachmentKind::Video => {
+            let (frames, audio, meta_note) = extract_video_keyframes_and_audio(&clean_path);
+            TurnAttachment {
+                kind,
+                display_name,
+                path: clean_path_str,
+                size_bytes,
+                text_content: None,
+                image_paths: frames,
+                audio_paths: audio.into_iter().collect(),
+                detail: Some(meta_note),
+            }
+        }
+        AttachmentKind::Audio => {
+            let ext = clean_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if ext == "wav" {
+                TurnAttachment {
+                    kind,
+                    display_name,
+                    path: clean_path_str.clone(),
+                    size_bytes,
+                    text_content: None,
+                    image_paths: Vec::new(),
+                    audio_paths: vec![clean_path_str],
+                    detail: Some(format!(
+                        "WAV audio ({})",
+                        sonic_agentd::format_bytes_human(size_bytes)
+                    )),
+                }
+            } else {
+                match transcode_audio_to_wav(&clean_path) {
+                    Ok(wav_path) => TurnAttachment {
+                        kind,
+                        display_name,
+                        path: clean_path_str,
+                        size_bytes,
+                        text_content: None,
+                        image_paths: Vec::new(),
+                        audio_paths: vec![wav_path],
+                        detail: Some(format!(
+                            "Audio transcoded to 16kHz WAV ({})",
+                            sonic_agentd::format_bytes_human(size_bytes)
+                        )),
+                    },
+                    Err(err) => TurnAttachment {
+                        kind,
+                        display_name,
+                        path: clean_path_str,
+                        size_bytes,
+                        text_content: None,
+                        image_paths: Vec::new(),
+                        audio_paths: Vec::new(),
+                        detail: Some(format!("Audio conversion failed: {err}")),
+                    },
+                }
+            }
+        }
+        AttachmentKind::TextFile | AttachmentKind::BinaryFile => {
+            // Try UTF-8 text extraction first (up to 512 KiB read, 24 KiB injected)
+            if kind == AttachmentKind::TextFile
+                && size_bytes <= 2 * 1024 * 1024
+                && let Ok(raw_bytes) = std::fs::read(&clean_path)
+            {
+                let looks_binary = raw_bytes.iter().take(4096).any(|&b| b == 0);
+                if !looks_binary {
+                    let decoded = String::from_utf8_lossy(&raw_bytes).into_owned();
+                    let clipped: String = decoded.chars().take(24_000).collect();
+                    let truncated_note = if decoded.chars().count() > 24_000 {
+                        format!(
+                            "Text file ({} · first 24,000 chars attached)",
+                            sonic_agentd::format_bytes_human(size_bytes)
+                        )
+                    } else {
+                        format!(
+                            "Text file ({})",
+                            sonic_agentd::format_bytes_human(size_bytes)
+                        )
+                    };
+                    return TurnAttachment {
+                        kind: AttachmentKind::TextFile,
+                        display_name,
+                        path: clean_path_str,
+                        size_bytes,
+                        text_content: Some(clipped),
+                        image_paths: Vec::new(),
+                        audio_paths: Vec::new(),
+                        detail: Some(truncated_note),
+                    };
+                }
+                kind = AttachmentKind::BinaryFile;
+            }
+            TurnAttachment {
+                kind,
+                display_name,
+                path: clean_path_str,
+                size_bytes,
+                text_content: None,
+                image_paths: Vec::new(),
+                audio_paths: Vec::new(),
+                detail: Some(format!(
+                    "Binary file ({}) — attached by path; use local tools if inspection is needed",
+                    sonic_agentd::format_bytes_human(size_bytes)
+                )),
+            }
+        }
+    }
+}
+
+fn media_staging_dir() -> PathBuf {
+    let dir = dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".sonic")
+        .join("tmp")
+        .join("media")
+        .join(uuid::Uuid::new_v4().simple().to_string());
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn configure_hidden_cmd(cmd: &mut std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+}
+
+fn transcode_image_to_png(src: &Path) -> Option<String> {
+    let out_dir = media_staging_dir();
+    let dst = out_dir.join("image.png");
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-i",
+        &src.to_string_lossy(),
+        "-frames:v",
+        "1",
+        &dst.to_string_lossy(),
+    ]);
+    configure_hidden_cmd(&mut cmd);
+    let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    if ok && dst.is_file() {
+        Some(dst.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn transcode_audio_to_wav(src: &Path) -> Result<String, String> {
+    let out_dir = media_staging_dir();
+    let dst = out_dir.join("audio.wav");
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-i",
+        &src.to_string_lossy(),
+        "-t",
+        "60",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        &dst.to_string_lossy(),
+    ]);
+    configure_hidden_cmd(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to launch ffmpeg (install ffmpeg): {e}"))?;
+    if out.status.success() && dst.is_file() {
+        Ok(dst.to_string_lossy().into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(err
+            .lines()
+            .last()
+            .unwrap_or("ffmpeg exited non-zero")
+            .to_owned())
+    }
+}
+
+fn extract_video_keyframes_and_audio(src: &Path) -> (Vec<String>, Option<String>, String) {
+    let out_dir = media_staging_dir();
+
+    // Probe duration with ffprobe so we can sample up to 6 evenly spaced frames across the clip
+    let mut duration_secs: Option<f64> = None;
+    let mut probe = std::process::Command::new("ffprobe");
+    probe.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        &src.to_string_lossy(),
+    ]);
+    configure_hidden_cmd(&mut probe);
+    if let Ok(out) = probe.output()
+        && out.status.success()
+    {
+        duration_secs = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|d| d.is_finite() && *d > 0.0);
+    }
+
+    let fps_filter = match duration_secs {
+        Some(d) if d > 6.0 => format!("fps={:.4},scale='min(896,iw)':-2", 6.0 / d),
+        _ => "fps=1,scale='min(896,iw)':-2".to_owned(),
+    };
+    let frame_pattern = out_dir.join("frame_%02d.jpg");
+    let mut ff = std::process::Command::new("ffmpeg");
+    ff.args([
+        "-y",
+        "-i",
+        &src.to_string_lossy(),
+        "-vf",
+        &fps_filter,
+        "-frames:v",
+        "6",
+        "-q:v",
+        "3",
+        &frame_pattern.to_string_lossy(),
+    ]);
+    configure_hidden_cmd(&mut ff);
+    let mut frames = Vec::new();
+    match ff.output() {
+        Ok(out) if out.status.success() => {
+            if let Ok(rd) = std::fs::read_dir(&out_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("jpg"))
+                    {
+                        frames.push(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            frames.sort();
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let reason = err
+                .lines()
+                .last()
+                .unwrap_or("ffmpeg frame extraction failed");
+            return (
+                Vec::new(),
+                None,
+                format!("Video extraction failed ({reason})"),
+            );
+        }
+        Err(e) => {
+            return (
+                Vec::new(),
+                None,
+                format!("Video extraction requires `ffmpeg` on PATH ({e})"),
+            );
+        }
+    }
+
+    // Best-effort extract 16kHz mono audio track (capped at 60s) if the video contains audio
+    let audio_dst = out_dir.join("audio.wav");
+    let mut ff_aud = std::process::Command::new("ffmpeg");
+    ff_aud.args([
+        "-y",
+        "-i",
+        &src.to_string_lossy(),
+        "-vn",
+        "-t",
+        "60",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        &audio_dst.to_string_lossy(),
+    ]);
+    configure_hidden_cmd(&mut ff_aud);
+    let audio_path = ff_aud
+        .output()
+        .ok()
+        .filter(|o| {
+            o.status.success()
+                && audio_dst.is_file()
+                && std::fs::metadata(&audio_dst)
+                    .map(|m| m.len() > 100)
+                    .unwrap_or(false)
+        })
+        .map(|_| audio_dst.to_string_lossy().into_owned());
+
+    let dur_str = duration_secs
+        .map(|d| format!("{d:.1}s · "))
+        .unwrap_or_default();
+    let aud_str = if audio_path.is_some() {
+        " + audio track"
+    } else {
+        ""
+    };
+    let note = format!(
+        "Video ({dur_str}{} keyframe(s){aud_str} extracted)",
+        frames.len()
+    );
+    (frames, audio_path, note)
+}
+
 /// Builds the full multi-turn `Vec<ChatMessage>` for `sonic-server` from the thread's timeline
 /// plus a concise system prompt describing the thread's live sandbox rules and available tools.
 #[must_use]
@@ -460,15 +845,67 @@ pub fn build_thread_chat_messages_with_context(
     for entry in &timeline[start..] {
         match &entry.kind {
             TimelineEntryKind::UserPrompt => {
-                if !entry.body.trim().is_empty() {
-                    messages.push(ChatMessage {
-                        role: ChatRole::User,
-                        content: Some(MessageContent::Text(entry.body.clone())),
-                        name: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
+                if entry.body.trim().is_empty() && entry.attachments.is_empty() {
+                    continue;
                 }
+                let mut text_block = entry.body.clone();
+                let mut image_paths: Vec<String> = Vec::new();
+                let mut audio_paths: Vec<String> = Vec::new();
+
+                if !entry.attachments.is_empty() {
+                    if !text_block.is_empty() {
+                        text_block.push_str("\n\n");
+                    }
+                    text_block.push_str("# Attached Files & Media\n");
+                    for att in &entry.attachments {
+                        let detail = att
+                            .detail
+                            .as_deref()
+                            .map(|d| format!(" — {d}"))
+                            .unwrap_or_default();
+                        text_block.push_str(&format!(
+                            "- [{}] {} ({}){detail}\n",
+                            att.kind.badge_label(),
+                            att.display_name,
+                            att.path
+                        ));
+                        if let Some(ref content) = att.text_content {
+                            let clipped: String = content.chars().take(24_000).collect();
+                            text_block.push_str(&format!(
+                                "\n### {}\n```\n{clipped}\n```\n",
+                                att.display_name
+                            ));
+                        }
+                        for img in &att.image_paths {
+                            image_paths.push(img.clone());
+                        }
+                        for aud in &att.audio_paths {
+                            audio_paths.push(aud.clone());
+                        }
+                    }
+                }
+
+                let content = if !image_paths.is_empty() || !audio_paths.is_empty() {
+                    let mut parts = Vec::with_capacity(1 + image_paths.len() + audio_paths.len());
+                    parts.push(ContentPart::Text { text: text_block });
+                    for img in image_paths {
+                        parts.push(ContentPart::from_local_image_path(img));
+                    }
+                    for aud in audio_paths {
+                        parts.push(ContentPart::from_local_audio_path(aud));
+                    }
+                    MessageContent::Parts(parts)
+                } else {
+                    MessageContent::Text(text_block)
+                };
+
+                messages.push(ChatMessage {
+                    role: ChatRole::User,
+                    content: Some(content),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
             }
             TimelineEntryKind::AssistantReply { .. } => {
                 if !entry.body.trim().is_empty() {
@@ -3208,6 +3645,7 @@ mod tests {
                 kind: TimelineEntryKind::UserPrompt,
                 body: "can you lookup if 1.1.1.1 is reachable".to_owned(),
                 collapsed: false,
+                attachments: Vec::new(),
             },
             TimelineEntry {
                 id: "t2".to_owned(),
@@ -3217,6 +3655,7 @@ mod tests {
                 },
                 body: "Blocked by this thread's No internet policy.".to_owned(),
                 collapsed: false,
+                attachments: Vec::new(),
             },
             TimelineEntry {
                 id: "t3".to_owned(),
@@ -3224,6 +3663,7 @@ mod tests {
                 kind: TimelineEntryKind::UserPrompt,
                 body: "try again".to_owned(),
                 collapsed: false,
+                attachments: Vec::new(),
             },
         ];
         let policy = ThreadSandboxPolicy::default();
@@ -3791,6 +4231,84 @@ mod tests {
         .await;
         assert!(del_ok.allowed && del_ok.exit_ok);
         assert!(!tmp.join("a.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multimodal_attachments_image_audio_and_text_file_reach_user_message() {
+        let tmp =
+            std::env::temp_dir().join(format!("sonic_mm_attach_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let img_path = tmp.join("sample.png");
+        let txt_path = tmp.join("notes.rs");
+        let wav_path = tmp.join("clip.wav");
+        // Write minimal files
+        std::fs::write(&img_path, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .expect("write png");
+        std::fs::write(&txt_path, "pub fn answer() -> u32 { 42 }\n").expect("write rs");
+        std::fs::write(&wav_path, b"RIFF\x24\x00\x00\x00WAVEfmt ").expect("write wav");
+
+        let img_att = prepare_turn_attachment(&img_path);
+        let txt_att = prepare_turn_attachment(&txt_path);
+        let wav_att = prepare_turn_attachment(&wav_path);
+
+        assert_eq!(img_att.kind, AttachmentKind::Image);
+        assert_eq!(img_att.image_paths.len(), 1);
+        assert_eq!(txt_att.kind, AttachmentKind::TextFile);
+        assert!(
+            txt_att
+                .text_content
+                .as_deref()
+                .unwrap_or("")
+                .contains("answer() -> u32 { 42 }")
+        );
+        assert_eq!(wav_att.kind, AttachmentKind::Audio);
+        assert_eq!(wav_att.audio_paths.len(), 1);
+
+        let timeline = vec![TimelineEntry {
+            id: "u1".to_owned(),
+            timestamp: "22:12".to_owned(),
+            kind: TimelineEntryKind::UserPrompt,
+            body: "Inspect these attachments".to_owned(),
+            collapsed: false,
+            attachments: vec![img_att.clone(), txt_att, wav_att.clone()],
+        }];
+        let policy = ThreadSandboxPolicy::default();
+        let msgs = build_thread_chat_messages(&timeline, &policy, &tmp);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, ChatRole::User);
+        let Some(MessageContent::Parts(parts)) = &msgs[1].content else {
+            panic!("expected multimodal MessageContent::Parts on user message");
+        };
+        assert_eq!(
+            parts.len(),
+            3,
+            "expected Text + ImageUrl + InputAudio parts"
+        );
+        match &parts[0] {
+            ContentPart::Text { text } => {
+                assert!(text.contains("Inspect these attachments"));
+                assert!(text.contains("answer() -> u32 { 42 }"));
+                assert!(text.contains("sample.png"));
+            }
+            other => panic!("expected Text first, got {other:?}"),
+        }
+        match &parts[1] {
+            ContentPart::ImageUrl { image_url } => {
+                assert_eq!(image_url.url, img_att.image_paths[0]);
+            }
+            other => panic!("expected ImageUrl second, got {other:?}"),
+        }
+        match &parts[2] {
+            ContentPart::InputAudio { input_audio } => {
+                assert_eq!(
+                    input_audio.path.as_deref(),
+                    Some(wav_att.audio_paths[0].as_str())
+                );
+            }
+            other => panic!("expected InputAudio third, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

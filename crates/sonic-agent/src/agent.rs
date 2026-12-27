@@ -502,6 +502,7 @@ impl AgentSession {
                         input_audio: InputAudio {
                             data: data.clone(),
                             format: "wav".to_owned(),
+                            path: None,
                         },
                     });
                 }

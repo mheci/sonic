@@ -65,6 +65,8 @@ pub struct LocalRuntimeStatus {
     pub decode_tok_per_sec: f64,
     pub vram_used_gib: f64,
     pub vram_total_gib: f64,
+    #[serde(default)]
+    pub mmproj_loaded: bool,
 }
 
 /// Live phase of loading a local model into `sonic-server`.
@@ -129,6 +131,7 @@ impl LocalRuntimeStatus {
             decode_tok_per_sec: 0.0,
             vram_used_gib: 0.0,
             vram_total_gib: 8.0,
+            mmproj_loaded: false,
         }
     }
 }
@@ -144,6 +147,7 @@ impl Default for LocalRuntimeStatus {
             decode_tok_per_sec: 134.0,
             vram_used_gib: 4.83,
             vram_total_gib: 8.0,
+            mmproj_loaded: false,
         }
     }
 }
@@ -300,12 +304,17 @@ pub enum DaemonEvent {
         decode_tok_per_sec: Option<f64>,
         vram_used_gib: Option<f64>,
         vram_total_gib: Option<f64>,
+        mmproj_loaded: bool,
     },
     ChatReply {
         thread_id: String,
         reply: String,
         tokens_est: u64,
         tok_per_sec: Option<f64>,
+    },
+    ChatError {
+        thread_id: String,
+        error: String,
     },
     ChatStreamProgress {
         state: Box<LiveGenerationState>,
@@ -386,6 +395,7 @@ struct ParsedServerTelemetry {
     decode_tok_per_sec: Option<f64>,
     vram_used_gib: Option<f64>,
     vram_total_gib: Option<f64>,
+    mmproj_loaded: bool,
 }
 
 fn parse_server_telemetry_json(val: &serde_json::Value) -> ParsedServerTelemetry {
@@ -404,10 +414,15 @@ fn parse_server_telemetry_json(val: &serde_json::Value) -> ParsedServerTelemetry
         .and_then(serde_json::Value::as_u64)
         .filter(|&b| b > 0)
         .map(|b| b as f64 / GIB);
+    let mmproj_loaded = val
+        .get("mmproj_loaded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     ParsedServerTelemetry {
         decode_tok_per_sec,
         vram_used_gib,
         vram_total_gib,
+        mmproj_loaded,
     }
 }
 
@@ -621,6 +636,7 @@ impl DaemonBridge {
                                         decode_tok_per_sec: Some(0.0),
                                         vram_used_gib: Some(0.0),
                                         vram_total_gib: None,
+                                        mmproj_loaded: false,
                                     });
                                     w();
                                 });
@@ -1043,6 +1059,7 @@ async fn probe_local_endpoints(
         decode_tok_per_sec: tel.decode_tok_per_sec,
         vram_used_gib: tel.vram_used_gib,
         vram_total_gib: tel.vram_total_gib,
+        mmproj_loaded: tel.mmproj_loaded,
     });
     waker();
 }
@@ -1603,11 +1620,19 @@ async fn run_agentic_chat_turn(
                 }
                 return;
             }
-            Err(_) => {
+            Err(ChatDispatchError::Offline) => {
                 let _ = evt_tx.send(DaemonEvent::ChatEngineOffline {
                     thread_id: turn.thread_id,
                     model_name: turn.model,
                     prompt: turn.prompt,
+                });
+                waker();
+                return;
+            }
+            Err(ChatDispatchError::Server(msg)) => {
+                let _ = evt_tx.send(DaemonEvent::ChatError {
+                    thread_id: turn.thread_id,
+                    error: msg,
                 });
                 waker();
                 return;
@@ -1626,12 +1651,17 @@ fn parse_vram_mib_from_log(line: &str) -> Option<(f64, f64)> {
     Some((used, total))
 }
 
+enum ChatDispatchError {
+    Offline,
+    Server(String),
+}
+
 async fn dispatch_streaming_chat_messages(
     client: &reqwest::Client,
     turn: &AgenticTurnInput,
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
-) -> Result<(String, u64, f64, bool, Option<String>), String> {
+) -> Result<(String, u64, f64, bool, Option<String>), ChatDispatchError> {
     let max_tokens = turn.max_tokens.clamp(256, 65536);
     // In Fast Mode with Exact (0.0) temperature, keep greedy 0.0 for full MTP-Tree speed;
     // otherwise honor the user's configured temperature from Settings.
@@ -1680,9 +1710,27 @@ async fn dispatch_streaming_chat_messages(
         .json(&req)
         .send()
         .await
-        .map_err(|e| format!("engine offline: {e}"))?;
+        .map_err(|_| ChatDispatchError::Offline)?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let parsed_msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .or_else(|| v.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| {
+                let trimmed = body.trim();
+                if trimmed.is_empty() {
+                    format!("Local engine returned HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {trimmed}")
+                }
+            });
+        return Err(ChatDispatchError::Server(parsed_msg));
     }
 
     let mut stream = resp.bytes_stream();
@@ -1700,7 +1748,8 @@ async fn dispatch_streaming_chat_messages(
             was_cancelled = true;
             break;
         }
-        let bytes = chunk_res.map_err(|e| format!("stream error: {e}"))?;
+        let bytes =
+            chunk_res.map_err(|e| ChatDispatchError::Server(format!("stream error: {e}")))?;
         let text_chunk = String::from_utf8_lossy(&bytes);
         sse_buf.push_str(&text_chunk);
 
@@ -1716,6 +1765,12 @@ async fn dispatch_streaming_chat_messages(
                 break;
             }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(err_msg) = val
+                    .pointer("/error/message")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    return Err(ChatDispatchError::Server(err_msg.to_owned()));
+                }
                 if let Some(fr) = val
                     .pointer("/choices/0/finish_reason")
                     .and_then(serde_json::Value::as_str)
