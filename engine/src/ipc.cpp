@@ -1,7 +1,10 @@
 #include "sonic/ipc_server.h"
 #include "sonic/json.h"
 
+#include <charconv>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -15,6 +18,43 @@
 namespace sonic {
 
 namespace {
+
+void append_json_escaped(std::string& out, std::string_view s) {
+    out.push_back('"');
+    const char* data = s.data();
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        size_t start = i;
+        while (i < n) {
+            const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (c == '"' || c == '\\' || c < 0x20) break;
+            ++i;
+        }
+        if (i > start) {
+            out.append(data + start, i - start);
+        }
+        if (i < n) {
+            const unsigned char c = static_cast<unsigned char>(data[i++]);
+            switch (c) {
+                case '"':  out.append("\\\"", 2); break;
+                case '\\': out.append("\\\\", 2); break;
+                case '\b': out.append("\\b", 2);  break;
+                case '\f': out.append("\\f", 2);  break;
+                case '\n': out.append("\\n", 2);  break;
+                case '\r': out.append("\\r", 2);  break;
+                case '\t': out.append("\\t", 2);  break;
+                default: {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(buf, 6);
+                    break;
+                }
+            }
+        }
+    }
+    out.push_back('"');
+}
 
 json::Value telemetry_to_json(const TelemetrySnapshot& t) {
     json::Value j = json::Value::object();
@@ -134,12 +174,20 @@ void IpcServer::handle_frame(
                 greq.use_mtp = j.at("use_mtp").as_bool(false);
 
                 GenerateResult gres;
+                std::string tok_buf;
+                tok_buf.reserve(256);
                 Status st = engine_.generate(greq, gres, [&](const TokenDelta& d) {
-                    json::Value dj = json::Value::object();
-                    dj["token_id"] = d.token_id;
-                    dj["text"] = d.text;
-                    dj["is_eos"] = d.is_eos;
-                    return send_fn(ipc::FrameType::TOKEN_DELTA, req_id, dj.dump());
+                    tok_buf.clear();
+                    tok_buf.append("{\"is_eos\":");
+                    tok_buf.append(d.is_eos ? "true" : "false");
+                    tok_buf.append(",\"text\":");
+                    append_json_escaped(tok_buf, d.text);
+                    tok_buf.append(",\"token_id\":");
+                    char id_buf[16];
+                    auto ir = std::to_chars(id_buf, id_buf + sizeof(id_buf), d.token_id);
+                    tok_buf.append(id_buf, static_cast<size_t>(ir.ptr - id_buf));
+                    tok_buf.push_back('}');
+                    return send_fn(ipc::FrameType::TOKEN_DELTA, req_id, tok_buf);
                 });
                 if (!st) {
                     send_fn(ipc::FrameType::ERROR_FRAME, req_id, std::string("{\"error\":\"") + st.message + "\"}");
@@ -203,7 +251,7 @@ void IpcServer::accept_loop() {
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
-            65536, 65536, 0, nullptr);
+            262144, 262144, 0, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
@@ -216,6 +264,11 @@ void IpcServer::accept_loop() {
         }
 
         std::thread([this, pipe]() {
+            std::vector<uint8_t> send_buf;
+            send_buf.reserve(4096);
+            std::string payload;
+            payload.reserve(4096);
+
             auto read_all = [&](void* buf, size_t n) -> bool {
                 size_t got = 0;
                 while (got < n) {
@@ -228,19 +281,28 @@ void IpcServer::accept_loop() {
                 }
                 return true;
             };
-            auto send_fn = [&](ipc::FrameType type, uint64_t req_id, const std::string& payload) -> bool {
+            auto send_fn = [&](ipc::FrameType type, uint64_t req_id, const std::string& p) -> bool {
                 ipc::FrameHeader hdr{};
                 hdr.magic = ipc::IPC_MAGIC;
                 hdr.version = ipc::IPC_VERSION;
                 hdr.type = static_cast<uint16_t>(type);
                 hdr.request_id = req_id;
-                hdr.payload_len = static_cast<uint32_t>(payload.size());
+                hdr.payload_len = static_cast<uint32_t>(p.size());
                 hdr.flags = 0;
-                DWORD w = 0;
-                if (!WriteFile(pipe, &hdr, sizeof(hdr), &w, nullptr) || w != sizeof(hdr)) return false;
-                if (!payload.empty()) {
-                    if (!WriteFile(pipe, payload.data(), static_cast<DWORD>(payload.size()), &w, nullptr) ||
-                        w != payload.size()) return false;
+                const size_t total = sizeof(hdr) + p.size();
+                send_buf.resize(total);
+                std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
+                if (!p.empty()) {
+                    std::memcpy(send_buf.data() + sizeof(hdr), p.data(), p.size());
+                }
+                size_t written = 0;
+                while (written < total) {
+                    DWORD w = 0;
+                    if (!WriteFile(pipe, send_buf.data() + written,
+                                   static_cast<DWORD>(total - written), &w, nullptr) || w == 0) {
+                        return false;
+                    }
+                    written += w;
                 }
                 return true;
             };
@@ -249,7 +311,7 @@ void IpcServer::accept_loop() {
                 ipc::FrameHeader hdr{};
                 if (!read_all(&hdr, sizeof(hdr))) break;
                 if (hdr.magic != ipc::IPC_MAGIC || hdr.payload_len > 64u * 1024u * 1024u) break;
-                std::string payload(hdr.payload_len, '\0');
+                payload.resize(hdr.payload_len);
                 if (hdr.payload_len > 0 && !read_all(payload.data(), hdr.payload_len)) break;
                 handle_frame(hdr.type, hdr.request_id, payload, send_fn);
             }
@@ -271,7 +333,15 @@ void IpcServer::accept_loop() {
     while (running_.load()) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
+        int buf_sz = 262144;
+        setsockopt(cli, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        setsockopt(cli, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
         std::thread([this, cli]() {
+            std::vector<uint8_t> send_buf;
+            send_buf.reserve(4096);
+            std::string payload;
+            payload.reserve(4096);
+
             auto read_all = [&](void* buf, size_t n) -> bool {
                 size_t got = 0;
                 while (got < n) {
@@ -281,17 +351,28 @@ void IpcServer::accept_loop() {
                 }
                 return true;
             };
-            auto send_fn = [&](ipc::FrameType type, uint64_t req_id, const std::string& payload) -> bool {
+            auto send_fn = [&](ipc::FrameType type, uint64_t req_id, const std::string& p) -> bool {
                 ipc::FrameHeader hdr{ipc::IPC_MAGIC, ipc::IPC_VERSION, static_cast<uint16_t>(type),
-                                     req_id, static_cast<uint32_t>(payload.size()), 0};
-                if (::write(cli, &hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr))) return false;
-                if (!payload.empty() && ::write(cli, payload.data(), payload.size()) != static_cast<ssize_t>(payload.size())) return false;
+                                     req_id, static_cast<uint32_t>(p.size()), 0};
+                const size_t total = sizeof(hdr) + p.size();
+                send_buf.resize(total);
+                std::memcpy(send_buf.data(), &hdr, sizeof(hdr));
+                if (!p.empty()) {
+                    std::memcpy(send_buf.data() + sizeof(hdr), p.data(), p.size());
+                }
+                size_t written = 0;
+                while (written < total) {
+                    ssize_t w = ::write(cli, send_buf.data() + written, total - written);
+                    if (w <= 0) return false;
+                    written += static_cast<size_t>(w);
+                }
                 return true;
             };
             while (running_.load()) {
                 ipc::FrameHeader hdr{};
-                if (!read_all(&hdr, sizeof(hdr)) || hdr.magic != ipc::IPC_MAGIC) break;
-                std::string payload(hdr.payload_len, '\0');
+                if (!read_all(&hdr, sizeof(hdr)) || hdr.magic != ipc::IPC_MAGIC ||
+                    hdr.payload_len > 64u * 1024u * 1024u) break;
+                payload.resize(hdr.payload_len);
                 if (hdr.payload_len > 0 && !read_all(payload.data(), hdr.payload_len)) break;
                 handle_frame(hdr.type, hdr.request_id, payload, send_fn);
             }

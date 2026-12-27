@@ -5,7 +5,9 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::CheckerError;
 use crate::registry::{CheckerSpec, JsonDialect, OutputFormat};
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -57,78 +59,156 @@ pub fn parse_checker_output(
     Ok(diagnostics)
 }
 
-/// Parses OASIS SARIF 2.1.0 JSON reports into unified `Diagnostic` entries.
+#[derive(Deserialize)]
+struct SarifDoc<'a> {
+    #[serde(borrow, default)]
+    runs: Option<Vec<SarifRun<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct SarifRun<'a> {
+    #[serde(borrow, default)]
+    results: Option<Vec<SarifResult<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct SarifResult<'a> {
+    #[serde(borrow, rename = "ruleId", default)]
+    rule_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    level: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    message: Option<SarifMessage<'a>>,
+    #[serde(borrow, default)]
+    locations: Option<Vec<SarifLocation<'a>>>,
+    #[serde(borrow, default)]
+    fixes: Option<Vec<SarifFix<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct SarifMessage<'a> {
+    #[serde(borrow, default)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    markdown: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SarifFix<'a> {
+    #[serde(borrow, default)]
+    description: Option<SarifMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SarifLocation<'a> {
+    #[serde(borrow, rename = "physicalLocation", default)]
+    physical_location: Option<SarifPhysicalLocation<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SarifPhysicalLocation<'a> {
+    #[serde(borrow, rename = "artifactLocation", default)]
+    artifact_location: Option<SarifArtifactLocation<'a>>,
+    #[serde(default)]
+    region: Option<SarifRegion>,
+}
+
+#[derive(Deserialize)]
+struct SarifArtifactLocation<'a> {
+    #[serde(borrow, default)]
+    uri: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SarifRegion {
+    #[serde(rename = "startLine", default)]
+    start_line: Option<u32>,
+    #[serde(rename = "startColumn", default)]
+    start_column: Option<u32>,
+}
+
+/// Parses OASIS SARIF 2.1.0 JSON reports into unified `Diagnostic` entries using zero-DOM borrowed deserialization.
 pub fn parse_sarif(checker_id: &str, raw: &str) -> Result<Vec<Diagnostic>, CheckerError> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let root: Value = serde_json::from_str(raw).map_err(|err| CheckerError::ParseOutput {
-        checker: checker_id.to_owned(),
-        format: "SARIF 2.1.0".to_owned(),
-        reason: err.to_string(),
-    })?;
+    let root: SarifDoc<'_> =
+        serde_json::from_str(raw).map_err(|err| CheckerError::ParseOutput {
+            checker: checker_id.to_owned(),
+            format: "SARIF 2.1.0".to_owned(),
+            reason: err.to_string(),
+        })?;
 
-    let mut out = Vec::new();
-    let Some(runs) = root.get("runs").and_then(Value::as_array) else {
-        return Ok(out);
+    let Some(runs) = root.runs else {
+        return Ok(Vec::new());
     };
 
+    let total_cap: usize = runs
+        .iter()
+        .map(|r| r.results.as_ref().map_or(0, Vec::len))
+        .sum();
+    let mut out = Vec::with_capacity(total_cap);
+
     for run in runs {
-        let Some(results) = run.get("results").and_then(Value::as_array) else {
+        let Some(results) = run.results else {
             continue;
         };
         for item in results {
             let message = item
-                .pointer("/message/text")
-                .or_else(|| item.pointer("/message/markdown"))
-                .and_then(Value::as_str)
-                .unwrap_or("diagnostic reported")
-                .to_owned();
-            let code = item
-                .get("ruleId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let severity = item
-                .get("level")
-                .and_then(Value::as_str)
-                .map_or(Severity::Warning, Severity::from_token);
+                .message
+                .and_then(|m| m.text.or(m.markdown))
+                .map_or_else(|| "diagnostic reported".to_owned(), Cow::into_owned);
+            let code = item.rule_id.map(Cow::into_owned);
+            let severity = match item.level.as_deref() {
+                Some("error") => Severity::Error,
+                Some("warning") | None => Severity::Warning,
+                Some("note") => Severity::Info,
+                Some("none") => Severity::Hint,
+                Some(other) => Severity::from_token(other),
+            };
             let fix_hint = item
-                .pointer("/fixes/0/description/text")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+                .fixes
+                .and_then(|mut f| (!f.is_empty()).then(|| f.swap_remove(0)))
+                .and_then(|f| f.description)
+                .and_then(|d| d.text)
+                .map(Cow::into_owned);
 
-            let (file, line, col) = extract_sarif_location(item);
-            out.push(
-                Diagnostic::new(file, line, col, severity, checker_id, message)
-                    .with_code(code)
-                    .with_fix_hint(fix_hint),
-            );
+            let (file, line, col) = match item
+                .locations
+                .and_then(|mut locs| (!locs.is_empty()).then(|| locs.swap_remove(0)))
+                .and_then(|loc| loc.physical_location)
+            {
+                Some(phys) => {
+                    let uri = phys
+                        .artifact_location
+                        .as_ref()
+                        .and_then(|a| a.uri.as_deref())
+                        .unwrap_or("");
+                    let cleaned = uri
+                        .strip_prefix("file:///")
+                        .or_else(|| uri.strip_prefix("file://"))
+                        .unwrap_or(uri);
+                    let (ln, cl) = phys.region.map_or((0, 0), |reg| {
+                        (reg.start_line.unwrap_or(0), reg.start_column.unwrap_or(0))
+                    });
+                    (PathBuf::from(cleaned), ln, cl)
+                }
+                None => (PathBuf::new(), 0, 0),
+            };
+
+            out.push(Diagnostic {
+                file,
+                line,
+                col,
+                severity,
+                code,
+                checker: checker_id.to_owned(),
+                message,
+                fix_hint,
+            });
         }
     }
     Ok(out)
-}
-
-fn extract_sarif_location(item: &Value) -> (PathBuf, u32, u32) {
-    let loc = item.pointer("/locations/0/physicalLocation");
-    let uri = loc
-        .and_then(|p| p.pointer("/artifactLocation/uri"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let cleaned = uri
-        .strip_prefix("file:///")
-        .or_else(|| uri.strip_prefix("file://"))
-        .unwrap_or(uri);
-    let line = loc
-        .and_then(|p| p.pointer("/region/startLine"))
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0);
-    let col = loc
-        .and_then(|p| p.pointer("/region/startColumn"))
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0);
-    (PathBuf::from(cleaned), line, col)
 }
 
 /// Parses checker-specific JSON or NDJSON reports.

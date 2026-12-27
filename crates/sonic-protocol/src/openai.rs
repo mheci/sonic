@@ -423,6 +423,32 @@ pub struct EmbeddingResponse {
     pub usage: Usage,
 }
 
+/// Zero-allocation borrowed Server-Sent Event line result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseDataLineRef<'a> {
+    Data(&'a str),
+    Done,
+    Ignore,
+}
+
+/// Parses a single SSE line without heap allocation (e.g. `data: {...}` or `data: [DONE]`).
+#[must_use]
+pub fn parse_sse_data_line_ref(line: &str) -> SseDataLineRef<'_> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let payload = rest.trim();
+        if payload == "[DONE]" {
+            SseDataLineRef::Done
+        } else if payload.is_empty() {
+            SseDataLineRef::Ignore
+        } else {
+            SseDataLineRef::Data(payload)
+        }
+    } else {
+        SseDataLineRef::Ignore
+    }
+}
+
 /// Parsed Server-Sent Event line result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseDataLine {
@@ -434,17 +460,9 @@ pub enum SseDataLine {
 /// Parses a single SSE line (e.g. `data: {...}` or `data: [DONE]`).
 #[must_use]
 pub fn parse_sse_data_line(line: &str) -> SseDataLine {
-    let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("data:") {
-        let payload = rest.trim();
-        if payload == "[DONE]" {
-            SseDataLine::Done
-        } else if payload.is_empty() {
-            SseDataLine::Ignore
-        } else {
-            SseDataLine::Data(payload.to_owned())
-        }
-    } else {
-        SseDataLine::Ignore
+    match parse_sse_data_line_ref(line) {
+        SseDataLineRef::Data(payload) => SseDataLine::Data(payload.to_owned()),
+        SseDataLineRef::Done => SseDataLine::Done,
+        SseDataLineRef::Ignore => SseDataLine::Ignore,
     }
 }

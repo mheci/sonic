@@ -64,7 +64,7 @@ Status SafetensorsModel::open_shard(const std::string& path, uint32_t shard_idx)
 
 #ifdef _WIN32
     HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (fh == INVALID_HANDLE_VALUE) {
         return Status::Error(1, "Failed to open safetensors shard: " + path);
     }
@@ -95,6 +95,9 @@ Status SafetensorsModel::open_shard(const std::string& path, uint32_t shard_idx)
         unmap_shard(sh);
         return Status::Error(4, "mmap failed: " + path);
     }
+#ifdef MADV_SEQUENTIAL
+    (void)madvise(view, static_cast<size_t>(sh.file_size), MADV_SEQUENTIAL);
+#endif
     sh.mapped_ptr = static_cast<const uint8_t*>(view);
 #endif
 
@@ -120,7 +123,11 @@ Status SafetensorsModel::open_shard(const std::string& path, uint32_t shard_idx)
         return Status::Error(7, "Safetensors header is not a JSON object");
     }
 
-    for (const auto& [name, entry] : hdr.as_object()) {
+    const auto& hdr_obj = hdr.as_object();
+    tensors_.reserve(tensors_.size() + hdr_obj.size());
+    tensor_index_.reserve(tensor_index_.size() + hdr_obj.size());
+
+    for (const auto& [name, entry] : hdr_obj) {
         if (name == "__metadata__" || !entry.is_object()) continue;
         TensorMeta tm;
         tm.name = name;

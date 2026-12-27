@@ -1,7 +1,8 @@
 //! Immutable SHA-256 hash-chained JSONL audit log with tamper, truncation, and insertion detection.
 
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -84,28 +85,85 @@ pub struct AuditEntry {
     pub entry_hash: String,
 }
 
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct HashPayload<'a> {
+    seq: u64,
+    timestamp: &'a str,
+    session_id: &'a str,
+    action: &'a str,
+    profile: &'a str,
+    outcome: AuditOutcome,
+    detail: &'a str,
+}
+
+fn compute_hash_hex_stack(prev_hash: &str, payload: &HashPayload<'_>) -> [u8; 64] {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"|");
+    let canonical_tuple = (
+        payload.seq,
+        payload.timestamp,
+        payload.session_id,
+        payload.action,
+        payload.profile,
+        payload.outcome.as_str(),
+        payload.detail,
+    );
+    let _ = serde_json::to_writer(Sha256Writer(&mut hasher), &canonical_tuple);
+    let digest = hasher.finalize();
+    hex_encode_32(&digest.into())
+}
+
 impl AuditEntry {
     /// Computes the deterministic SHA-256 hash `SHA-256(prev_hash || canonical_payload)`.
     #[must_use]
     pub fn compute_hash(&self) -> String {
-        let canonical_payload = serde_json::json!([
-            self.seq,
-            self.timestamp,
-            self.session_id,
-            self.action,
-            self.profile,
-            self.outcome.as_str(),
-            self.detail,
-        ])
-        .to_string();
-
-        let mut hasher = Sha256::new();
-        hasher.update(self.prev_hash.as_bytes());
-        hasher.update(b"|");
-        hasher.update(canonical_payload.as_bytes());
-        let digest = hasher.finalize();
-        hex_encode(&digest)
+        let hex_buf = compute_hash_hex_stack(
+            &self.prev_hash,
+            &HashPayload {
+                seq: self.seq,
+                timestamp: &self.timestamp,
+                session_id: &self.session_id,
+                action: &self.action,
+                profile: &self.profile,
+                outcome: self.outcome,
+                detail: &self.detail,
+            },
+        );
+        String::from_utf8_lossy(&hex_buf).into_owned()
     }
+}
+
+#[derive(Deserialize)]
+struct BorrowedAuditEntry<'a> {
+    seq: u64,
+    #[serde(borrow)]
+    timestamp: Cow<'a, str>,
+    #[serde(borrow)]
+    session_id: Cow<'a, str>,
+    #[serde(borrow)]
+    action: Cow<'a, str>,
+    #[serde(borrow)]
+    profile: Cow<'a, str>,
+    outcome: AuditOutcome,
+    #[serde(borrow)]
+    detail: Cow<'a, str>,
+    #[serde(borrow)]
+    prev_hash: Cow<'a, str>,
+    #[serde(borrow)]
+    entry_hash: Cow<'a, str>,
 }
 
 /// Kind of integrity failure detected by `verify_chain`.
@@ -142,6 +200,8 @@ pub struct AuditVerificationReport {
 #[derive(Debug)]
 struct AuditState {
     path: Option<PathBuf>,
+    writer: Option<File>,
+    line_buf: Vec<u8>,
     entries: Vec<AuditEntry>,
     last_seq: u64,
     last_hash: String,
@@ -160,6 +220,8 @@ impl AuditLog {
         Self {
             state: Arc::new(Mutex::new(AuditState {
                 path: None,
+                writer: None,
+                line_buf: Vec::with_capacity(512),
                 entries: Vec::new(),
                 last_seq: 0,
                 last_hash: GENESIS_HASH.to_owned(),
@@ -176,8 +238,7 @@ impl AuditLog {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut entries = Vec::new();
-        if path.exists() {
+        let (last_seq, last_hash) = if path.exists() {
             let report = verify_jsonl_file(&path)?;
             if !report.valid {
                 let first_msg = report
@@ -189,20 +250,19 @@ impl AuditLog {
                     path.display()
                 )));
             }
-            entries = read_jsonl_entries(&path)?;
+            (report.last_seq, report.head_hash)
         } else {
-            let _ = OpenOptions::new().create(true).append(true).open(&path)?;
-        }
+            (0, GENESIS_HASH.to_owned())
+        };
 
-        let (last_seq, last_hash) = entries.last().map_or_else(
-            || (0, GENESIS_HASH.to_owned()),
-            |e| (e.seq, e.entry_hash.clone()),
-        );
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
 
         Ok(Self {
             state: Arc::new(Mutex::new(AuditState {
                 path: Some(path),
-                entries,
+                writer: Some(file),
+                line_buf: Vec::with_capacity(512),
+                entries: Vec::new(),
                 last_seq,
                 last_hash,
             })),
@@ -224,7 +284,10 @@ impl AuditLog {
 
         let seq = guard.last_seq.saturating_add(1);
         let timestamp = Utc::now().to_rfc3339();
-        let redacted_detail = SecretRedactor::new().redact_str(&record.detail);
+        let redacted_detail = match SecretRedactor::new().redact_cow(&record.detail) {
+            Cow::Borrowed(_) => record.detail,
+            Cow::Owned(scrubbed) => scrubbed,
+        };
         let prev_hash = guard.last_hash.clone();
         let mut entry = AuditEntry {
             seq,
@@ -238,18 +301,27 @@ impl AuditLog {
             entry_hash: String::new(),
         };
         let entry_hash = entry.compute_hash();
-        entry.entry_hash = entry_hash.clone();
+        entry.entry_hash.clone_from(&entry_hash);
 
-        if let Some(ref path) = guard.path {
-            let line = serde_json::to_string(&entry)?;
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            writeln!(file, "{line}")?;
-            file.flush()?;
+        if guard.path.is_some() {
+            let AuditState {
+                ref mut writer,
+                ref mut line_buf,
+                ..
+            } = *guard;
+            if let Some(w) = writer.as_mut() {
+                line_buf.clear();
+                serde_json::to_writer(&mut *line_buf, &entry)?;
+                line_buf.push(b'\n');
+                w.write_all(line_buf)?;
+            }
+            guard.last_seq = seq;
+            guard.last_hash = entry_hash;
+        } else {
+            guard.last_seq = seq;
+            guard.last_hash = entry_hash;
+            guard.entries.push(entry.clone());
         }
-
-        guard.last_seq = seq;
-        guard.last_hash = entry_hash;
-        guard.entries.push(entry.clone());
 
         Ok(entry)
     }
@@ -323,15 +395,28 @@ impl AuditLog {
 /// Verifies a JSONL audit log file from disk, detecting corruption, tampering, insertion, or truncation.
 pub fn verify_jsonl_file(path: &Path) -> Result<AuditVerificationReport, SandboxError> {
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
 
-    let mut entries = Vec::new();
     let mut errors = Vec::new();
+    let mut expected_prev_hash = GENESIS_HASH.to_owned();
+    let mut expected_seq = 1u64;
+    let mut verified_entries = 0usize;
+    let mut valid_index = 0usize;
+    let mut last_seq = 0u64;
+    let mut head_hash = GENESIS_HASH.to_owned();
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line_number = idx + 1;
-        let line = line_res?;
-        if line.trim().is_empty() {
+    let mut line = String::with_capacity(512);
+    let mut line_number = 0usize;
+
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_number += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             errors.push(AuditTamperError {
                 line_number,
                 seq: None,
@@ -340,24 +425,104 @@ pub fn verify_jsonl_file(path: &Path) -> Result<AuditVerificationReport, Sandbox
             });
             continue;
         }
-        match serde_json::from_str::<AuditEntry>(&line) {
-            Ok(entry) => entries.push(entry),
-            Err(err) => errors.push(AuditTamperError {
+
+        let entry = match serde_json::from_str::<BorrowedAuditEntry<'_>>(trimmed) {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(AuditTamperError {
+                    line_number,
+                    seq: None,
+                    kind: AuditTamperKind::CorruptedJson,
+                    message: format!("corrupted JSON entry at line {line_number}: {err}"),
+                });
+                continue;
+            }
+        };
+
+        let mut entry_ok = true;
+        if valid_index == 0 && (entry.seq != 1 || entry.prev_hash.as_ref() != GENESIS_HASH) {
+            entry_ok = false;
+            errors.push(AuditTamperError {
                 line_number,
-                seq: None,
-                kind: AuditTamperKind::CorruptedJson,
-                message: format!("corrupted JSON entry at line {line_number}: {err}"),
-            }),
+                seq: Some(entry.seq),
+                kind: AuditTamperKind::HeadTruncation,
+                message: format!(
+                    "chain does not start at genesis (seq={}, prev_hash={})",
+                    entry.seq, entry.prev_hash
+                ),
+            });
+        } else if valid_index > 0 {
+            if entry.seq != expected_seq {
+                entry_ok = false;
+                errors.push(AuditTamperError {
+                    line_number,
+                    seq: Some(entry.seq),
+                    kind: AuditTamperKind::SequenceGapOrInsertion,
+                    message: format!(
+                        "expected seq {expected_seq} at line {line_number}, found {}",
+                        entry.seq
+                    ),
+                });
+            }
+            if entry.prev_hash.as_ref() != expected_prev_hash {
+                entry_ok = false;
+                errors.push(AuditTamperError {
+                    line_number,
+                    seq: Some(entry.seq),
+                    kind: AuditTamperKind::BrokenHashLink,
+                    message: format!(
+                        "broken prev_hash link at seq {}: expected {}, found {}",
+                        entry.seq, expected_prev_hash, entry.prev_hash
+                    ),
+                });
+            }
         }
+
+        let recomputed_hex = compute_hash_hex_stack(
+            entry.prev_hash.as_ref(),
+            &HashPayload {
+                seq: entry.seq,
+                timestamp: entry.timestamp.as_ref(),
+                session_id: entry.session_id.as_ref(),
+                action: entry.action.as_ref(),
+                profile: entry.profile.as_ref(),
+                outcome: entry.outcome,
+                detail: entry.detail.as_ref(),
+            },
+        );
+        if entry.entry_hash.as_bytes() != recomputed_hex {
+            entry_ok = false;
+            let recomputed = String::from_utf8_lossy(&recomputed_hex);
+            errors.push(AuditTamperError {
+                line_number,
+                seq: Some(entry.seq),
+                kind: AuditTamperKind::HashMismatch,
+                message: format!(
+                    "payload hash mismatch at seq {}: expected {}, stored {}",
+                    entry.seq, recomputed, entry.entry_hash
+                ),
+            });
+        }
+
+        if entry_ok {
+            verified_entries += 1;
+        }
+        valid_index += 1;
+        expected_prev_hash.clear();
+        expected_prev_hash.push_str(entry.entry_hash.as_ref());
+        expected_seq = entry.seq.saturating_add(1);
+        last_seq = entry.seq;
+        head_hash.clear();
+        head_hash.push_str(entry.entry_hash.as_ref());
     }
 
-    let mut report = verify_entries(&entries);
-    if !errors.is_empty() {
-        report.valid = false;
-        errors.extend(report.errors);
-        report.errors = errors;
-    }
-    Ok(report)
+    Ok(AuditVerificationReport {
+        valid: errors.is_empty(),
+        verified_entries,
+        last_seq,
+        head_hash,
+        errors,
+    })
 }
 
 /// Verifies an in-memory slice of `AuditEntry` records against the SHA-256 hash chain.
@@ -458,12 +623,12 @@ fn read_jsonl_entries(path: &Path) -> Result<Vec<AuditEntry>, SandboxError> {
     Ok(entries)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
     const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(LUT[usize::from(b >> 4)] as char);
-        out.push(LUT[usize::from(b & 0x0f)] as char);
+    let mut out = [0u8; 64];
+    for (idx, &b) in bytes.iter().enumerate() {
+        out[idx * 2] = LUT[usize::from(b >> 4)];
+        out[idx * 2 + 1] = LUT[usize::from(b & 0x0f)];
     }
     out
 }

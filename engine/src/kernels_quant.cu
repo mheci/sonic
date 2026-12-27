@@ -101,11 +101,17 @@ __global__ void kernel_quantize_q8_1(
     const int q = (d > 0.0f) ? __float2int_rn(fminf(fmaxf(v * inv_d, -127.0f), 127.0f)) : 0;
     const int sumi = warp_reduce_sum_i32(q);
 
+    const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    const uint32_t q1 = __shfl_down_sync(0xFFFFFFFFu, qb, 1);
+    const uint32_t q2 = __shfl_down_sync(0xFFFFFFFFu, qb, 2);
+    const uint32_t q3 = __shfl_down_sync(0xFFFFFFFFu, qb, 3);
+
     BlockQ8_1& dst = out[b];
-    dst.qs[lane] = static_cast<int8_t>(q);
+    if ((lane & 3) == 0) {
+        reinterpret_cast<uint32_t*>(dst.qs)[lane >> 2] = qb | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
     if (lane == 0) {
-        dst.d = d;
-        dst.s = d * static_cast<float>(sumi);
+        *reinterpret_cast<float2*>(&dst.d) = make_float2(d, d * static_cast<float>(sumi));
     }
 }
 
@@ -137,13 +143,9 @@ __global__ void kernel_rms_norm_to_q8_1(
     __shared__ float smem[8];
     if (lane == 0) smem[wid] = ss;
     __syncthreads();
-    if (wid == 0) {
-        float t = (lane < 8) ? smem[lane] : 0.0f;
-        t = warp_reduce_sum(t);
-        if (lane == 0) smem[0] = rsqrtf(t / static_cast<float>(K) + eps);
-    }
-    __syncthreads();
-    const float inv_rms = smem[0];
+    // Single-barrier parallel warp reduction (eliminates 2nd __syncthreads() across 85+ calls/step!)
+    const float t = warp_reduce_sum((lane < 8) ? smem[lane] : 0.0f);
+    const float inv_rms = rsqrtf(t / static_cast<float>(K) + eps);
 
     for (int b = wid; b < n_blocks; b += 8) {
         const int idx = (b << 5) + lane;
@@ -156,11 +158,17 @@ __global__ void kernel_rms_norm_to_q8_1(
         const int q = (d > 0.0f) ? __float2int_rn(fminf(fmaxf(val * inv_d, -127.0f), 127.0f)) : 0;
         const int sumi = warp_reduce_sum_i32(q);
 
+        const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+        const uint32_t q1 = __shfl_down_sync(0xFFFFFFFFu, qb, 1);
+        const uint32_t q2 = __shfl_down_sync(0xFFFFFFFFu, qb, 2);
+        const uint32_t q3 = __shfl_down_sync(0xFFFFFFFFu, qb, 3);
+
         BlockQ8_1& dst = qrow[b];
-        dst.qs[lane] = static_cast<int8_t>(q);
+        if ((lane & 3) == 0) {
+            reinterpret_cast<uint32_t*>(dst.qs)[lane >> 2] = qb | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
         if (lane == 0) {
-            dst.d = d;
-            dst.s = d * static_cast<float>(sumi);
+            *reinterpret_cast<float2*>(&dst.d) = make_float2(d, d * static_cast<float>(sumi));
         }
     }
 }
@@ -620,7 +628,103 @@ __global__ void kernel_gemv_fp8_rowwise_m1(
     }
 }
 
-// Fast 128-bit uint4 BF16 M=1 GEMV (2 rows/warp -> accelerates MTP 128 MB lm_head & PLE proj!)
+// Zero-barrier L1-resident 128-bit uint4 BF16 x F32 exact GEMM for M=2..16!
+// Loads W (uint4) for ROWS_PER_WARP rows into registers (2x MLP) and shares each L1-cached
+// float4 X load across all ROWS_PER_WARP rows, preserving 100% exact F32 input precision.
+template <int MAX_M, int ROWS_PER_WARP, bool EXACT = false>
+__global__ void kernel_gemv_bf16_vec(
+    const __nv_bfloat16* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_block = blockDim.x >> 5;
+    const int row0 = (blockIdx.x * warps_per_block + warp_id) * ROWS_PER_WARP;
+    if (row0 >= N) return;
+
+    const __nv_bfloat16* rps[ROWS_PER_WARP];
+    bool has_row[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        has_row[r] = (row0 + r < N);
+        rps[r] = has_row[r] ? (W + static_cast<size_t>(row0 + r) * K) : (W + static_cast<size_t>(row0) * K);
+    }
+
+    float acc[ROWS_PER_WARP][MAX_M];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[r][m] = 0.0f;
+    }
+
+    const int K8 = K >> 3;
+    for (int i = lane; i < K8; i += 32) {
+        float2 f0[ROWS_PER_WARP], f1[ROWS_PER_WARP], f2[ROWS_PER_WARP], f3[ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            if (has_row[r]) {
+                const uint4 wp = __ldg(reinterpret_cast<const uint4*>(rps[r]) + i);
+                __nv_bfloat162 b0, b1, b2, b3;
+                memcpy(&b0, &wp.x, 4); memcpy(&b1, &wp.y, 4);
+                memcpy(&b2, &wp.z, 4); memcpy(&b3, &wp.w, 4);
+                f0[r] = __bfloat1622float2(b0);
+                f1[r] = __bfloat1622float2(b1);
+                f2[r] = __bfloat1622float2(b2);
+                f3[r] = __bfloat1622float2(b3);
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (EXACT || m < M) {
+                const float4* xm4 = reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K);
+                const float4 xa = __ldg(xm4 + 2 * i);
+                const float4 xb = __ldg(xm4 + 2 * i + 1);
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                    if (has_row[r]) {
+                        acc[r][m] += f0[r].x * xa.x + f0[r].y * xa.y + f1[r].x * xa.z + f1[r].y * xa.w +
+                                     f2[r].x * xb.x + f2[r].y * xb.y + f3[r].x * xb.z + f3[r].y * xb.w;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int k = (K8 << 3) + lane; k < K; k += 32) {
+        float wv[ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            wv[r] = has_row[r] ? __bfloat162float(__ldg(rps[r] + k)) : 0.0f;
+        }
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (EXACT || m < M) {
+                const float xv = __ldg(X + static_cast<size_t>(m) * K + k);
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                    if (has_row[r]) acc[r][m] += wv[r] * xv;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        if (has_row[r]) {
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (EXACT || m < M) {
+                    const float sum = warp_reduce_sum(acc[r][m]);
+                    if (lane == 0) Y[static_cast<size_t>(m) * N + (row0 + r)] = sum;
+                }
+            }
+        }
+    }
+}
+
+// Fast 128-bit uint4 BF16 M=1 GEMV (4 rows/warp -> saturates GDDR6 bandwidth on 55 MiB PLE proj!)
 __global__ void kernel_gemv_bf16_m1(
     const __nv_bfloat16* __restrict__ W,
     const float* __restrict__ X,
@@ -628,23 +732,26 @@ __global__ void kernel_gemv_bf16_m1(
     int N, int K) {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 4 + warp_id) * 2;
+    const int row0 = (blockIdx.x * 4 + warp_id) * 4;
     if (row0 >= N) return;
-    const bool has_row1 = (row0 + 1 < N);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    const bool has1 = (row0 + 1 < N);
+    const bool has2 = (row0 + 2 < N);
+    const bool has3 = (row0 + 3 < N);
 
     const __nv_bfloat16* rp0 = W + static_cast<size_t>(row0) * K;
-    const __nv_bfloat16* rp1 = has_row1 ? (rp0 + K) : rp0;
+    const __nv_bfloat16* rp1 = has1 ? (rp0 + K) : rp0;
+    const __nv_bfloat16* rp2 = has2 ? (rp0 + static_cast<size_t>(2) * K) : rp0;
+    const __nv_bfloat16* rp3 = has3 ? (rp0 + static_cast<size_t>(3) * K) : rp0;
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-
-    const int K8 = K >> 3; // 8 BF16s per 128-bit uint4 load!
+    const int K8 = K >> 3;
     for (int i = lane; i < K8; i += 32) {
         const float4 xa = __ldg(reinterpret_cast<const float4*>(X) + 2 * i);
         const float4 xb = __ldg(reinterpret_cast<const float4*>(X) + 2 * i + 1);
 
-        {
-            const uint4 wp = __ldg(reinterpret_cast<const uint4*>(rp0) + i);
+        auto dot_row = [&](const __nv_bfloat16* rp, float& acc) {
+            const uint4 wp = __ldg(reinterpret_cast<const uint4*>(rp) + i);
             __nv_bfloat162 b0, b1, b2, b3;
             memcpy(&b0, &wp.x, 4); memcpy(&b1, &wp.y, 4);
             memcpy(&b2, &wp.z, 4); memcpy(&b3, &wp.w, 4);
@@ -652,35 +759,27 @@ __global__ void kernel_gemv_bf16_m1(
             const float2 f1 = __bfloat1622float2(b1);
             const float2 f2 = __bfloat1622float2(b2);
             const float2 f3 = __bfloat1622float2(b3);
-            acc0 += f0.x * xa.x + f0.y * xa.y + f1.x * xa.z + f1.y * xa.w +
-                    f2.x * xb.x + f2.y * xb.y + f3.x * xb.z + f3.y * xb.w;
-        }
-        if (has_row1) {
-            const uint4 wp = __ldg(reinterpret_cast<const uint4*>(rp1) + i);
-            __nv_bfloat162 b0, b1, b2, b3;
-            memcpy(&b0, &wp.x, 4); memcpy(&b1, &wp.y, 4);
-            memcpy(&b2, &wp.z, 4); memcpy(&b3, &wp.w, 4);
-            const float2 f0 = __bfloat1622float2(b0);
-            const float2 f1 = __bfloat1622float2(b1);
-            const float2 f2 = __bfloat1622float2(b2);
-            const float2 f3 = __bfloat1622float2(b3);
-            acc1 += f0.x * xa.x + f0.y * xa.y + f1.x * xa.z + f1.y * xa.w +
-                    f2.x * xb.x + f2.y * xb.y + f3.x * xb.z + f3.y * xb.w;
-        }
+            acc += f0.x * xa.x + f0.y * xa.y + f1.x * xa.z + f1.y * xa.w +
+                   f2.x * xb.x + f2.y * xb.y + f3.x * xb.z + f3.y * xb.w;
+        };
+        dot_row(rp0, acc0);
+        if (has1) dot_row(rp1, acc1);
+        if (has2) dot_row(rp2, acc2);
+        if (has3) dot_row(rp3, acc3);
     }
 
     for (int k = (K8 << 3) + lane; k < K; k += 32) {
         const float xv = __ldg(X + k);
         acc0 += __bfloat162float(__ldg(rp0 + k)) * xv;
-        if (has_row1) acc1 += __bfloat162float(__ldg(rp1 + k)) * xv;
+        if (has1) acc1 += __bfloat162float(__ldg(rp1 + k)) * xv;
+        if (has2) acc2 += __bfloat162float(__ldg(rp2 + k)) * xv;
+        if (has3) acc3 += __bfloat162float(__ldg(rp3 + k)) * xv;
     }
 
-    acc0 = warp_reduce_sum(acc0);
-    if (lane == 0) Y[row0] = acc0;
-    if (has_row1) {
-        acc1 = warp_reduce_sum(acc1);
-        if (lane == 0) Y[row0 + 1] = acc1;
-    }
+    acc0 = warp_reduce_sum(acc0); if (lane == 0) Y[row0] = acc0;
+    if (has1) { acc1 = warp_reduce_sum(acc1); if (lane == 0) Y[row0 + 1] = acc1; }
+    if (has2) { acc2 = warp_reduce_sum(acc2); if (lane == 0) Y[row0 + 2] = acc2; }
+    if (has3) { acc3 = warp_reduce_sum(acc3); if (lane == 0) Y[row0 + 3] = acc3; }
 }
 
 __device__ __forceinline__ void decode_q4k_scale_min(const uint8_t* scales, int j,
@@ -1281,6 +1380,22 @@ __global__ void kernel_dequant_q8_0(
     dst[static_cast<size_t>(b) * 32 + lane] = cast_out<OutT>(d * static_cast<float>(q));
 }
 
+__global__ void kernel_vec_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t n) {
+    const int64_t i4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t n4 = n >> 2;
+    if (i4 < n4) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(src) + i4);
+        __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 pack;
+        memcpy(&pack.x, &b0, 4);
+        memcpy(&pack.y, &b1, 4);
+        reinterpret_cast<uint2*>(dst)[i4] = pack;
+    } else if (i4 == n4) {
+        for (int64_t k = n4 << 2; k < n; ++k) dst[k] = __float2bfloat16(src[k]);
+    }
+}
+
 // Vectorized 4-element-per-thread F32 <-> F16 casts & F16 GeGLU
 __global__ void kernel_vec_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
     const int64_t i4 = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x);
@@ -1433,6 +1548,14 @@ void launch_dequant(const void* src, DType dtype, OutT* dst, int N, int K, float
                     break;
                 }
             }
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+                if (scale == 1.0f && (nelem & 3) == 0) {
+                    const int64_t n4 = nelem >> 2;
+                    kernel_vec_f32_to_bf16<<<static_cast<int>((n4 + 255) / 256), 256, 0, stream>>>(
+                        static_cast<const float*>(src), dst, nelem);
+                    break;
+                }
+            }
             kernel_cast_linear<float, OutT><<<static_cast<int>((nelem + 255) / 256), 256, 0, stream>>>(
                 static_cast<const float*>(src), dst, nelem, scale);
             break;
@@ -1547,6 +1670,36 @@ __global__ void kernel_get_rows_linear(
     const int32_t tok = ids[row_out];
     const InT* src = table + static_cast<size_t>(tok) * K;
     float* dst = out + static_cast<size_t>(row_out) * K;
+    if ((K & 3) == 0) {
+        const int K4 = K >> 2;
+        float4* __restrict__ dst4 = reinterpret_cast<float4*>(dst);
+        if constexpr (std::is_same_v<InT, float>) {
+            const float4* __restrict__ src4 = reinterpret_cast<const float4*>(src);
+            for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+                const float4 v = __ldg(src4 + i);
+                dst4[i] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+            }
+            return;
+        } else if constexpr (std::is_same_v<InT, __half>) {
+            const uint2* __restrict__ src4 = reinterpret_cast<const uint2*>(src);
+            for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+                const uint2 p = __ldg(src4 + i);
+                __half2 h0, h1; memcpy(&h0, &p.x, 4); memcpy(&h1, &p.y, 4);
+                const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+                dst4[i] = make_float4(f0.x * scale, f0.y * scale, f1.x * scale, f1.y * scale);
+            }
+            return;
+        } else if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
+            const uint2* __restrict__ src4 = reinterpret_cast<const uint2*>(src);
+            for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+                const uint2 p = __ldg(src4 + i);
+                __nv_bfloat162 b0, b1; memcpy(&b0, &p.x, 4); memcpy(&b1, &p.y, 4);
+                const float2 f0 = __bfloat1622float2(b0), f1 = __bfloat1622float2(b1);
+                dst4[i] = make_float4(f0.x * scale, f0.y * scale, f1.x * scale, f1.y * scale);
+            }
+            return;
+        }
+    }
     for (int i = threadIdx.x; i < K; i += blockDim.x) {
         float v = 0.0f;
         if constexpr (std::is_same_v<InT, float>) v = src[i];
@@ -1736,9 +1889,31 @@ void dispatch_gemv(const void* W, DType w_dtype, const float* X, float* Y,
             return;
         }
         if (w_dtype == DType::BF16) {
-            const int blocks = (N + 7) / 8;
+            const int blocks = (N + 15) / 16; // 4 warps * 4 rows = 16 rows/block
             kernel_gemv_bf16_m1<<<blocks, 128, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(W), X, Y, N, K);
+            return;
+        }
+    }
+    if (w_dtype == DType::BF16) {
+        if constexpr (MAX_M == 4) {
+            kernel_gemv_bf16_vec<4, 2, false><<<(N + 15) / 16, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(W), X, Y, M, N, K);
+            return;
+        }
+        if constexpr (MAX_M == 5) {
+            kernel_gemv_bf16_vec<5, 2, true><<<(N + 15) / 16, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(W), X, Y, 5, N, K);
+            return;
+        }
+        if constexpr (MAX_M == 8) {
+            if (M == 8) {
+                kernel_gemv_bf16_vec<8, 2, true><<<(N + 15) / 16, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(W), X, Y, 8, N, K);
+            } else {
+                kernel_gemv_bf16_vec<8, 2, false><<<(N + 15) / 16, 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(W), X, Y, M, N, K);
+            }
             return;
         }
     }

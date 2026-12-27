@@ -836,3 +836,82 @@ fn theme_layout_validation_and_wasm_workspace_path_jail_enforcement() {
 
     let _ = fs::remove_dir_all(&ws_dir);
 }
+
+#[test]
+fn theme_and_60hz_ui_dsl_resolution_microbenchmark() {
+    let base_toml = ThemeSheet::obsidian_dark()
+        .to_toml_string()
+        .expect("serialize theme toml");
+    let tel = ExtTelemetry {
+        decode_tok_per_sec: 168.42,
+        vram_used_bytes: 3 * 1024 * 1024 * 1024,
+        model_loaded: true,
+        mtp_loaded: true,
+        ..ExtTelemetry::default()
+    };
+
+    let tree = UiNodeSpec::card(
+        "Engine {{theme.name}} ({{theme.palette.accent}})",
+        vec![
+            UiNodeSpec::row(vec![
+                UiNodeSpec::metric("Decode", "{{telemetry.decode_tok_per_sec}} tok/s"),
+                UiNodeSpec::metric("VRAM", "{{telemetry.vram_pct}}%"),
+                UiNodeSpec::badge("{{state.phase}}", ToneToken::Success),
+            ]),
+            UiNodeSpec::ProgressBar {
+                label: Some("VRAM {{telemetry.vram_used_gb}} GiB".into()),
+                value: 0.0,
+                max: 100.0,
+                tone: Some(ToneToken::Accent),
+                show_percentage: true,
+                bind: Some("telemetry.vram_pct".into()),
+                style: sonic_ext::StyleSpec::default(),
+            },
+            UiNodeSpec::Toggle {
+                label: "MTP Speculative".into(),
+                checked: false,
+                action_id: "toggle_mtp".into(),
+                bind: Some("telemetry.mtp_loaded".into()),
+                disabled: false,
+                style: sonic_ext::StyleSpec::default(),
+            },
+            UiNodeSpec::Text {
+                text: "Hidden when unloaded".into(),
+                size: None,
+                tone: None,
+                weight: None,
+                monospace: true,
+                bind: Some("state.detail".into()),
+                style: sonic_ext::StyleSpec {
+                    visible_bind: Some("telemetry.model_loaded".into()),
+                    ..sonic_ext::StyleSpec::default()
+                },
+            },
+        ],
+    );
+
+    let mut state = std::collections::BTreeMap::new();
+    state.insert("phase".to_owned(), json!("CUDA_GRAPH"));
+    state.insert("detail".to_owned(), json!("14/14 greedy exact"));
+
+    let started = std::time::Instant::now();
+    let mut parsed_theme = ThemeSheet::obsidian_dark();
+    for _ in 0..200 {
+        parsed_theme = ThemeSheet::from_toml_str(&base_toml).expect("parse theme toml");
+    }
+    let mut resolved = tree.clone();
+    for _ in 0..2_000 {
+        let ctx = BindingContext::new(&tel, &state, &parsed_theme);
+        resolved = tree.resolve(&ctx);
+    }
+    let elapsed = started.elapsed();
+
+    let rendered = resolved.to_json_string().expect("resolved json");
+    assert!(rendered.contains("168.42 tok/s"));
+    assert!(rendered.contains("#38BDF8"));
+    assert!(rendered.contains("14/14 greedy exact"));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "200 TOML theme parses + 2,000 60Hz DSL frame resolutions took {elapsed:?}"
+    );
+}

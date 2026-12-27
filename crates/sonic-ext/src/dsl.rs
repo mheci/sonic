@@ -2,6 +2,7 @@
 //! and reactive state/telemetry/theme bindings.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -617,9 +618,7 @@ impl UiNodeSpec {
         if let Some(path) = vis_bind {
             let negated = path.strip_prefix('!');
             let lookup_path = negated.unwrap_or(path).trim();
-            let truthy = ctx
-                .lookup(lookup_path)
-                .is_some_and(|val| value_is_truthy(&val));
+            let truthy = ctx.path_is_truthy(lookup_path);
             if negated.is_some() { !truthy } else { truthy }
         } else {
             true
@@ -690,11 +689,7 @@ impl UiNodeSpec {
                 bind,
                 style,
             } => {
-                let bound_text = bind
-                    .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .map(|v| value_to_display_string(&v))
-                    .unwrap_or_else(|| ctx.interpolate(text));
+                let bound_text = ctx.resolve_string_or_template(bind.as_deref(), text);
                 Self::Text {
                     text: bound_text,
                     size: *size,
@@ -714,11 +709,7 @@ impl UiNodeSpec {
                 bind,
                 style,
             } => {
-                let bound_value = bind
-                    .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .map(|v| value_to_display_string(&v))
-                    .unwrap_or_else(|| ctx.interpolate(value));
+                let bound_value = ctx.resolve_string_or_template(bind.as_deref(), value);
                 Self::Metric {
                     label: ctx.interpolate(label),
                     value: bound_value,
@@ -740,8 +731,7 @@ impl UiNodeSpec {
             } => {
                 let bound_val = bind
                     .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .and_then(|v| v.as_f64())
+                    .and_then(|p| ctx.lookup_f64(p))
                     .unwrap_or(*value);
                 Self::ProgressBar {
                     label: label.as_ref().map(|l| ctx.interpolate(l)),
@@ -805,8 +795,7 @@ impl UiNodeSpec {
             } => {
                 let bound_checked = bind
                     .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .map(|v| value_is_truthy(&v))
+                    .and_then(|p| ctx.lookup_truthy_opt(p))
                     .unwrap_or(*checked);
                 Self::Toggle {
                     label: ctx.interpolate(label),
@@ -826,11 +815,7 @@ impl UiNodeSpec {
                 multiline,
                 style,
             } => {
-                let bound_value = bind
-                    .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .map(|v| value_to_display_string(&v))
-                    .unwrap_or_else(|| ctx.interpolate(value));
+                let bound_value = ctx.resolve_string_or_template(bind.as_deref(), value);
                 Self::Input {
                     label: label.as_ref().map(|l| ctx.interpolate(l)),
                     placeholder: placeholder.as_ref().map(|p| ctx.interpolate(p)),
@@ -847,11 +832,7 @@ impl UiNodeSpec {
                 bind,
                 style,
             } => {
-                let bound_label = bind
-                    .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .map(|v| value_to_display_string(&v))
-                    .unwrap_or_else(|| ctx.interpolate(label));
+                let bound_label = ctx.resolve_string_or_template(bind.as_deref(), label);
                 Self::Badge {
                     label: bound_label,
                     tone: *tone,
@@ -866,11 +847,7 @@ impl UiNodeSpec {
                 bind,
                 style,
             } => {
-                let bound_code = bind
-                    .as_deref()
-                    .and_then(|p| ctx.lookup(p))
-                    .map(|v| value_to_display_string(&v))
-                    .unwrap_or_else(|| ctx.interpolate(code));
+                let bound_code = ctx.resolve_string_or_template(bind.as_deref(), code);
                 Self::CodeBlock {
                     code: bound_code,
                     language: language.clone(),
@@ -1045,17 +1022,17 @@ impl ExtTelemetry {
     }
 }
 
-/// Evaluation context for resolving declarative `UiNodeSpec` bindings (`telemetry.*`, `state.*`, `theme.*`).
+/// Zero-allocation evaluation context for resolving declarative `UiNodeSpec` bindings
+/// (`telemetry.*`, `state.*`, `theme.*`) at 60 Hz without constructing JSON DOM trees.
 pub struct BindingContext<'a> {
     pub telemetry: &'a ExtTelemetry,
     pub state: &'a BTreeMap<String, Value>,
     pub theme: &'a ThemeSheet,
-    telemetry_json: Value,
-    theme_json: Value,
 }
 
 impl<'a> BindingContext<'a> {
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         telemetry: &'a ExtTelemetry,
         state: &'a BTreeMap<String, Value>,
         theme: &'a ThemeSheet,
@@ -1064,8 +1041,6 @@ impl<'a> BindingContext<'a> {
             telemetry,
             state,
             theme,
-            telemetry_json: telemetry.to_json_value(),
-            theme_json: serde_json::to_value(theme).unwrap_or(Value::Null),
         }
     }
 
@@ -1073,13 +1048,83 @@ impl<'a> BindingContext<'a> {
     pub fn lookup(&self, path: &str) -> Option<Value> {
         let trimmed = path.trim();
         if let Some(rest) = trimmed.strip_prefix("state.") {
-            lookup_in_state(self.state, rest)
+            lookup_in_state_ref(self.state, rest).cloned()
         } else if let Some(rest) = trimmed.strip_prefix("telemetry.") {
-            lookup_json_path(&self.telemetry_json, rest)
+            lookup_telemetry_value(self.telemetry, rest)
         } else if let Some(rest) = trimmed.strip_prefix("theme.") {
-            lookup_json_path(&self.theme_json, rest)
+            lookup_theme_value(self.theme, rest)
         } else {
-            lookup_in_state(self.state, trimmed)
+            lookup_in_state_ref(self.state, trimmed).cloned()
+        }
+    }
+
+    fn lookup_f64(&self, path: &str) -> Option<f64> {
+        let trimmed = path.trim();
+        if let Some(rest) = trimmed.strip_prefix("state.") {
+            lookup_in_state_ref(self.state, rest).and_then(Value::as_f64)
+        } else if let Some(rest) = trimmed.strip_prefix("telemetry.") {
+            lookup_telemetry_f64(self.telemetry, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("theme.") {
+            lookup_theme_f64(self.theme, rest)
+        } else {
+            lookup_in_state_ref(self.state, trimmed).and_then(Value::as_f64)
+        }
+    }
+
+    fn lookup_truthy_opt(&self, path: &str) -> Option<bool> {
+        let trimmed = path.trim();
+        if let Some(rest) = trimmed.strip_prefix("state.") {
+            lookup_in_state_ref(self.state, rest).map(value_is_truthy)
+        } else if let Some(rest) = trimmed.strip_prefix("telemetry.") {
+            lookup_telemetry_truthy(self.telemetry, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("theme.") {
+            lookup_theme_str(self.theme, rest)
+                .map(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false"))
+                .or_else(|| lookup_theme_f64(self.theme, rest).map(|f| f != 0.0))
+        } else {
+            lookup_in_state_ref(self.state, trimmed).map(value_is_truthy)
+        }
+    }
+
+    fn path_is_truthy(&self, path: &str) -> bool {
+        self.lookup_truthy_opt(path).unwrap_or(false)
+    }
+
+    fn resolve_string_or_template(&self, bind: Option<&str>, fallback_template: &str) -> String {
+        if let Some(path) = bind {
+            let mut out = String::new();
+            if self.write_path_display(path, &mut out) {
+                return out;
+            }
+        }
+        self.interpolate(fallback_template)
+    }
+
+    fn write_path_display(&self, path: &str, out: &mut String) -> bool {
+        let trimmed = path.trim();
+        if let Some(rest) = trimmed.strip_prefix("state.") {
+            if let Some(val) = lookup_in_state_ref(self.state, rest) {
+                write_value_display(val, out);
+                return true;
+            }
+            false
+        } else if let Some(rest) = trimmed.strip_prefix("telemetry.") {
+            write_telemetry_display(self.telemetry, rest, out)
+        } else if let Some(rest) = trimmed.strip_prefix("theme.") {
+            if let Some(s) = lookup_theme_str(self.theme, rest) {
+                out.push_str(s);
+                return true;
+            }
+            if let Some(f) = lookup_theme_f64(self.theme, rest) {
+                write_f64_display(f, out);
+                return true;
+            }
+            false
+        } else if let Some(val) = lookup_in_state_ref(self.state, trimmed) {
+            write_value_display(val, out);
+            true
+        } else {
+            false
         }
     }
 
@@ -1095,9 +1140,7 @@ impl<'a> BindingContext<'a> {
             let after_open = &rest[start + 2..];
             if let Some(end) = after_open.find("}}") {
                 let expr = after_open[..end].trim();
-                if let Some(val) = self.lookup(expr) {
-                    out.push_str(&value_to_display_string(&val));
-                } else {
+                if !self.write_path_display(expr, &mut out) {
                     out.push_str("{{");
                     out.push_str(expr);
                     out.push_str("}}");
@@ -1113,16 +1156,16 @@ impl<'a> BindingContext<'a> {
     }
 }
 
-fn lookup_in_state(state: &BTreeMap<String, Value>, path: &str) -> Option<Value> {
+fn lookup_in_state_ref<'a>(state: &'a BTreeMap<String, Value>, path: &str) -> Option<&'a Value> {
     if let Some(direct) = state.get(path) {
-        return Some(direct.clone());
+        return Some(direct);
     }
     let (head, tail) = path.split_once('.')?;
     let root = state.get(head)?;
-    lookup_json_path(root, tail)
+    lookup_json_path_ref(root, tail)
 }
 
-fn lookup_json_path(root: &Value, path: &str) -> Option<Value> {
+fn lookup_json_path_ref<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
     for seg in path.split('.') {
         match cur {
@@ -1136,7 +1179,261 @@ fn lookup_json_path(root: &Value, path: &str) -> Option<Value> {
             _ => return None,
         }
     }
-    Some(cur.clone())
+    Some(cur)
+}
+
+fn lookup_telemetry_f64(tel: &ExtTelemetry, field: &str) -> Option<f64> {
+    match field {
+        "timestamp_us" => Some(tel.timestamp_us as f64),
+        "vram_used_bytes" => Some(tel.vram_used_bytes as f64),
+        "vram_total_bytes" => Some(tel.vram_total_bytes as f64),
+        "ram_cache_bytes" => Some(tel.ram_cache_bytes as f64),
+        "nvme_bytes_read" => Some(tel.nvme_bytes_read as f64),
+        "nvme_read_ops" => Some(tel.nvme_read_ops as f64),
+        "nvme_bandwidth_gbps" => Some(tel.nvme_bandwidth_gbps),
+        "prefill_tok_per_sec" => Some(tel.prefill_tok_per_sec),
+        "decode_tok_per_sec" => Some(tel.decode_tok_per_sec),
+        "mtp_acceptance_rate" => Some(tel.mtp_acceptance_rate),
+        "mtp_speedup" => Some(tel.mtp_speedup),
+        "kv_pages_vram" => Some(f64::from(tel.kv_pages_vram)),
+        "kv_pages_ram" => Some(f64::from(tel.kv_pages_ram)),
+        "kv_pages_nvme" => Some(f64::from(tel.kv_pages_nvme)),
+        "kv_pages_total" => Some(f64::from(tel.kv_pages_total)),
+        "active_sequences" => Some(f64::from(tel.active_sequences)),
+        "cuda_graph_hits" => Some(f64::from(tel.cuda_graph_hits)),
+        "gpu_temp_c" => Some(f64::from(tel.gpu_temp_c)),
+        "gpu_util_pct" => Some(f64::from(tel.gpu_util_pct)),
+        "session_tokens_used" => Some(tel.session_tokens_used as f64),
+        "session_token_budget" => Some(tel.session_token_budget as f64),
+        "vram_used_gb" => Some(tel.vram_used_gb()),
+        "vram_total_gb" => Some(tel.vram_total_gb()),
+        "vram_pct" => Some(tel.vram_pct()),
+        "token_budget_pct" => Some(tel.token_budget_pct()),
+        _ => None,
+    }
+}
+
+fn lookup_telemetry_truthy(tel: &ExtTelemetry, field: &str) -> Option<bool> {
+    match field {
+        "model_loaded" => Some(tel.model_loaded),
+        "mmproj_loaded" => Some(tel.mmproj_loaded),
+        "mtp_loaded" => Some(tel.mtp_loaded),
+        "tier_mode" => {
+            Some(!tel.tier_mode.is_empty() && !tel.tier_mode.eq_ignore_ascii_case("false"))
+        }
+        "kv_dtype" => Some(!tel.kv_dtype.is_empty() && !tel.kv_dtype.eq_ignore_ascii_case("false")),
+        _ => lookup_telemetry_f64(tel, field).map(|f| f != 0.0),
+    }
+}
+
+fn write_telemetry_display(tel: &ExtTelemetry, field: &str, out: &mut String) -> bool {
+    match field {
+        "timestamp_us" => {
+            let _ = write!(out, "{}", tel.timestamp_us);
+            true
+        }
+        "vram_used_bytes" => {
+            let _ = write!(out, "{}", tel.vram_used_bytes);
+            true
+        }
+        "vram_total_bytes" => {
+            let _ = write!(out, "{}", tel.vram_total_bytes);
+            true
+        }
+        "ram_cache_bytes" => {
+            let _ = write!(out, "{}", tel.ram_cache_bytes);
+            true
+        }
+        "nvme_bytes_read" => {
+            let _ = write!(out, "{}", tel.nvme_bytes_read);
+            true
+        }
+        "nvme_read_ops" => {
+            let _ = write!(out, "{}", tel.nvme_read_ops);
+            true
+        }
+        "kv_pages_vram" => {
+            let _ = write!(out, "{}", tel.kv_pages_vram);
+            true
+        }
+        "kv_pages_ram" => {
+            let _ = write!(out, "{}", tel.kv_pages_ram);
+            true
+        }
+        "kv_pages_nvme" => {
+            let _ = write!(out, "{}", tel.kv_pages_nvme);
+            true
+        }
+        "kv_pages_total" => {
+            let _ = write!(out, "{}", tel.kv_pages_total);
+            true
+        }
+        "active_sequences" => {
+            let _ = write!(out, "{}", tel.active_sequences);
+            true
+        }
+        "cuda_graph_hits" => {
+            let _ = write!(out, "{}", tel.cuda_graph_hits);
+            true
+        }
+        "gpu_temp_c" => {
+            let _ = write!(out, "{}", tel.gpu_temp_c);
+            true
+        }
+        "gpu_util_pct" => {
+            let _ = write!(out, "{}", tel.gpu_util_pct);
+            true
+        }
+        "session_tokens_used" => {
+            let _ = write!(out, "{}", tel.session_tokens_used);
+            true
+        }
+        "session_token_budget" => {
+            let _ = write!(out, "{}", tel.session_token_budget);
+            true
+        }
+        "tier_mode" => {
+            out.push_str(&tel.tier_mode);
+            true
+        }
+        "kv_dtype" => {
+            out.push_str(&tel.kv_dtype);
+            true
+        }
+        "model_loaded" => {
+            out.push_str(if tel.model_loaded { "true" } else { "false" });
+            true
+        }
+        "mmproj_loaded" => {
+            out.push_str(if tel.mmproj_loaded { "true" } else { "false" });
+            true
+        }
+        "mtp_loaded" => {
+            out.push_str(if tel.mtp_loaded { "true" } else { "false" });
+            true
+        }
+        _ => {
+            if let Some(f) = lookup_telemetry_f64(tel, field) {
+                write_f64_display(f, out);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn lookup_telemetry_value(tel: &ExtTelemetry, field: &str) -> Option<Value> {
+    match field {
+        "timestamp_us" => Some(Value::from(tel.timestamp_us)),
+        "vram_used_bytes" => Some(Value::from(tel.vram_used_bytes)),
+        "vram_total_bytes" => Some(Value::from(tel.vram_total_bytes)),
+        "ram_cache_bytes" => Some(Value::from(tel.ram_cache_bytes)),
+        "nvme_bytes_read" => Some(Value::from(tel.nvme_bytes_read)),
+        "nvme_read_ops" => Some(Value::from(tel.nvme_read_ops)),
+        "kv_pages_vram" => Some(Value::from(tel.kv_pages_vram)),
+        "kv_pages_ram" => Some(Value::from(tel.kv_pages_ram)),
+        "kv_pages_nvme" => Some(Value::from(tel.kv_pages_nvme)),
+        "kv_pages_total" => Some(Value::from(tel.kv_pages_total)),
+        "active_sequences" => Some(Value::from(tel.active_sequences)),
+        "cuda_graph_hits" => Some(Value::from(tel.cuda_graph_hits)),
+        "gpu_temp_c" => Some(Value::from(tel.gpu_temp_c)),
+        "gpu_util_pct" => Some(Value::from(tel.gpu_util_pct)),
+        "session_tokens_used" => Some(Value::from(tel.session_tokens_used)),
+        "session_token_budget" => Some(Value::from(tel.session_token_budget)),
+        "tier_mode" => Some(Value::String(tel.tier_mode.clone())),
+        "kv_dtype" => Some(Value::String(tel.kv_dtype.clone())),
+        "model_loaded" => Some(Value::Bool(tel.model_loaded)),
+        "mmproj_loaded" => Some(Value::Bool(tel.mmproj_loaded)),
+        "mtp_loaded" => Some(Value::Bool(tel.mtp_loaded)),
+        _ => lookup_telemetry_f64(tel, field).map(Value::from),
+    }
+}
+
+fn lookup_theme_str<'a>(theme: &'a ThemeSheet, path: &str) -> Option<&'a str> {
+    match path {
+        "id" => Some(&theme.id),
+        "name" => Some(&theme.name),
+        "author" => Some(&theme.author),
+        "variant" => Some(theme.variant.as_str()),
+        "version" => Some(&theme.version),
+        "typography.font_sans" => Some(&theme.typography.font_sans),
+        "typography.font_mono" => Some(&theme.typography.font_mono),
+        _ => {
+            let slot = path.strip_prefix("palette.")?;
+            match slot {
+                "bg" => Some(&theme.palette.bg),
+                "surface" => Some(&theme.palette.surface),
+                "surface_elevated" => Some(&theme.palette.surface_elevated),
+                "border" => Some(&theme.palette.border),
+                "text" => Some(&theme.palette.text),
+                "text_muted" => Some(&theme.palette.text_muted),
+                "accent" => Some(&theme.palette.accent),
+                "accent_secondary" => Some(&theme.palette.accent_secondary),
+                "success" => Some(&theme.palette.success),
+                "warning" => Some(&theme.palette.warning),
+                "danger" => Some(&theme.palette.danger),
+                "code_bg" => Some(&theme.palette.code_bg),
+                "diff_add" => Some(&theme.palette.diff_add),
+                "diff_del" => Some(&theme.palette.diff_del),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn lookup_theme_f64(theme: &ThemeSheet, path: &str) -> Option<f64> {
+    let val: f32 = match path {
+        "typography.xs" => theme.typography.xs,
+        "typography.sm" => theme.typography.sm,
+        "typography.base" => theme.typography.base,
+        "typography.md" => theme.typography.md,
+        "typography.lg" => theme.typography.lg,
+        "typography.xl" => theme.typography.xl,
+        "typography.xxl" => theme.typography.xxl,
+        "typography.display" => theme.typography.display,
+        "typography.line_height" => theme.typography.line_height,
+        "typography.mono_line_height" => theme.typography.mono_line_height,
+        "radii.none" => theme.radii.none,
+        "radii.sm" => theme.radii.sm,
+        "radii.md" => theme.radii.md,
+        "radii.lg" => theme.radii.lg,
+        "radii.xl" => theme.radii.xl,
+        "radii.pill" => theme.radii.pill,
+        "spacing.xxs" => theme.spacing.xxs,
+        "spacing.xs" => theme.spacing.xs,
+        "spacing.sm" => theme.spacing.sm,
+        "spacing.md" => theme.spacing.md,
+        "spacing.lg" => theme.spacing.lg,
+        "spacing.xl" => theme.spacing.xl,
+        "spacing.xxl" => theme.spacing.xxl,
+        "effects.glass_opacity" => theme.effects.glass_opacity,
+        "effects.backdrop_blur_px" => theme.effects.backdrop_blur_px,
+        "effects.glow_radius_px" => theme.effects.glow_radius_px,
+        "effects.glow_intensity" => theme.effects.glow_intensity,
+        "effects.shadow_elevation" => theme.effects.shadow_elevation,
+        "effects.scanline_opacity" => theme.effects.scanline_opacity,
+        "effects.animation_speed" => theme.effects.animation_speed,
+        _ => return None,
+    };
+    Some(f64::from(val))
+}
+
+fn lookup_theme_value(theme: &ThemeSheet, path: &str) -> Option<Value> {
+    if let Some(s) = lookup_theme_str(theme, path) {
+        return Some(Value::String(s.to_owned()));
+    }
+    if let Some(f) = lookup_theme_f64(theme, path) {
+        return Some(Value::from(f));
+    }
+    match path {
+        "palette" => serde_json::to_value(&theme.palette).ok(),
+        "typography" => serde_json::to_value(&theme.typography).ok(),
+        "radii" => serde_json::to_value(&theme.radii).ok(),
+        "spacing" => serde_json::to_value(&theme.spacing).ok(),
+        "effects" => serde_json::to_value(&theme.effects).ok(),
+        _ => None,
+    }
 }
 
 fn value_is_truthy(val: &Value) -> bool {
@@ -1150,26 +1447,38 @@ fn value_is_truthy(val: &Value) -> bool {
     }
 }
 
-fn value_to_display_string(val: &Value) -> String {
+fn write_f64_display(f: f64, out: &mut String) {
+    if (f - f.round()).abs() < 1e-9 {
+        let _ = write!(out, "{f:.0}");
+    } else {
+        let _ = write!(out, "{f:.2}");
+    }
+}
+
+fn write_value_display(val: &Value, out: &mut String) {
     match val {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
+        Value::Null => {}
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                i.to_string()
+                let _ = write!(out, "{i}");
             } else if let Some(u) = n.as_u64() {
-                u.to_string()
+                let _ = write!(out, "{u}");
             } else if let Some(f) = n.as_f64() {
-                if (f - f.round()).abs() < 1e-9 {
-                    format!("{f:.0}")
-                } else {
-                    format!("{f:.2}")
-                }
+                write_f64_display(f, out);
             } else {
-                n.to_string()
+                let _ = write!(out, "{n}");
             }
         }
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => out.push_str(s),
+        other => {
+            let _ = write!(out, "{other}");
+        }
     }
+}
+
+fn value_to_display_string(val: &Value) -> String {
+    let mut out = String::new();
+    write_value_display(val, &mut out);
+    out
 }

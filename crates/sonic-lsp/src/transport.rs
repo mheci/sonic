@@ -16,13 +16,23 @@ pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Writes a framed JSON-RPC payload to an async writer and flushes immediately.
+/// Writes a framed JSON-RPC payload to an async writer and flushes immediately without copying `payload`.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), LspError> {
-    let wire = encode_frame(payload);
-    writer.write_all(&wire).await?;
+    let mut header = [0u8; 48];
+    let header_len = {
+        let mut cursor = &mut header[..];
+        std::io::Write::write_fmt(
+            &mut cursor,
+            format_args!("Content-Length: {}\r\n\r\n", payload.len()),
+        )?;
+        let remaining = cursor.len();
+        48 - remaining
+    };
+    writer.write_all(&header[..header_len]).await?;
+    writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
 }

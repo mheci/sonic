@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     std::string user_prompt;
     bool raw_mode = false;
     bool want_mtp = false;
+    bool do_warmup = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -50,6 +51,15 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-k") gen_req.mtp_draft_tokens = std::stoi(next());
         else if (a == "--spec-tree") gen_req.use_spec_tree = true;
         else if (a == "--spec-hybrid") gen_req.use_spec_hybrid = true;
+        else if (a == "--no-spec") {
+            want_mtp = false;
+            gen_req.use_spec_tree = false;
+            gen_req.use_spec_hybrid = false;
+        }
+        else if (a == "--no-spec-tree") gen_req.use_spec_tree = false;
+        else if (a == "--no-spec-hybrid") gen_req.use_spec_hybrid = false;
+        else if (a == "--warmup") do_warmup = true;
+        else if (a == "--no-warmup") do_warmup = false;
         else if (a == "--prompt" || a == "-p") user_prompt = next();
         else if (a == "--system") system_prompt = next();
         else if (a == "--image") {
@@ -73,7 +83,8 @@ int main(int argc, char** argv) {
         else if (a == "--raw") raw_mode = true;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: sonic-cli --model <gguf|safetensors> --prompt <text> "
-                        "[--image <path>] [--audio <wav>] [--mtp [path]] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
+                        "[--image <path>] [--audio <wav>] [--mtp [path]] [--spec-tree] [--spec-hybrid] "
+                        "[--no-spec] [--warmup] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
                         "[--kv-dtype f16|fp8|q8] [--ctx 4096] [--max-tokens 128] [--temp 0.0]\n");
             return 0;
         }
@@ -92,6 +103,23 @@ int main(int argc, char** argv) {
     }
 
     gen_req.use_mtp = want_mtp;
+    if (do_warmup) {
+        sonic::GenerateRequest wreq;
+        wreq.prompt = "Hi";
+        wreq.max_tokens = 2;
+        wreq.sampling.temperature = 0.0f;
+        wreq.use_mtp = false;
+        wreq.reuse_prefix_kv = false;
+        sonic::GenerateResult wres;
+        (void)engine.generate(wreq, wres);
+        if (want_mtp && engine.mtp().is_loaded()) {
+            wreq.use_mtp = true;
+            wreq.use_spec_tree = gen_req.use_spec_tree;
+            wreq.use_spec_hybrid = gen_req.use_spec_hybrid;
+            (void)engine.generate(wreq, wres);
+        }
+        engine.kv_cache().clear();
+    }
     if (raw_mode) {
         gen_req.prompt = user_prompt;
     } else {

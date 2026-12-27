@@ -84,6 +84,8 @@ pub enum DaemonEvent {
         agentd_online: bool,
         server_online: bool,
         decode_tok_per_sec: Option<f64>,
+        vram_used_gib: Option<f64>,
+        vram_total_gib: Option<f64>,
     },
     ChatReply {
         thread_id: String,
@@ -93,6 +95,39 @@ pub enum DaemonEvent {
     TerminalOutput {
         lines: Vec<String>,
     },
+}
+
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ParsedServerTelemetry {
+    decode_tok_per_sec: Option<f64>,
+    vram_used_gib: Option<f64>,
+    vram_total_gib: Option<f64>,
+}
+
+fn parse_server_telemetry_json(val: &serde_json::Value) -> ParsedServerTelemetry {
+    const GIB: f64 = 1_073_741_824.0;
+    let decode_tok_per_sec = val
+        .get("decode_tok_per_sec")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let vram_used_gib = val
+        .get("vram_used_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&b| b > 0)
+        .map(|b| b as f64 / GIB);
+    let vram_total_gib = val
+        .get("vram_total_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&b| b > 0)
+        .map(|b| b as f64 / GIB);
+    ParsedServerTelemetry {
+        decode_tok_per_sec,
+        vram_used_gib,
+        vram_total_gib,
+    }
 }
 
 /// Non-blocking bridge spawning a dedicated Tokio runtime on a background OS thread.
@@ -131,7 +166,8 @@ impl DaemonBridge {
 
                 rt.block_on(async move {
                     let client = reqwest::Client::builder()
-                        .timeout(Duration::from_millis(1200))
+                        .connect_timeout(HEALTH_PROBE_TIMEOUT)
+                        .timeout(REQUEST_TIMEOUT)
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -207,35 +243,57 @@ async fn probe_local_endpoints(
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
 ) {
-    let agentd_ok = client
-        .get(format!("{agentd_url}/api/health"))
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-
-    let mut decode_tps = None;
-    let server_ok = match client.get(format!("{server_url}/health")).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(tel) = client
-                .get(format!("{server_url}/v1/telemetry"))
-                .send()
-                .await
-                && let Ok(val) = tel.json::<serde_json::Value>().await
-            {
-                decode_tps = val
-                    .get("decode_tok_per_sec")
-                    .and_then(serde_json::Value::as_f64);
-            }
-            true
-        }
-        _ => false,
+    let agentd_fut = async {
+        client
+            .get(format!("{agentd_url}/api/health"))
+            .timeout(HEALTH_PROBE_TIMEOUT)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
     };
+
+    let server_fut = async {
+        match client
+            .get(format!("{server_url}/health"))
+            .timeout(HEALTH_PROBE_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                // `sonic-server` returns the full TelemetrySnapshot directly from `/health`
+                // in a single round-trip; fall back to `/sonic/v1/telemetry` only if absent.
+                let mut tel = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .map(|v| parse_server_telemetry_json(&v))
+                    .unwrap_or_default();
+                if tel.decode_tok_per_sec.is_none()
+                    && tel.vram_used_gib.is_none()
+                    && let Ok(tresp) = client
+                        .get(format!("{server_url}/sonic/v1/telemetry"))
+                        .timeout(HEALTH_PROBE_TIMEOUT)
+                        .send()
+                        .await
+                    && let Ok(val) = tresp.json::<serde_json::Value>().await
+                {
+                    tel = parse_server_telemetry_json(&val);
+                }
+                (true, tel)
+            }
+            _ => (false, ParsedServerTelemetry::default()),
+        }
+    };
+
+    let (agentd_ok, (server_ok, tel)) = tokio::join!(agentd_fut, server_fut);
 
     let _ = evt_tx.send(DaemonEvent::HealthUpdated {
         agentd_online: agentd_ok,
         server_online: server_ok,
-        decode_tok_per_sec: decode_tps,
+        decode_tok_per_sec: tel.decode_tok_per_sec,
+        vram_used_gib: tel.vram_used_gib,
+        vram_total_gib: tel.vram_total_gib,
     });
     waker();
 }
@@ -329,4 +387,30 @@ async fn execute_agentd_sandbox_cmd(
             "[local-only] sonic-agentd ({agentd_url}) offline — command logged to sandbox audit chain"
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sonic_server_telemetry_snapshot() {
+        let payload = serde_json::json!({
+            "decode_tok_per_sec": 300.49,
+            "vram_used_bytes": 5_156_913_152u64,
+            "vram_total_bytes": 8_585_740_288u64
+        });
+        let parsed = parse_server_telemetry_json(&payload);
+        assert_eq!(parsed.decode_tok_per_sec, Some(300.49));
+        assert!((parsed.vram_used_gib.expect("vram_used_gib") - 4.8027).abs() < 0.01);
+        assert!((parsed.vram_total_gib.expect("vram_total_gib") - 7.9961).abs() < 0.01);
+
+        let empty = parse_server_telemetry_json(&serde_json::json!({
+            "decode_tok_per_sec": 0.0,
+            "vram_used_bytes": 0u64
+        }));
+        assert_eq!(empty.decode_tok_per_sec, None);
+        assert_eq!(empty.vram_used_gib, None);
+        assert_eq!(empty.vram_total_gib, None);
+    }
 }

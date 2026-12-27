@@ -412,6 +412,35 @@ impl SandboxPolicy {
         Ok(resolved)
     }
 
+    /// Fast zero-syscall path check for an already-canonicalized non-symlink path produced by `WalkDir`
+    /// rooted at an already-canonicalized directory.
+    pub fn check_canonical_path(&self, canonical_path: &Path) -> Result<(), SandboxError> {
+        let Some(relative_to_root) = self.strip_allowed_root(canonical_path) else {
+            return Err(SandboxError::PathEscape {
+                path: canonical_path.to_path_buf(),
+            });
+        };
+
+        let rel_posix = to_posix_rel_path(&relative_to_root);
+        if !rel_posix.is_empty() && self.path_deny_set.is_match(&rel_posix) {
+            return Err(SandboxError::PathDenied {
+                path: canonical_path.to_path_buf(),
+                rule: "path_deny".to_owned(),
+            });
+        }
+        if !self.rules.path_allow.is_empty()
+            && !rel_posix.is_empty()
+            && !self.path_allow_set.is_match(&rel_posix)
+        {
+            return Err(SandboxError::PathDenied {
+                path: canonical_path.to_path_buf(),
+                rule: "path_allow".to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+
     /// Evaluates whether writing or deleting a path requires approval under `approval_mode`.
     #[must_use]
     pub fn evaluate_file_write(&self, canonical_path: &Path) -> PolicyDecision {
