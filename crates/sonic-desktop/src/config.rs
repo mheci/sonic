@@ -27,10 +27,10 @@ impl KvQuantMode {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Fp16 => "FP16",
-            Self::Fp8E4m3 => "FP8 E4M3",
-            Self::Q8_0 => "Q8_0",
-            Self::Q4_0 => "Q4_0",
+            Self::Fp16 => "Off (Best)",
+            Self::Fp8E4m3 => "Balanced",
+            Self::Q8_0 => "Compact",
+            Self::Q4_0 => "Maximum",
         }
     }
 
@@ -59,9 +59,9 @@ impl GpuOffloadTier {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::FullVram => "100% VRAM",
-            Self::Hybrid3Tier => "3-Tier VRAM+RAM",
-            Self::AutoFit => "Auto-fit",
+            Self::FullVram => "All on GPU",
+            Self::Hybrid3Tier => "Share GPU + RAM",
+            Self::AutoFit => "Automatic",
         }
     }
 
@@ -127,9 +127,9 @@ impl NetworkIsolation {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::LoopbackOnly => "Loopback 127.0.0.1 only",
-            Self::PackageRegistries => "Loopback + registries",
-            Self::PromptOnEgress => "Prompt on egress",
+            Self::LoopbackOnly => "Blocked (Local only)",
+            Self::PackageRegistries => "Package stores only",
+            Self::PromptOnEgress => "Ask first",
         }
     }
 
@@ -161,9 +161,9 @@ impl FilesystemJailMode {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::WorkspaceOnly => "Workspace jail (rw)",
-            Self::WorkspaceAndCaches => "Workspace + tool caches",
-            Self::ReadOnlyAudit => "Read-only audit",
+            Self::WorkspaceOnly => "This folder only",
+            Self::WorkspaceAndCaches => "Folder + build caches",
+            Self::ReadOnlyAudit => "Read-only",
         }
     }
 
@@ -294,12 +294,21 @@ impl SettingsSection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::LocalLlm => "Local LLM & Perf",
-            Self::Sandbox => "Sandbox & Runtime",
-            Self::Projects => "Projects & Dirs",
-            Self::Appearance => "Appearance & Locale",
+            Self::LocalLlm => "Models & Speed",
+            Self::Sandbox => "Safety & Limits",
+            Self::Projects => "Project Folders",
+            Self::Appearance => "Look & Shortcuts",
         }
     }
+}
+
+fn default_installed_models() -> Vec<String> {
+    vec![
+        "gemma-4-e4b-q4k".to_owned(),
+        "gemma-4-26b-a4b".to_owned(),
+        "qwen3-coder-30b".to_owned(),
+        "deepseek-r1-14b".to_owned(),
+    ]
 }
 
 /// Root persisted Sonic desktop & CLI configuration (`~/.sonic/config.toml`).
@@ -309,6 +318,8 @@ pub struct SonicConfig {
     pub sandbox: CustomSandboxPrefs,
     pub projects: Vec<ProjectWorkspaceEntry>,
     pub font_scale_pct: u16,
+    #[serde(default = "default_installed_models")]
+    pub installed_models: Vec<String>,
 }
 
 impl SonicConfig {
@@ -351,6 +362,7 @@ impl SonicConfig {
                 },
             ],
             font_scale_pct: 100,
+            installed_models: default_installed_models(),
         }
     }
 

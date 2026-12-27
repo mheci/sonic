@@ -127,6 +127,25 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("light", scene_light),
 ];
 
+/// Launches the interactive GPU-rendered Sonic Desktop GUI window.
+pub fn launch_desktop_gui() {
+    #[cfg(windows)]
+    unsafe extern "system" {
+        fn FreeConsole() -> i32;
+    }
+
+    #[cfg(windows)]
+    if std::env::var_os("SONIC_KEEP_CONSOLE").is_none() {
+        // SAFETY: FreeConsole is a standard Win32 no-arg FFI call that safely detaches
+        // the calling process from its console (no-op returning 0 if not attached).
+        unsafe {
+            let _ = FreeConsole();
+        }
+    }
+
+    rune::run(build_app_spec());
+}
+
 /// Builds the live interactive `AppSpec<SonicLinuxApp>` for `sonic-desktop`.
 #[must_use]
 pub fn build_app_spec() -> AppSpec<SonicLinuxApp> {

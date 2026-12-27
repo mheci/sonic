@@ -39,6 +39,36 @@ use crate::state::DaemonState;
 /// Default bind address for `sonic-agentd`.
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:11436";
 
+/// Runs the local Sonic background daemon on `host:port` until Ctrl+C.
+pub async fn run_daemon(
+    host: &str,
+    port: u16,
+    workspace_root: std::path::PathBuf,
+    data_dir: Option<std::path::PathBuf>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut config = crate::DaemonConfig::for_workspace(workspace_root);
+    if let Some(dir) = data_dir {
+        config.data_dir = dir;
+    }
+    let state = DaemonState::initialize(config)?;
+    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!(
+        "sonic server listening on http://{} (workspace: {})",
+        listener.local_addr()?,
+        state.workspace_root.display()
+    );
+    let router = build_router(state.clone());
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("received shutdown signal, stopping sonic server");
+        })
+        .await?;
+    state.shutdown().await;
+    Ok(())
+}
+
 /// Builds the complete Axum `Router` backed by `state`.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let cors = CorsLayer::new()

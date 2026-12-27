@@ -442,3 +442,127 @@ fn cli_config_and_projects_roundtrip() {
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn cli_unified_binary_desktop_check_plain_models_and_default_repl() {
+    let ws = temp_dir("unified-ws");
+    let home = temp_dir("unified-home");
+    let ws_str = ws.display().to_string();
+    let home_str = home.display().to_string();
+
+    // 1. Unified `sonic desktop --check`
+    let desk_json = parse_stdout_json(&run_sonic(&["desktop", "--check"]));
+    assert_eq!(desk_json["status"], "ok");
+
+    // 2. Plain-English `sonic models` lifecycle: find -> install -> load -> swap -> memory -> unload -> remove
+    let found = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "models",
+        "find",
+        "llama",
+        "--json",
+    ]));
+    assert!(found.as_array().is_some_and(|a| !a.is_empty()));
+
+    let installed = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "models",
+        "install",
+        "llama-3.3-8b-q4k",
+        "--json",
+    ]));
+    assert_eq!(installed["installed"], "llama-3.3-8b-q4k");
+
+    let loaded = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "models",
+        "load",
+        "llama-3.3-8b-q4k",
+        "--json",
+    ]));
+    assert_eq!(loaded["loaded"], "llama-3.3-8b-q4k");
+
+    let swapped = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "models",
+        "swap",
+        "gemma-4-e4b-q4k",
+        "--json",
+    ]));
+    assert_eq!(swapped["loaded"], "gemma-4-e4b-q4k");
+
+    let mem = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "models",
+        "memory",
+        "smart",
+        "--json",
+    ]));
+    assert_eq!(mem["gpu_offload"], "Hybrid3Tier");
+
+    let unloaded = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "models",
+        "unload",
+        "--json",
+    ]));
+    assert!(unloaded["loaded"].is_null());
+
+    // 3. Plain-English `sonic settings set`
+    let fast_off = parse_stdout_json(&run_sonic(&[
+        "--workspace",
+        &ws_str,
+        "--home",
+        &home_str,
+        "settings",
+        "set",
+        "fast-mode",
+        "off",
+        "--json",
+    ]));
+    assert_eq!(fast_off["updated"], "fast-mode");
+
+    // 4. Plain-English `sonic benchmark --json`
+    let bench_json = parse_stdout_json(&run_sonic(&["benchmark", "--json"]));
+    assert!(bench_json["benchmarks"].as_array().is_some());
+
+    // 5. Default bare `sonic` runs interactive CLI engine cleanly on piped input
+    let mut child = Command::new(sonic_bin())
+        .args(["--workspace", &ws_str, "--home", &home_str])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn default sonic CLI engine");
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(stdin, "/help").expect("write /help");
+        writeln!(stdin, "/exit").expect("write /exit");
+    }
+    let out = child.wait_with_output().expect("wait default sonic");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Local CLI Engine"));
+    assert!(stdout.contains("/swap <name>"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&home);
+}

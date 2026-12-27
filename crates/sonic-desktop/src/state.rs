@@ -224,6 +224,8 @@ pub struct SonicLinuxApp {
     pub palette_input: TextEdit,
     pub terminal_input: TextEdit,
     pub project_dir_input: TextEdit,
+    pub model_install_input: TextEdit,
+    pub model_loaded: bool,
     pub settings_section: SettingsSection,
     pub working_expanded: bool,
     pub subagents_expanded: bool,
@@ -280,6 +282,8 @@ impl SonicLinuxApp {
             palette_input: TextEdit::new(""),
             terminal_input: TextEdit::new(""),
             project_dir_input: TextEdit::new(""),
+            model_install_input: TextEdit::new(""),
+            model_loaded: true,
             settings_section: SettingsSection::LocalLlm,
             working_expanded: true,
             subagents_expanded: true,
@@ -910,6 +914,63 @@ impl SonicLinuxApp {
         } else {
             0.0
         };
+    }
+
+    pub fn install_model_from_input(&mut self) {
+        let name = self.model_install_input.text.trim().to_owned();
+        if name.is_empty() {
+            self.last_notice =
+                Some("Enter a model name to install (e.g. llama-3.3-8b).".to_owned());
+            return;
+        }
+        let entry = if name.contains("·") {
+            name.clone()
+        } else {
+            format!("{name} · local")
+        };
+        if !self.available_models.iter().any(|m| m == &entry) {
+            self.available_models.push(entry);
+        }
+        if !self.config.installed_models.iter().any(|m| m == &name) {
+            self.config.installed_models.push(name.clone());
+        }
+        self.model_install_input.text.clear();
+        self.model_install_input.focus = 0;
+        self.model_install_input.anchor = 0;
+        self.harness
+            .audit_log
+            .append("model.install", &name, "ALLOW");
+        self.last_notice = Some(format!("Installed local model `{name}`."));
+    }
+
+    pub fn load_or_swap_model(&mut self, idx: usize) {
+        if idx < self.available_models.len() {
+            let prev = self.active_model().to_owned();
+            let was_loaded = self.model_loaded;
+            self.active_model_idx = idx;
+            self.model_loaded = true;
+            let next = self.active_model().to_owned();
+            self.config.engine.default_model = next.clone();
+            if let Some(thr) = self.inbox.selected_mut() {
+                thr.model = next.clone();
+            }
+            self.harness.audit_log.append("model.load", &next, "ALLOW");
+            self.last_notice = Some(if was_loaded && prev != next {
+                format!("Swapped model to `{next}`.")
+            } else {
+                format!("Loaded `{next}`.")
+            });
+        }
+    }
+
+    pub fn unload_active_model(&mut self) {
+        let prev = self.active_model().to_owned();
+        self.model_loaded = false;
+        self.config.engine.default_model.clear();
+        self.harness
+            .audit_log
+            .append("model.unload", &prev, "ALLOW");
+        self.last_notice = Some(format!("Unloaded `{prev}` and freed memory."));
     }
 }
 

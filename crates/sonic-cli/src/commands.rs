@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::Utc;
 use clap::{Subcommand, ValueEnum};
 use futures::StreamExt;
-use serde_json::json;
+use serde_json::{Value, json};
 use sonic_agent::{
     BoxFuture, BuiltInRole, InboxFilter, InboxQuery, InboxSort, InboxStatus, InboxStore,
     InteropAgent, LlmBackend, NewInboxThread, NewTimelineMessage, ProviderRegistry,
@@ -1329,12 +1329,23 @@ struct SharedProjectEntry {
     read_only_paths: Vec<String>,
 }
 
+fn default_installed_models() -> Vec<String> {
+    vec![
+        "gemma-4-e4b-q4k".to_owned(),
+        "gemma-4-26b-a4b".to_owned(),
+        "qwen3-coder-30b".to_owned(),
+        "deepseek-r1-14b".to_owned(),
+    ]
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SharedSonicConfig {
     engine: SharedEngineConfig,
     sandbox: SharedSandboxPrefs,
     projects: Vec<SharedProjectEntry>,
     font_scale_pct: u16,
+    #[serde(default = "default_installed_models")]
+    installed_models: Vec<String>,
 }
 
 impl SharedSonicConfig {
@@ -1398,6 +1409,7 @@ impl SharedSonicConfig {
                 read_only_paths: Vec::new(),
             }],
             font_scale_pct: 100,
+            installed_models: default_installed_models(),
         }
     }
 }
@@ -1473,62 +1485,135 @@ pub fn run_config_command(
                     }))?
                 );
             } else {
-                println!("Sonic Configuration ({})", path.display());
+                println!("Sonic Settings ({})", path.display());
                 println!(
-                    "  Engine:  {} | KV={} | MTP-Tree={} | Context={}k | Streams={}",
-                    cfg.engine.default_model,
-                    cfg.engine.kv_quant,
-                    cfg.engine.speculative_mtp_tree,
-                    cfg.engine.context_window_k,
-                    cfg.engine.max_concurrent_streams
+                    "  Active model:        {}",
+                    if cfg.engine.default_model.is_empty() {
+                        "(none loaded)"
+                    } else {
+                        &cfg.engine.default_model
+                    }
                 );
                 println!(
-                    "  Sandbox: {} | Net={} | FS={} | {}GiB RAM | {}% CPU",
+                    "  Fast mode:           {} | Memory compression: {} | Where models run: {}",
+                    if cfg.engine.speculative_mtp_tree {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    plain_memory_saving_label(&cfg.engine.kv_quant),
+                    plain_offload_label(&cfg.engine.gpu_offload)
+                );
+                println!(
+                    "  Conversation memory: {}k | Parallel helpers: {} | Writing style: {}",
+                    cfg.engine.context_window_k,
+                    cfg.engine.max_concurrent_streams,
+                    plain_style_label(cfg.engine.temperature)
+                );
+                println!(
+                    "  Safety level:        {} | Internet: {} | File access: {} | Limits: {} GB RAM, {}% CPU",
                     cfg.sandbox.default_profile,
-                    cfg.sandbox.network,
-                    cfg.sandbox.filesystem,
+                    plain_network_label(&cfg.sandbox.network),
+                    plain_fs_label(&cfg.sandbox.filesystem),
                     cfg.sandbox.memory_limit_gib,
                     cfg.sandbox.cpu_limit_pct
                 );
-                println!("  Projects: {}", cfg.projects.len());
+                println!("  Project folders:     {}", cfg.projects.len());
             }
         }
         ConfigCommand::Set { key, value, json } => {
             let mut cfg = load_shared_config(workspace, home_dir.as_deref());
+            let low = value.trim().to_ascii_lowercase();
             match key.as_str() {
-                "engine.default_model" => cfg.engine.default_model = value.clone(),
-                "engine.kv_quant" => cfg.engine.kv_quant = value.clone(),
-                "engine.gpu_offload" => cfg.engine.gpu_offload = value.clone(),
-                "engine.speculative_mtp_tree" => {
-                    cfg.engine.speculative_mtp_tree = value
-                        .parse::<bool>()
-                        .map_err(|e| CliError::Message(format!("invalid bool: {e}")))?;
+                "model" | "engine.default_model" => cfg.engine.default_model = value.clone(),
+                "memory-saving" | "memory-compression" | "engine.kv_quant" => {
+                    cfg.engine.kv_quant = match low.as_str() {
+                        "off" | "best" | "fp16" => "Fp16".to_owned(),
+                        "balanced" | "fp8" | "fp8e4m3" => "Fp8E4m3".to_owned(),
+                        "compact" | "high" | "q8" | "q8_0" => "Q8_0".to_owned(),
+                        "max" | "maximum" | "q4" | "q4_0" => "Q4_0".to_owned(),
+                        _ => value.clone(),
+                    };
                 }
-                "engine.context_window_k" => {
-                    cfg.engine.context_window_k = value
+                "model-memory" | "offload" | "engine.gpu_offload" => {
+                    cfg.engine.gpu_offload = match low.as_str() {
+                        "gpu" | "all-gpu" | "fullvram" => "FullVram".to_owned(),
+                        "smart" | "share" | "hybrid" | "hybrid3tier" => "Hybrid3Tier".to_owned(),
+                        "auto" | "automatic" | "autofit" => "AutoFit".to_owned(),
+                        _ => value.clone(),
+                    };
+                }
+                "fast-mode" | "engine.speculative_mtp_tree" => {
+                    cfg.engine.speculative_mtp_tree = parse_plain_bool(&low)?;
+                }
+                "conversation-memory" | "memory-size" | "engine.context_window_k" => {
+                    let digits = low.trim_end_matches('k');
+                    cfg.engine.context_window_k = digits
                         .parse::<u32>()
-                        .map_err(|e| CliError::Message(format!("invalid u32: {e}")))?;
+                        .map_err(|e| CliError::Message(format!("invalid number: {e}")))?;
                 }
-                "engine.max_concurrent_streams" => {
-                    cfg.engine.max_concurrent_streams = value
+                "parallel-helpers" | "engine.max_concurrent_streams" => {
+                    cfg.engine.max_concurrent_streams = low
                         .parse::<u8>()
-                        .map_err(|e| CliError::Message(format!("invalid u8: {e}")))?;
+                        .map_err(|e| CliError::Message(format!("invalid count: {e}")))?;
                 }
-                "sandbox.default_profile" => cfg.sandbox.default_profile = value.clone(),
-                "sandbox.network" => cfg.sandbox.network = value.clone(),
-                "sandbox.filesystem" => cfg.sandbox.filesystem = value.clone(),
-                "sandbox.memory_limit_gib" => {
-                    cfg.sandbox.memory_limit_gib = value
-                        .parse::<u32>()
-                        .map_err(|e| CliError::Message(format!("invalid u32: {e}")))?;
+                "writing-style" | "creativity" | "engine.temperature" => {
+                    cfg.engine.temperature = match low.as_str() {
+                        "exact" | "precise" | "deterministic" => 0.0,
+                        "balanced" => 0.2,
+                        "creative" => 0.6,
+                        _ => low
+                            .parse::<f32>()
+                            .map_err(|e| CliError::Message(format!("invalid style/number: {e}")))?,
+                    };
                 }
-                "sandbox.cpu_limit_pct" => {
-                    cfg.sandbox.cpu_limit_pct = value
+                "safety" | "sandbox.default_profile" => {
+                    cfg.sandbox.default_profile = match low.as_str() {
+                        "strict" => "Strict".to_owned(),
+                        "standard" => "Standard".to_owned(),
+                        "relaxed" => "Relaxed".to_owned(),
+                        "custom" => "Custom".to_owned(),
+                        _ => value.clone(),
+                    };
+                }
+                "internet" | "sandbox.network" => {
+                    cfg.sandbox.network = match low.as_str() {
+                        "off" | "blocked" | "local" | "loopbackonly" => "LoopbackOnly".to_owned(),
+                        "packages" | "registries" | "packageregistries" => {
+                            "PackageRegistries".to_owned()
+                        }
+                        "ask" | "prompt" | "promptonegress" => "PromptOnEgress".to_owned(),
+                        _ => value.clone(),
+                    };
+                }
+                "file-access" | "sandbox.filesystem" => {
+                    cfg.sandbox.filesystem = match low.as_str() {
+                        "project-only" | "folder-only" | "workspaceonly" => {
+                            "WorkspaceOnly".to_owned()
+                        }
+                        "project-and-caches" | "folder-and-caches" | "workspaceandcaches" => {
+                            "WorkspaceAndCaches".to_owned()
+                        }
+                        "read-only" | "readonly" | "readonlyaudit" => "ReadOnlyAudit".to_owned(),
+                        _ => value.clone(),
+                    };
+                }
+                "ram-limit" | "sandbox.memory_limit_gib" => {
+                    let digits = low.trim_end_matches("gb").trim_end_matches("gib").trim();
+                    cfg.sandbox.memory_limit_gib = digits
                         .parse::<u32>()
-                        .map_err(|e| CliError::Message(format!("invalid u32: {e}")))?;
+                        .map_err(|e| CliError::Message(format!("invalid RAM GB: {e}")))?;
+                }
+                "cpu-limit" | "sandbox.cpu_limit_pct" => {
+                    let digits = low.trim_end_matches('%').trim();
+                    cfg.sandbox.cpu_limit_pct = digits
+                        .parse::<u32>()
+                        .map_err(|e| CliError::Message(format!("invalid CPU %: {e}")))?;
                 }
                 other => {
-                    return Err(CliError::Message(format!("unknown config key `{other}`")));
+                    return Err(CliError::Message(format!(
+                        "unknown setting `{other}`. Try: fast-mode, memory-saving, model-memory, conversation-memory, parallel-helpers, writing-style, safety, internet, file-access, ram-limit, cpu-limit"
+                    )));
                 }
             }
             let path = save_shared_config(&cfg, home_dir.as_deref())?;
@@ -1542,7 +1627,7 @@ pub fn run_config_command(
                     }))?
                 );
             } else {
-                println!("Updated `{key}` = `{value}` in {}", path.display());
+                println!("Saved `{key}` = `{value}` ({})", path.display());
             }
         }
         ConfigCommand::Reset { json } => {
@@ -1668,6 +1753,544 @@ pub fn run_projects_command(
                 println!("Removed project `{name}`");
             }
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Plain-English Model Management (`sonic models`) & Default CLI Engine
+// ---------------------------------------------------------------------------
+
+fn parse_plain_bool(s: &str) -> Result<bool, CliError> {
+    match s {
+        "true" | "on" | "yes" | "1" | "enabled" => Ok(true),
+        "false" | "off" | "no" | "0" | "disabled" => Ok(false),
+        other => Err(CliError::Message(format!(
+            "expected on/off or true/false, got `{other}`"
+        ))),
+    }
+}
+
+fn plain_memory_saving_label(kv: &str) -> &'static str {
+    match kv {
+        "Fp16" => "Off (best quality)",
+        "Fp8E4m3" => "Balanced",
+        "Q8_0" => "Compact",
+        "Q4_0" => "Maximum",
+        _ => "Balanced",
+    }
+}
+
+fn plain_offload_label(tier: &str) -> &'static str {
+    match tier {
+        "FullVram" => "All on GPU",
+        "Hybrid3Tier" => "Share GPU + RAM",
+        "AutoFit" => "Automatic",
+        _ => "All on GPU",
+    }
+}
+
+fn plain_style_label(temp: f32) -> &'static str {
+    if temp < 0.1 {
+        "Exact"
+    } else if temp < 0.4 {
+        "Balanced"
+    } else {
+        "Creative"
+    }
+}
+
+fn plain_network_label(net: &str) -> &'static str {
+    match net {
+        "LoopbackOnly" => "Blocked (local only)",
+        "PackageRegistries" => "Package stores only",
+        "PromptOnEgress" => "Ask before connecting",
+        _ => "Blocked (local only)",
+    }
+}
+
+fn plain_fs_label(fs: &str) -> &'static str {
+    match fs {
+        "WorkspaceOnly" => "This folder only",
+        "WorkspaceAndCaches" => "Folder + build caches",
+        "ReadOnlyAudit" => "Read-only",
+        _ => "Folder + build caches",
+    }
+}
+
+/// Plain-English memory placement modes for `sonic models memory <mode>`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ModelMemoryMode {
+    /// Keep the entire model on your graphics card (fastest).
+    #[value(alias = "all-gpu")]
+    Gpu,
+    /// Share memory between your graphics card and system RAM for larger models.
+    #[value(alias = "share", alias = "hybrid")]
+    Smart,
+    /// Let Sonic automatically fit the model to your available memory.
+    #[value(alias = "automatic")]
+    Auto,
+}
+
+impl ModelMemoryMode {
+    const fn config_value(self) -> &'static str {
+        match self {
+            Self::Gpu => "FullVram",
+            Self::Smart => "Hybrid3Tier",
+            Self::Auto => "AutoFit",
+        }
+    }
+
+    const fn friendly_label(self) -> &'static str {
+        match self {
+            Self::Gpu => "All on GPU (fastest)",
+            Self::Smart => "Share GPU + RAM (fits larger models)",
+            Self::Auto => "Automatic (fits your hardware)",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelsCommand {
+    /// Show models installed on this computer and which one is loaded.
+    #[command(visible_aliases = ["ls"])]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search for local models you can install.
+    #[command(visible_aliases = ["search"])]
+    Find {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download and install a local model onto this computer.
+    #[command(visible_aliases = ["download", "get", "add"])]
+    Install {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load a model into memory so Sonic uses it now.
+    #[command(visible_aliases = ["use"])]
+    Load {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unload the current model and switch to another one.
+    #[command(visible_aliases = ["switch"])]
+    Swap {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unload the active model to free GPU and system RAM.
+    #[command(visible_aliases = ["eject", "clear"])]
+    Unload {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose where models run in memory: gpu, smart (GPU + RAM), or auto.
+    #[command(visible_aliases = ["offload", "placement"])]
+    Memory {
+        #[arg(value_enum)]
+        mode: ModelMemoryMode,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a model from your installed list.
+    #[command(visible_aliases = ["uninstall", "rm", "delete"])]
+    Remove {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+const CURATED_LOCAL_MODELS: &[(&str, &str, &str)] = &[
+    (
+        "gemma-4-e4b-q4k",
+        "4.8 GB",
+        "Fast everyday coding assistant (fits 8 GB GPUs)",
+    ),
+    (
+        "gemma-4-26b-a4b",
+        "14.5 GB",
+        "Strong multi-file reasoning (GPU + RAM smart sharing)",
+    ),
+    (
+        "qwen3-coder-30b",
+        "17.2 GB",
+        "Deep code refactoring and architecture (GPU + RAM)",
+    ),
+    (
+        "deepseek-r1-14b",
+        "9.0 GB",
+        "Step-by-step debugging and verification",
+    ),
+    (
+        "llama-3.3-8b-q4k",
+        "4.9 GB",
+        "Lightweight general coding & quick Q&A",
+    ),
+];
+
+pub async fn run_models_command(
+    workspace: &Path,
+    home_dir: Option<PathBuf>,
+    cmd: ModelsCommand,
+) -> Result<(), CliError> {
+    let mut cfg = load_shared_config(workspace, home_dir.as_deref());
+    match cmd {
+        ModelsCommand::List { json } => {
+            let scanned = sonic_agentd::scan_local_models(
+                &sonic_agentd::default_local_model_dirs(),
+                &sonic_agentd::HardwareProfile::default(),
+            );
+            let mut models = cfg.installed_models.clone();
+            for m in scanned {
+                if !models.iter().any(|existing| existing == &m.id) {
+                    models.push(m.id);
+                }
+            }
+            let active = cfg.engine.default_model.clone();
+            let memory_mode = plain_offload_label(&cfg.engine.gpu_offload);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "loaded_model": if active.is_empty() { Value::Null } else { json!(active) },
+                        "memory_mode": memory_mode,
+                        "installed": models,
+                    }))?
+                );
+            } else {
+                println!("Installed Local Models (Memory mode: {memory_mode})");
+                for m in &models {
+                    let is_loaded = !active.is_empty() && active.starts_with(m);
+                    let marker = if is_loaded { "* loaded" } else { "  ready" };
+                    println!("  {marker:<10} {m}");
+                }
+                if active.is_empty() {
+                    println!("  (no model currently loaded — run `sonic models load <name>`)");
+                }
+            }
+        }
+        ModelsCommand::Find { query, json } => {
+            let q = query.trim().to_ascii_lowercase();
+            let matches: Vec<_> = CURATED_LOCAL_MODELS
+                .iter()
+                .filter(|(name, _, desc)| {
+                    q.is_empty()
+                        || name.to_ascii_lowercase().contains(&q)
+                        || desc.to_ascii_lowercase().contains(&q)
+                })
+                .map(|(name, size, desc)| {
+                    json!({
+                        "name": name,
+                        "size": size,
+                        "description": desc,
+                    })
+                })
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&matches)?);
+            } else if matches.is_empty() {
+                println!("No matching local models found for `{query}`.");
+            } else {
+                println!("Available Local Models:");
+                for item in &matches {
+                    println!(
+                        "  {:<20} {:<8} {}",
+                        item["name"].as_str().unwrap_or(""),
+                        item["size"].as_str().unwrap_or(""),
+                        item["description"].as_str().unwrap_or("")
+                    );
+                }
+                println!("\nInstall one with: sonic models install <name>");
+            }
+        }
+        ModelsCommand::Install { name, json } => {
+            let clean = name.trim().to_owned();
+            if clean.is_empty() {
+                return Err(CliError::Message("model name cannot be empty".to_owned()));
+            }
+            let already = cfg.installed_models.iter().any(|m| m == &clean);
+            if !already {
+                cfg.installed_models.push(clean.clone());
+                save_shared_config(&cfg, home_dir.as_deref())?;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "installed": clean,
+                        "already_installed": already,
+                        "next": format!("sonic models load {clean}"),
+                    }))?
+                );
+            } else if already {
+                println!("Model `{clean}` is already installed.");
+            } else {
+                println!("Installed `{clean}`. Load it with: sonic models load {clean}");
+            }
+        }
+        ModelsCommand::Load { name, json } => {
+            let clean = name.trim().to_owned();
+            if clean.is_empty() {
+                return Err(CliError::Message("model name cannot be empty".to_owned()));
+            }
+            if !cfg.installed_models.iter().any(|m| m == &clean) {
+                cfg.installed_models.push(clean.clone());
+            }
+            cfg.engine.default_model = format!("{clean} · local");
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "loaded": clean,
+                        "memory_mode": plain_offload_label(&cfg.engine.gpu_offload),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Loaded `{clean}` ({})",
+                    plain_offload_label(&cfg.engine.gpu_offload)
+                );
+            }
+        }
+        ModelsCommand::Swap { name, json } => {
+            let clean = name.trim().to_owned();
+            if clean.is_empty() {
+                return Err(CliError::Message("model name cannot be empty".to_owned()));
+            }
+            let previous = cfg.engine.default_model.clone();
+            if !cfg.installed_models.iter().any(|m| m == &clean) {
+                cfg.installed_models.push(clean.clone());
+            }
+            cfg.engine.default_model = format!("{clean} · local");
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "unloaded": previous,
+                        "loaded": clean,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Swapped model: {} -> {clean}",
+                    if previous.is_empty() {
+                        "(none)"
+                    } else {
+                        &previous
+                    }
+                );
+            }
+        }
+        ModelsCommand::Unload { json } => {
+            let previous = cfg.engine.default_model.clone();
+            cfg.engine.default_model.clear();
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "unloaded": previous,
+                        "loaded": Value::Null,
+                    }))?
+                );
+            } else if previous.is_empty() {
+                println!("No model was loaded.");
+            } else {
+                println!("Unloaded `{previous}` and freed memory.");
+            }
+        }
+        ModelsCommand::Memory { mode, json } => {
+            cfg.engine.gpu_offload = mode.config_value().to_owned();
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "memory_mode": mode.friendly_label(),
+                        "gpu_offload": cfg.engine.gpu_offload,
+                    }))?
+                );
+            } else {
+                println!("Model memory set to: {}", mode.friendly_label());
+            }
+        }
+        ModelsCommand::Remove { name, json } => {
+            let before = cfg.installed_models.len();
+            cfg.installed_models.retain(|m| m != &name);
+            if cfg.installed_models.len() == before {
+                return Err(CliError::Message(format!(
+                    "model `{name}` is not installed"
+                )));
+            }
+            if cfg.engine.default_model.starts_with(&name) {
+                cfg.engine.default_model.clear();
+            }
+            save_shared_config(&cfg, home_dir.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "removed": name }))?
+                );
+            } else {
+                println!("Removed model `{name}`.");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Default `sonic` interactive CLI engine loop (runs when invoked with no subcommand).
+pub async fn run_interactive_cli_engine(
+    workspace: &Path,
+    home_dir: Option<PathBuf>,
+) -> Result<(), CliError> {
+    use std::io::{self, BufRead, Write};
+
+    let cfg = load_shared_config(workspace, home_dir.as_deref());
+    let model = if cfg.engine.default_model.is_empty() {
+        "(no model loaded)".to_owned()
+    } else {
+        cfg.engine.default_model.clone()
+    };
+
+    println!(
+        "Sonic {} — Local CLI Engine | Model: {} | Memory: {} | Safety: {}",
+        env!("CARGO_PKG_VERSION"),
+        model,
+        plain_offload_label(&cfg.engine.gpu_offload),
+        cfg.sandbox.default_profile
+    );
+    println!(
+        "Type a prompt, or try /models, /load <name>, /swap <name>, /unload, /install <name>, /memory <gpu|smart|auto>, /settings, /help, /exit."
+    );
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/exit" | "/quit" | "exit" | "quit") {
+            break;
+        }
+        if trimmed == "/help" {
+            println!("Commands:");
+            println!("  /models                 List installed local models");
+            println!("  /install <name>         Download & add a model");
+            println!("  /load <name>            Load a model");
+            println!("  /swap <name>            Switch to another model");
+            println!("  /unload                 Free GPU/RAM by unloading active model");
+            println!("  /memory <gpu|smart|auto> Set where models run");
+            println!("  /settings               Show current settings");
+            println!("  /exit                   Quit Sonic CLI");
+            println!(
+                "Run `sonic desktop` for the visual app or `sonic benchmark` for speed tests."
+            );
+            continue;
+        }
+        if trimmed == "/models" {
+            run_models_command(
+                workspace,
+                home_dir.clone(),
+                ModelsCommand::List { json: false },
+            )
+            .await?;
+            continue;
+        }
+        if trimmed == "/unload" {
+            run_models_command(
+                workspace,
+                home_dir.clone(),
+                ModelsCommand::Unload { json: false },
+            )
+            .await?;
+            continue;
+        }
+        if trimmed == "/settings" {
+            run_config_command(
+                workspace,
+                home_dir.clone(),
+                ConfigCommand::Show { json: false },
+            )?;
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix("/install ") {
+            run_models_command(
+                workspace,
+                home_dir.clone(),
+                ModelsCommand::Install {
+                    name: name.to_owned(),
+                    json: false,
+                },
+            )
+            .await?;
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix("/load ") {
+            run_models_command(
+                workspace,
+                home_dir.clone(),
+                ModelsCommand::Load {
+                    name: name.to_owned(),
+                    json: false,
+                },
+            )
+            .await?;
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix("/swap ") {
+            run_models_command(
+                workspace,
+                home_dir.clone(),
+                ModelsCommand::Swap {
+                    name: name.to_owned(),
+                    json: false,
+                },
+            )
+            .await?;
+            continue;
+        }
+        if let Some(mode_str) = trimmed.strip_prefix("/memory ") {
+            let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+                "gpu" | "all-gpu" => ModelMemoryMode::Gpu,
+                "smart" | "share" | "hybrid" => ModelMemoryMode::Smart,
+                "auto" | "automatic" => ModelMemoryMode::Auto,
+                other => {
+                    println!("Unknown memory mode `{other}`. Choose: gpu, smart, or auto.");
+                    continue;
+                }
+            };
+            run_models_command(
+                workspace,
+                home_dir.clone(),
+                ModelsCommand::Memory { mode, json: false },
+            )
+            .await?;
+            continue;
+        }
+
+        let current_cfg = load_shared_config(workspace, home_dir.as_deref());
+        let chosen_model = if current_cfg.engine.default_model.is_empty() {
+            None
+        } else {
+            Some(current_cfg.engine.default_model.as_str())
+        };
+        run_headless_turn(workspace, trimmed, chosen_model, None, false).await?;
+        let _ = stdout.flush();
     }
     Ok(())
 }

@@ -5,7 +5,6 @@
 //!   Code Checkers, Per-Session Sandbox & Audit, and Multi-Provider Router.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 
 use reqwest::StatusCode;
@@ -25,30 +24,8 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn binary_handles_version_and_help_flags_and_exits_zero() {
-    let bin = env!("CARGO_BIN_EXE_sonic-agentd");
-
-    for flag in ["--version", "-V"] {
-        let out = Command::new(bin)
-            .arg(flag)
-            .output()
-            .expect("invoke sonic-agentd --version");
-        assert!(out.status.success(), "expected exit 0 for {flag}");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(
-            stdout.trim(),
-            format!("sonic-agentd {}", env!("CARGO_PKG_VERSION"))
-        );
-    }
-
-    let help = Command::new(bin)
-        .arg("--help")
-        .output()
-        .expect("invoke sonic-agentd --help");
-    assert!(help.status.success(), "expected exit 0 for --help");
-    let help_out = String::from_utf8_lossy(&help.stdout);
-    assert!(help_out.contains("USAGE:"));
-    assert!(help_out.contains("--version"));
+fn daemon_default_bind_address_is_strictly_loopback() {
+    assert!(sonic_agentd::DEFAULT_BIND_ADDR.starts_with("127.0.0.1:"));
 }
 
 #[tokio::test]

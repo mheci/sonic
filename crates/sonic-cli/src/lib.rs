@@ -1,5 +1,10 @@
-//! Sonic headless CLI (`sonic`) — doctor, micro-benchmarks, skills.sh parity,
-//! 15-agent swarm tools, managed LSPs, 32 code checkers, per-session sandbox, and inbox sessions.
+//! Unified single binary (`sonic` / `sonic.exe`):
+//! - Defaults to the interactive local CLI engine when launched with no subcommand
+//! - `sonic desktop` launches the native GPU-rendered desktop workstation
+//! - `sonic benchmark` runs local speed & memory benchmarks
+//! - `sonic models` provides plain-English model install, load, swap, unload, and memory/offload controls
+//! - `sonic serve` runs the local-only background server (`127.0.0.1:11436`)
+//! - `sonic settings`, `sonic folders`, `sonic safety`, `sonic check`, `sonic doctor`, etc.
 
 pub mod bench;
 pub mod commands;
@@ -11,10 +16,11 @@ use clap::{Parser, Subcommand};
 use thiserror::Error;
 
 use crate::commands::{
-    CheckOptions, ConfigCommand, LspCommand, ProjectsCommand, SandboxCommand, SandboxProfileArg,
-    SessionsCommand, SkillsCommand, SwarmCommand, run_check_command, run_config_command,
-    run_headless_turn, run_lsp_command, run_projects_command, run_sandbox_command,
-    run_sessions_command, run_skills_command, run_swarm_command,
+    CheckOptions, ConfigCommand, LspCommand, ModelsCommand, ProjectsCommand, SandboxCommand,
+    SandboxProfileArg, SessionsCommand, SkillsCommand, SwarmCommand, run_check_command,
+    run_config_command, run_headless_turn, run_interactive_cli_engine, run_lsp_command,
+    run_models_command, run_projects_command, run_sandbox_command, run_sessions_command,
+    run_skills_command, run_swarm_command,
 };
 
 /// Unified error type returned by CLI subcommands.
@@ -48,19 +54,19 @@ pub enum CliError {
     Io(#[from] std::io::Error),
 }
 
-/// Top-level `sonic` CLI argument parser.
+/// Top-level `sonic` unified CLI parser (single binary for CLI, Desktop GUI, Server, and Benchmarks).
 #[derive(Debug, Parser)]
 #[command(
     name = "sonic",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Sonic — Local-first native agentic coding harness CLI"
+    about = "Sonic — Local AI coding engine (runs in CLI by default, with desktop, benchmark, and model tools)"
 )]
 pub struct Cli {
-    /// Override workspace root directory (defaults to current working directory).
-    #[arg(long, global = true)]
+    /// Use a specific project folder (defaults to the current directory).
+    #[arg(long, alias = "folder", global = true)]
     pub workspace: Option<PathBuf>,
 
-    /// Override home directory (useful for isolated skills/config environments).
+    /// Override home directory (useful for isolated settings/skills environments).
     #[arg(long, global = true)]
     pub home: Option<PathBuf>,
 
@@ -69,39 +75,85 @@ pub struct Cli {
     pub inbox_db: Option<PathBuf>,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Inspect host environment, toolchains, 20 LSP servers, 32 checkers, and local runtimes.
-    Doctor {
+    /// Open the Sonic desktop app (native GPU workstation).
+    #[command(visible_aliases = ["gui", "ui", "app"])]
+    Desktop {
+        /// Run a quick headless health check of themes, layout, and sandbox without opening a window.
+        #[arg(long, alias = "headless-check")]
+        check: bool,
+        /// Render a 1440x900 headless PNG snapshot to this path and exit.
         #[arg(long)]
-        json: bool,
+        screenshot: Option<PathBuf>,
+        /// Optional named scene when capturing a screenshot (e.g. reference, settings, light).
+        #[arg(long)]
+        scene: Option<String>,
     },
-    /// Run Sonic harness micro-benchmarks and enforce performance budgets.
-    Bench {
+    /// Find, install, load, swap, unload, and control memory/offloading for local AI models.
+    #[command(visible_aliases = ["model"])]
+    Models {
+        #[command(subcommand)]
+        command: ModelsCommand,
+    },
+    /// Run Sonic speed and memory benchmarks.
+    #[command(visible_aliases = ["bench"])]
+    Benchmark {
         #[arg(long)]
         json: bool,
         #[arg(long = "check-budgets")]
         check_budgets: bool,
     },
-    /// Manage SKILL.md skills with full skills.sh / npx skills parity.
-    Skills {
-        #[command(subcommand)]
-        command: SkillsCommand,
+    /// Start the local background server (127.0.0.1 only) for the desktop app and tools.
+    #[command(visible_aliases = ["daemon", "server", "engine"])]
+    Serve {
+        /// Local address to listen on (must stay local loopback).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Local port to listen on.
+        #[arg(long, default_value_t = 11436)]
+        port: u16,
+        /// Optional data directory override (default: ~/.sonic).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
-    /// Inspect the 15-agent swarm roster, presets, or run a structured debate.
-    Swarm {
+    /// View or change simple plain-English settings (speed, memory, safety, folders).
+    #[command(visible_aliases = ["config"])]
+    Settings {
         #[command(subcommand)]
-        command: SwarmCommand,
+        command: ConfigCommand,
     },
-    /// Manage built-in language servers and fallback symbol outlines.
-    Lsp {
+    /// Manage project folders and per-folder safety rules.
+    #[command(visible_aliases = ["projects"])]
+    Folders {
         #[command(subcommand)]
-        command: LspCommand,
+        command: ProjectsCommand,
     },
-    /// Run parallel code checkers, linters, formatters, and security scanners.
+    /// Inspect safety profiles, sandbox permissions, and activity audit logs.
+    #[command(visible_aliases = ["sandbox"])]
+    Safety {
+        #[command(subcommand)]
+        command: SandboxCommand,
+    },
+    /// Ask the local engine a single question or run a one-shot coding task.
+    Run {
+        prompt: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, alias = "safety", value_enum)]
+        sandbox: Option<SandboxProfileArg>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check system health, GPU, language servers, checkers, and local runtimes.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run code checkers, linters, formatters, and auto-fixes.
     Check {
         paths: Vec<PathBuf>,
         #[arg(long = "checker")]
@@ -115,36 +167,54 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect per-session sandbox profiles, capabilities, and hash-chained audit logs.
-    Sandbox {
+    /// Manage SKILL.md skills with full skills.sh parity.
+    Skills {
         #[command(subcommand)]
-        command: SandboxCommand,
+        command: SkillsCommand,
     },
-    /// Manage Inbox Sidebar-V2 sessions persisted in SQLite WAL (`inbox.db`).
+    /// Inspect the 15-agent helper roster, presets, or run a structured debate.
+    Swarm {
+        #[command(subcommand)]
+        command: SwarmCommand,
+    },
+    /// Manage built-in language servers and symbol outlines.
+    Lsp {
+        #[command(subcommand)]
+        command: LspCommand,
+    },
+    /// Manage saved chat sessions in the local inbox database.
     Sessions {
         #[command(subcommand)]
         command: SessionsCommand,
     },
-    /// Read and update local LLM performance & runtime sandbox settings (`~/.sonic/config.toml`).
-    Config {
-        #[command(subcommand)]
-        command: ConfigCommand,
-    },
-    /// Manage registered local project directories and per-project sandbox overrides.
-    Projects {
-        #[command(subcommand)]
-        command: ProjectsCommand,
-    },
-    /// Execute a headless local agent turn (or structured offline summary when offline).
-    Run {
-        prompt: String,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_enum)]
-        sandbox: Option<SandboxProfileArg>,
-        #[arg(long)]
-        json: bool,
-    },
+}
+
+/// Executes `sonic desktop` synchronously on the main OS thread.
+pub fn run_desktop_sync(
+    check: bool,
+    screenshot: Option<PathBuf>,
+    scene: Option<String>,
+) -> Result<(), CliError> {
+    if check {
+        let report = sonic_desktop::run_headless_check().map_err(CliError::Message)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if let Some(path) = screenshot {
+        sonic_desktop::render_headless_screenshot_scene(&path, scene.as_deref())
+            .map_err(CliError::Message)?;
+        println!("wrote screenshot: {}", path.display());
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("sonic_desktop=info,info")),
+        )
+        .init();
+    sonic_desktop::launch_desktop_gui();
+    Ok(())
 }
 
 /// Dispatches a parsed `Cli` invocation.
@@ -154,15 +224,51 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         None => std::env::current_dir()?,
     };
 
-    match cli.command {
-        Command::Doctor { json } => doctor::run_doctor(&workspace, json).await,
-        Command::Bench {
+    let Some(command) = cli.command else {
+        return run_interactive_cli_engine(&workspace, cli.home).await;
+    };
+
+    match command {
+        Command::Desktop {
+            check,
+            screenshot,
+            scene,
+        } => run_desktop_sync(check, screenshot, scene),
+        Command::Models { command } => run_models_command(&workspace, cli.home, command).await,
+        Command::Benchmark {
             json,
             check_budgets,
         } => bench::run_bench(json, check_budgets),
-        Command::Skills { command } => run_skills_command(&workspace, cli.home, command).await,
-        Command::Swarm { command } => run_swarm_command(command).await,
-        Command::Lsp { command } => run_lsp_command(&workspace, command).await,
+        Command::Serve {
+            host,
+            port,
+            data_dir,
+        } => {
+            if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+                return Err(CliError::Message(format!(
+                    "refusing non-local host `{host}`; Sonic only binds to local loopback (127.0.0.1)"
+                )));
+            }
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("sonic=info,info")),
+                )
+                .try_init();
+            sonic_agentd::run_daemon(&host, port, workspace, data_dir)
+                .await
+                .map_err(|e| CliError::Message(e.to_string()))
+        }
+        Command::Settings { command } => run_config_command(&workspace, cli.home, command),
+        Command::Folders { command } => run_projects_command(&workspace, cli.home, command),
+        Command::Safety { command } => run_sandbox_command(&workspace, command),
+        Command::Run {
+            prompt,
+            model,
+            sandbox,
+            json,
+        } => run_headless_turn(&workspace, &prompt, model.as_deref(), sandbox, json).await,
+        Command::Doctor { json } => doctor::run_doctor(&workspace, json).await,
         Command::Check {
             paths,
             checkers,
@@ -184,15 +290,9 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             )
             .await
         }
-        Command::Sandbox { command } => run_sandbox_command(&workspace, command),
+        Command::Skills { command } => run_skills_command(&workspace, cli.home, command).await,
+        Command::Swarm { command } => run_swarm_command(command).await,
+        Command::Lsp { command } => run_lsp_command(&workspace, command).await,
         Command::Sessions { command } => run_sessions_command(&workspace, cli.inbox_db, command),
-        Command::Config { command } => run_config_command(&workspace, cli.home, command),
-        Command::Projects { command } => run_projects_command(&workspace, cli.home, command),
-        Command::Run {
-            prompt,
-            model,
-            sandbox,
-            json,
-        } => run_headless_turn(&workspace, &prompt, model.as_deref(), sandbox, json).await,
     }
 }

@@ -31,7 +31,7 @@ pub use downloader::{
     StartDownloadResponse, compute_file_sha256,
 };
 pub use error::{DaemonError, DaemonResult};
-pub use server::{DEFAULT_BIND_ADDR, build_router, serve_on, spawn_ephemeral_server};
+pub use server::{DEFAULT_BIND_ADDR, build_router, run_daemon, serve_on, spawn_ephemeral_server};
 pub use state::{DaemonConfig, DaemonState};
 
 #[cfg(test)]

@@ -1127,8 +1127,8 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     let top_bar = view_header(
         t,
-        "Workspace Configuration",
-        "Local-only LLM engine tuning, runtime & per-session sandbox guardrails, and project directory controls",
+        "Settings",
+        "Manage local models, speed and memory placement, per-chat safety rules, and project folders",
         Some(
             row()
                 .gap(8.0)
@@ -1136,7 +1136,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(icon_pill_button(
                     t,
                     "settings-refresh-daemons",
-                    "Probe 127.0.0.1",
+                    "Check local server",
                     &icons::REFRESH,
                     false,
                     false,
@@ -1145,7 +1145,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(icon_pill_button(
                     t,
                     "settings-save-config",
-                    "Save config",
+                    "Save settings",
                     &icons::CHECK,
                     false,
                     true,
@@ -1190,33 +1190,70 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         0.0
     };
 
-    // Live local CUDA runtime metrics strip
+    // Live local engine readout in plain English
     let telemetry_strip = row()
         .w_full()
         .gap(10.0)
         .child(metric_tile(
             t,
-            "Decode throughput",
+            "Current speed",
             format!("{:.1} tok/s", s.runtime.decode_tok_per_sec),
             Tone::Accent,
         ))
         .child(metric_tile(
             t,
-            "VRAM footprint",
+            "GPU memory used",
             format!(
-                "{:.2} / {:.1} GiB",
+                "{:.2} / {:.1} GB",
                 s.runtime.vram_used_gib, s.runtime.vram_total_gib
             ),
             Tone::Info,
         ))
         .child(metric_tile(
             t,
-            "Cloud egress",
-            "Blocked".to_owned(),
+            "Privacy",
+            "100% Local".to_owned(),
             Tone::Success,
         ));
 
-    // Local model roster selector
+    // Plain-English Install / Download New Model bar
+    let install_bar = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.composer_bg)
+        .border(t.hairline_width, t.border_strong)
+        .center_y()
+        .child(svg_icon(&icons::DOWNLOAD, 15.0, t.accent))
+        .child(
+            text_input(&s.model_install_input, t.mono_sm())
+                .key("cfg-model-install-input")
+                .label("Install new local model")
+                .grow(1.0)
+                .fill(Color::TRANSPARENT)
+                .color(t.text)
+                .placeholder(
+                    "Install a model (e.g. llama-3.3-8b-q4k or qwen3-coder-30b)...",
+                    t.text_faint,
+                )
+                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                    &mut app.model_install_input
+                }))
+                .on_submit(|app: &mut SonicLinuxApp, _tx| app.install_model_from_input()),
+        )
+        .child(pill_button(
+            t,
+            "cfg-model-install-btn",
+            "Install",
+            false,
+            true,
+            |app: &mut SonicLinuxApp| app.install_model_from_input(),
+        ));
+
+    // Local model roster with clear Loaded / Unload / Swap / Load buttons
     let mut model_rows = col()
         .w_full()
         .radius(10.0)
@@ -1225,15 +1262,12 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .border(t.hairline_width, t.border_subtle);
 
     for (idx, m) in s.available_models.iter().enumerate() {
-        let active = idx == s.active_model_idx;
+        let active = s.model_loaded && idx == s.active_model_idx;
         let is_last = idx + 1 == s.available_models.len();
+        let display_name = m.split(" · ").next().unwrap_or(m).to_owned();
         model_rows = model_rows.child(
             row()
                 .key(format!("settings-model-{idx}"))
-                .role("button")
-                .label(m.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
                 .w_full()
                 .px(14.0)
                 .py(10.0)
@@ -1248,11 +1282,6 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
                     t.border_subtle,
                 )
-                .hover(t.hover)
-                .on_press(move |app: &mut SonicLinuxApp| {
-                    app.active_model_idx = idx;
-                    app.config.engine.default_model = app.active_model().to_owned();
-                })
                 .child(
                     row()
                         .gap(8.0)
@@ -1262,17 +1291,35 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                             14.0,
                             if active { t.accent } else { t.text_faint },
                         ))
-                        .child(text(m.clone()).font(t.mono_sm()).color(t.text)),
+                        .child(text(display_name).font(t.mono_sm()).color(t.text)),
                 )
                 .child(if active {
-                    micro_badge(t, "Active", Tone::Accent)
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(micro_badge(t, "Loaded", Tone::Accent))
+                        .child(pill_button(
+                            t,
+                            format!("settings-model-unload-{idx}"),
+                            "Unload",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| app.unload_active_model(),
+                        ))
                 } else {
-                    text("Select").font(t.text_xs()).color(t.text_faint)
+                    pill_button(
+                        t,
+                        format!("settings-model-swap-{idx}"),
+                        if s.model_loaded { "Swap" } else { "Load" },
+                        false,
+                        false,
+                        move |app: &mut SonicLinuxApp| app.load_or_swap_model(idx),
+                    )
                 }),
         );
     }
 
-    // KV-cache quantization segmented selector
+    // Plain-English Memory Compression selector
     let mut kv_row = row().gap(4.0).center_y();
     for kv in KvQuantMode::ALL {
         kv_row = kv_row.child(pill_button(
@@ -1285,7 +1332,7 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ));
     }
 
-    // GPU offload selector
+    // Plain-English Where Models Run (Offloading) selector
     let mut offload_row = row().gap(4.0).center_y();
     for tier in GpuOffloadTier::ALL {
         offload_row = offload_row.child(pill_button(
@@ -1298,7 +1345,15 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ));
     }
 
-    // Extreme-performance tuning controls table
+    let style_label = if eng.temperature < 0.1 {
+        "Exact"
+    } else if eng.temperature < 0.4 {
+        "Balanced"
+    } else {
+        "Creative"
+    };
+
+    // Plain-English Speed & Memory controls table
     let perf_card = col()
         .w_full()
         .radius(10.0)
@@ -1307,8 +1362,8 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .border(t.hairline_width, t.border_subtle)
         .child(setting_row(
             t,
-            "Speculative decoding (MTP-Tree)",
-            "Multi-token suffix & tree verification for maximum local decode speed",
+            "Fast Mode",
+            "Predicts multiple words ahead for maximum local typing speed",
             toggle_pill(
                 t,
                 "cfg-mtp-toggle",
@@ -1322,22 +1377,22 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "KV-cache quantization",
-            "Balance memory bandwidth and context length across local VRAM",
-            kv_row,
-            false,
-        ))
-        .child(setting_row(
-            t,
-            "Memory offload tier",
-            "Pin weights to GPU VRAM or enable Sonic 3-tier VRAM/RAM/NVMe paging",
+            "Where models run (offloading)",
+            "Keep models entirely on your graphics card or share system RAM for larger ones",
             offload_row,
             false,
         ))
         .child(setting_row(
             t,
-            "FlashAttention & CUDA Graphs",
-            "Fused kernel capture eliminating per-token launch latency on sm_89+",
+            "Memory compression",
+            "Shrinks conversation memory so bigger models fit comfortably",
+            kv_row,
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "GPU acceleration",
+            "Use hardware fast-paths to eliminate pauses between tokens",
             toggle_pill(
                 t,
                 "cfg-cuda-graphs",
@@ -1353,12 +1408,12 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "Context window budget",
-            "Per-session KV context ceiling allocated on local inference engine",
+            "Conversation memory",
+            "How much recent code and chat Sonic keeps in working memory",
             pill_button(
                 t,
                 "cfg-ctx-window",
-                format!("{}k tokens", eng.context_window_k),
+                format!("{}k words", eng.context_window_k),
                 true,
                 false,
                 |app: &mut SonicLinuxApp| app.cycle_context_window(),
@@ -1367,12 +1422,12 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "Max parallel subagent streams",
-            "Continuous batching slots reserved for concurrent local swarm agents",
+            "Parallel helpers",
+            "How many background coding helpers can run at the same time",
             pill_button(
                 t,
                 "cfg-max-streams",
-                format!("{} streams", eng.max_concurrent_streams),
+                format!("{} at once", eng.max_concurrent_streams),
                 true,
                 false,
                 |app: &mut SonicLinuxApp| app.cycle_concurrent_streams(),
@@ -1381,12 +1436,12 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "Sampling temperature",
-            "Use 0.0 for deterministic surgical code edits",
+            "Writing style",
+            "Exact is best for surgical code edits; Creative explores more ideas",
             pill_button(
                 t,
                 "cfg-temperature",
-                format!("{:.1}", eng.temperature),
+                style_label,
                 true,
                 false,
                 |app: &mut SonicLinuxApp| app.cycle_temperature(),
@@ -1394,23 +1449,22 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             true,
         ));
 
-    // Loopback daemon endpoints card
     let endpoints_card = surface_card(t)
         .child(
-            text("Strictly local loopback daemons")
+            text("Local server status (127.0.0.1 only)")
                 .font(t.text_sm_bold())
                 .color(t.text),
         )
         .child(kv_pair(
             t,
-            "sonic-server (CUDA inference)",
+            "Local AI engine",
             &format!(
                 "{} ({})",
                 s.runtime.server_url,
                 if s.runtime.server_online {
-                    "online"
+                    "running"
                 } else {
-                    "offline"
+                    "standby"
                 }
             ),
             if s.runtime.server_online {
@@ -1421,14 +1475,14 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(kv_pair(
             t,
-            "sonic-agentd (Harness daemon)",
+            "Local tools server",
             &format!(
                 "{} ({})",
                 s.runtime.agentd_url,
                 if s.runtime.agentd_online {
-                    "online"
+                    "running"
                 } else {
-                    "offline"
+                    "standby"
                 }
             ),
             if s.runtime.agentd_online {
@@ -1443,7 +1497,7 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .justify_between()
                 .center_y()
                 .child(
-                    text("VRAM utilization")
+                    text("GPU memory usage")
                         .font(t.text_xs())
                         .color(t.text_muted),
                 )
@@ -1458,7 +1512,22 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(text("Local models").font(t.text_sm_bold()).color(t.text))
+                .child(
+                    text("Install or download a model")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                )
+                .child(install_bar),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text("Installed models (load, swap, or unload)")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                )
                 .child(model_rows),
         )
         .child(
@@ -1466,7 +1535,7 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(
-                    text("Extreme performance tuning")
+                    text("Speed & memory controls")
                         .font(t.text_sm_bold())
                         .color(t.text),
                 )
@@ -1545,50 +1614,51 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .border(t.hairline_width, t.border_subtle)
         .child(setting_row(
             t,
-            "Global default sandbox profile",
-            "Applied to every newly created thread unless overridden by its project directory",
+            "Default safety level",
+            "Used for every new chat unless its project folder overrides it",
             default_prof_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Active session override (runtime)",
-            "Immediately switches OS isolation & seccomp/AppContainer policy for the current thread",
+            "This chat's safety level (live)",
+            "Immediately changes permissions for the conversation you have open right now",
             session_prof_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Network egress policy",
-            "Restrict sockets to 127.0.0.1 loopback or allow verified package registries",
+            "Internet access",
+            "Block all outside network traffic, allow package downloads, or ask first",
             net_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Filesystem write jail",
-            "Confine writes inside the thread worktree or mount read-only for security audits",
+            "File access",
+            "Keep edits inside your project folder or mount read-only for safe review",
             fs_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Copy-on-Write overlay workspace",
-            "Stage edits in an isolated CoW layer before promoting clean diffs",
+            "Safe draft changes",
+            "Stage edits in a temporary copy before applying them to your real files",
             toggle_pill(
                 t,
                 "cfg-sb-cow",
                 sb.cow_overlay_enabled,
                 |app: &mut SonicLinuxApp| {
-                    app.config.sandbox.cow_overlay_enabled = !app.config.sandbox.cow_overlay_enabled;
+                    app.config.sandbox.cow_overlay_enabled =
+                        !app.config.sandbox.cow_overlay_enabled;
                 },
             ),
             false,
         ))
         .child(setting_row(
             t,
-            "Auto git worktree per thread",
-            "Isolate parallel subagents on dedicated `.worktrees/<branch>` checkouts",
+            "Separate branch per chat",
+            "Give each parallel task its own working folder so edits never collide",
             toggle_pill(
                 t,
                 "cfg-sb-worktree",
@@ -1602,8 +1672,8 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ))
         .child(setting_row(
             t,
-            "Secret redaction & SHA-256 audit chain",
-            "Block `~/.ssh`, `~/.aws`, `.env` reads and sign every sandbox decision",
+            "Hide secrets & record activity",
+            "Block `.env` and SSH key reads and sign every safety decision",
             toggle_pill(
                 t,
                 "cfg-sb-audit",
@@ -1618,7 +1688,7 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             true,
         ));
 
-    // Resource limits controls
+    // Plain-English resource limits
     let limits_card = col()
         .w_full()
         .radius(10.0)
@@ -1627,8 +1697,8 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .border(t.hairline_width, t.border_subtle)
         .child(setting_row(
             t,
-            "CPU quota cap (cgroups v2 / Job Object)",
-            "Prevents runaway builds or tests from starving the desktop shell",
+            "Max CPU usage",
+            "Stops heavy builds or tests from freezing your computer",
             pill_button(
                 t,
                 "cfg-sb-cpu",
