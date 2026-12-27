@@ -727,11 +727,22 @@ impl ExtensionManager {
     /// Render all enabled plugin panels and agent-registered panels into resolved `CustomPanelView`s
     /// ready for native Rune rendering in `sonic-app`.
     pub fn render_panels(&mut self) -> Vec<CustomPanelView> {
-        let theme = self.active_theme().clone();
-        let telemetry = self.telemetry.clone();
-        let mut views = Vec::new();
+        let Self {
+            themes,
+            active_theme_id,
+            plugins,
+            agent_panels,
+            telemetry,
+            rhai_host,
+            ..
+        } = self;
+        let theme = themes
+            .get(active_theme_id.as_str())
+            .or_else(|| themes.values().next())
+            .expect("ExtensionManager always retains at least built-in obsidian-dark theme");
+        let mut views = Vec::with_capacity(plugins.len() + agent_panels.len());
 
-        for plugin in self.plugins.values_mut() {
+        for plugin in plugins.values_mut() {
             if !plugin.manifest.enabled {
                 continue;
             }
@@ -743,7 +754,7 @@ impl ExtensionManager {
 
             match &mut plugin.backend {
                 PluginBackend::Declarative { spec, state } => {
-                    let ctx = BindingContext::new(&telemetry, state, &theme);
+                    let ctx = BindingContext::new(telemetry, state, theme);
                     views.push(CustomPanelView {
                         panel_id: plugin.manifest.id.clone(),
                         plugin_id: Some(plugin.manifest.id.clone()),
@@ -755,10 +766,10 @@ impl ExtensionManager {
                     });
                 }
                 PluginBackend::Rhai { instance } => {
-                    match self.rhai_host.render_plugin(instance, &telemetry, &theme) {
+                    match rhai_host.render_plugin(instance, telemetry, theme) {
                         Ok(spec) => {
                             let state = instance.state_json().unwrap_or_default();
-                            let ctx = BindingContext::new(&telemetry, &state, &theme);
+                            let ctx = BindingContext::new(telemetry, &state, theme);
                             views.push(CustomPanelView {
                                 panel_id: plugin.manifest.id.clone(),
                                 plugin_id: Some(plugin.manifest.id.clone()),
@@ -784,9 +795,9 @@ impl ExtensionManager {
                     {
                         continue;
                     }
-                    match instance.render_panel(&telemetry) {
+                    match instance.render_panel(telemetry) {
                         Ok(spec) => {
-                            let ctx = BindingContext::new(&telemetry, state, &theme);
+                            let ctx = BindingContext::new(telemetry, state, theme);
                             views.push(CustomPanelView {
                                 panel_id: plugin.manifest.id.clone(),
                                 plugin_id: Some(plugin.manifest.id.clone()),
@@ -808,8 +819,8 @@ impl ExtensionManager {
             }
         }
 
-        for entry in self.agent_panels.values() {
-            let ctx = BindingContext::new(&telemetry, &entry.state, &theme);
+        for entry in agent_panels.values() {
+            let ctx = BindingContext::new(telemetry, &entry.state, theme);
             views.push(CustomPanelView {
                 panel_id: entry.panel_id.clone(),
                 plugin_id: None,

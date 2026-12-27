@@ -590,32 +590,33 @@ pub fn parse_hex_rgba(input: &str) -> Result<[u8; 4], String> {
     let trimmed = input.trim();
     let hex = trimmed
         .strip_prefix('#')
-        .ok_or_else(|| "missing leading '#'".to_string())?;
+        .ok_or_else(|| "missing leading '#'".to_string())?
+        .as_bytes();
     match hex.len() {
         3 => {
-            let r = parse_nibble(hex.as_bytes()[0])? * 17;
-            let g = parse_nibble(hex.as_bytes()[1])? * 17;
-            let b = parse_nibble(hex.as_bytes()[2])? * 17;
+            let r = parse_nibble(hex[0])? * 17;
+            let g = parse_nibble(hex[1])? * 17;
+            let b = parse_nibble(hex[2])? * 17;
             Ok([r, g, b, 255])
         }
         4 => {
-            let r = parse_nibble(hex.as_bytes()[0])? * 17;
-            let g = parse_nibble(hex.as_bytes()[1])? * 17;
-            let b = parse_nibble(hex.as_bytes()[2])? * 17;
-            let a = parse_nibble(hex.as_bytes()[3])? * 17;
+            let r = parse_nibble(hex[0])? * 17;
+            let g = parse_nibble(hex[1])? * 17;
+            let b = parse_nibble(hex[2])? * 17;
+            let a = parse_nibble(hex[3])? * 17;
             Ok([r, g, b, a])
         }
         6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|e| e.to_string())?;
-            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|e| e.to_string())?;
-            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|e| e.to_string())?;
+            let r = (parse_nibble(hex[0])? << 4) | parse_nibble(hex[1])?;
+            let g = (parse_nibble(hex[2])? << 4) | parse_nibble(hex[3])?;
+            let b = (parse_nibble(hex[4])? << 4) | parse_nibble(hex[5])?;
             Ok([r, g, b, 255])
         }
         8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|e| e.to_string())?;
-            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|e| e.to_string())?;
-            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|e| e.to_string())?;
-            let a = u8::from_str_radix(&hex[6..8], 16).map_err(|e| e.to_string())?;
+            let r = (parse_nibble(hex[0])? << 4) | parse_nibble(hex[1])?;
+            let g = (parse_nibble(hex[2])? << 4) | parse_nibble(hex[3])?;
+            let b = (parse_nibble(hex[4])? << 4) | parse_nibble(hex[5])?;
+            let a = (parse_nibble(hex[6])? << 4) | parse_nibble(hex[7])?;
             Ok([r, g, b, a])
         }
         other => Err(format!("expected 3, 4, 6, or 8 hex digits, got {other}")),

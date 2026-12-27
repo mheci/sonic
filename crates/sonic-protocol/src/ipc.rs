@@ -218,6 +218,43 @@ impl IpcFrame {
         Self::new(frame_type, request_id, 0, payload)
     }
 
+    /// Serializes this complete binary frame (24-byte header + payload) into `out` without extra allocation.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(FRAME_HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&self.header.encode());
+        out.extend_from_slice(&self.payload);
+    }
+
+    /// Serializes `value` directly into `out[24..]` and writes the 24-byte `FrameHeader` in place,
+    /// avoiding any intermediate `Vec<u8>` allocation.
+    pub fn encode_json_into<T: Serialize>(
+        frame_type: FrameType,
+        request_id: u64,
+        flags: u32,
+        value: &T,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        out.clear();
+        out.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+        serde_json::to_writer(&mut *out, value)?;
+        let payload_len = out.len() - FRAME_HEADER_LEN;
+        if payload_len > MAX_FRAME_PAYLOAD_LEN {
+            out.clear();
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: payload_len,
+                max: MAX_FRAME_PAYLOAD_LEN,
+            });
+        }
+        let len_u32 = u32::try_from(payload_len).map_err(|_| ProtocolError::PayloadTooLarge {
+            actual: payload_len,
+            max: MAX_FRAME_PAYLOAD_LEN,
+        })?;
+        let header = FrameHeader::new(frame_type, request_id, len_u32, flags).encode();
+        out[..FRAME_HEADER_LEN].copy_from_slice(&header);
+        Ok(())
+    }
+
     pub fn empty(frame_type: FrameType, request_id: u64) -> Self {
         Self {
             header: FrameHeader::new(frame_type, request_id, 0, 0),
@@ -255,9 +292,18 @@ impl IpcFrame {
         &self,
         writer: &mut W,
     ) -> Result<(), ProtocolError> {
+        const STACK_COALESCE_CAP: usize = 4096;
         let header_bytes = self.header.encode();
-        writer.write_all(&header_bytes).await?;
-        if !self.payload.is_empty() {
+        if self.payload.is_empty() {
+            writer.write_all(&header_bytes).await?;
+        } else if FRAME_HEADER_LEN + self.payload.len() <= STACK_COALESCE_CAP {
+            let mut stack_buf = [0u8; STACK_COALESCE_CAP];
+            let total = FRAME_HEADER_LEN + self.payload.len();
+            stack_buf[..FRAME_HEADER_LEN].copy_from_slice(&header_bytes);
+            stack_buf[FRAME_HEADER_LEN..total].copy_from_slice(&self.payload);
+            writer.write_all(&stack_buf[..total]).await?;
+        } else {
+            writer.write_all(&header_bytes).await?;
             writer.write_all(&self.payload).await?;
         }
         writer.flush().await?;
@@ -413,6 +459,7 @@ type PlatformStream = tokio::net::UnixStream;
 pub struct IpcClient {
     stream: PlatformStream,
     next_request_id: u64,
+    write_buf: Vec<u8>,
 }
 
 impl IpcClient {
@@ -424,6 +471,7 @@ impl IpcClient {
         Ok(Self {
             stream: client,
             next_request_id: 1,
+            write_buf: Vec::with_capacity(4096),
         })
     }
 
@@ -434,6 +482,7 @@ impl IpcClient {
         Ok(Self {
             stream,
             next_request_id: 1,
+            write_buf: Vec::with_capacity(4096),
         })
     }
 
@@ -444,9 +493,12 @@ impl IpcClient {
         id
     }
 
-    /// Sends a single binary IPC frame.
+    /// Sends a single binary IPC frame in one coalesced write syscall.
     pub async fn send_frame(&mut self, frame: &IpcFrame) -> Result<(), ProtocolError> {
-        frame.write_to(&mut self.stream).await
+        frame.encode_into(&mut self.write_buf);
+        self.stream.write_all(&self.write_buf).await?;
+        self.stream.flush().await?;
+        Ok(())
     }
 
     /// Reads the next binary IPC frame from the transport.

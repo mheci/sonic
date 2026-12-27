@@ -1237,34 +1237,40 @@ async fn cron_jobs_run_handler(
 // 3-Layer Extensibility (`sonic-ext`)
 // ---------------------------------------------------------------------------
 
-async fn ext_state_handler(State(state): State<Arc<DaemonState>>) -> DaemonResult<Json<Value>> {
+#[derive(Serialize)]
+struct ExtStateResponse<'a> {
+    active_theme_id: &'a str,
+    active_theme: &'a sonic_ext::ThemeSheet,
+    themes: Vec<&'a sonic_ext::ThemeSheet>,
+    layout: &'a sonic_ext::LayoutConfig,
+    plugins: Vec<sonic_ext::PluginInfo>,
+    panels: Vec<sonic_ext::CustomPanelView>,
+    rules: &'a BTreeMap<String, sonic_ext::PresetRuleSet>,
+    skills: &'a BTreeMap<String, sonic_ext::SkillSummary>,
+    telemetry: &'a sonic_ext::ExtTelemetry,
+    ui_tools: &'static [sonic_ext::UiToolDefinition],
+}
+
+async fn ext_state_handler(State(state): State<Arc<DaemonState>>) -> DaemonResult<Response> {
     let mut guard = state
         .ext_manager
         .write()
         .map_err(|_| DaemonError::Internal("ExtensionManager lock poisoned".to_owned()))?;
     let panels = guard.render_panels();
-    let themes: Vec<_> = guard.themes().into_iter().cloned().collect();
-    let active_theme = guard.active_theme().clone();
-    let active_theme_id = guard.active_theme_id().to_owned();
-    let layout = guard.layout().clone();
     let plugins = guard.plugins();
-    let rules = guard.rule_sets().clone();
-    let skills = guard.skills().clone();
-    let telemetry = guard.telemetry().clone();
-    let ui_tools = guard.ui_tool_definitions();
-
-    Ok(Json(json!({
-        "active_theme_id": active_theme_id,
-        "active_theme": active_theme,
-        "themes": themes,
-        "layout": layout,
-        "plugins": plugins,
-        "panels": panels,
-        "rules": rules,
-        "skills": skills,
-        "telemetry": telemetry,
-        "ui_tools": ui_tools,
-    })))
+    let resp = ExtStateResponse {
+        active_theme_id: guard.active_theme_id(),
+        active_theme: guard.active_theme(),
+        themes: guard.themes(),
+        layout: guard.layout(),
+        plugins,
+        panels,
+        rules: guard.rule_sets(),
+        skills: guard.skills(),
+        telemetry: guard.telemetry(),
+        ui_tools: sonic_ext::UiController::tool_definitions_slice(),
+    };
+    Ok(Json(resp).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1277,13 +1283,13 @@ struct ExtUiToolRequest {
 async fn ext_ui_tool_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<ExtUiToolRequest>,
-) -> DaemonResult<Json<Value>> {
+) -> DaemonResult<Json<sonic_ext::UiToolOutput>> {
     let mut guard = state
         .ext_manager
         .write()
         .map_err(|_| DaemonError::Internal("ExtensionManager lock poisoned".to_owned()))?;
     let output = guard.execute_ui_tool(&req.tool, req.arguments)?;
-    Ok(Json(serde_json::to_value(output)?))
+    Ok(Json(output))
 }
 
 #[derive(Deserialize)]
@@ -1294,20 +1300,23 @@ struct ExtActionRequest {
     payload: Option<Value>,
 }
 
+#[derive(Serialize)]
+struct ExtActionResponse {
+    result: sonic_ext::ActionDispatchResult,
+    panels: Vec<sonic_ext::CustomPanelView>,
+}
+
 async fn ext_action_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<ExtActionRequest>,
-) -> DaemonResult<Json<Value>> {
+) -> DaemonResult<Json<ExtActionResponse>> {
     let mut guard = state
         .ext_manager
         .write()
         .map_err(|_| DaemonError::Internal("ExtensionManager lock poisoned".to_owned()))?;
     let result = guard.dispatch_action(&req.panel_id, &req.action_id, req.payload)?;
     let panels = guard.render_panels();
-    Ok(Json(json!({
-        "result": result,
-        "panels": panels,
-    })))
+    Ok(Json(ExtActionResponse { result, panels }))
 }
 
 #[derive(Deserialize)]
@@ -1326,7 +1335,7 @@ struct ExtRhaiEvalRequest {
 async fn ext_rhai_eval_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<ExtRhaiEvalRequest>,
-) -> DaemonResult<Json<Value>> {
+) -> DaemonResult<Json<sonic_ext::UiToolOutput>> {
     let mut guard = state
         .ext_manager
         .write()
@@ -1338,7 +1347,7 @@ async fn ext_rhai_eval_handler(
         slot: req.slot,
         state: req.state,
     }))?;
-    Ok(Json(serde_json::to_value(output)?))
+    Ok(Json(output))
 }
 
 #[derive(Deserialize, Default)]
@@ -1388,7 +1397,7 @@ async fn ext_events_sse_handler(
         Ok::<Event, Infallible>(
             Event::default()
                 .event("connected")
-                .data(json!({ "status": "subscribed" }).to_string()),
+                .data("{\"status\":\"subscribed\"}"),
         )
     });
 

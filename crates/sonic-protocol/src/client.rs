@@ -14,7 +14,7 @@ use crate::ipc::{
 };
 use crate::openai::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, EmbeddingRequest,
-    EmbeddingResponse, ModelListResponse, SseDataLine, parse_sse_data_line,
+    EmbeddingResponse, ModelListResponse, SseDataLineRef, parse_sse_data_line_ref,
 };
 use crate::telemetry::{
     BenchmarkResult, KvPersistRequest, KvPersistResponse, KvStats, ServerHealth, TelemetrySnapshot,
@@ -375,42 +375,67 @@ impl EngineClient {
 
         let byte_stream = resp.bytes_stream();
         let stream = futures::stream::unfold(
-            (byte_stream, String::new(), false),
-            |(mut bytes, mut buffer, done)| async move {
+            (byte_stream, Vec::<u8>::with_capacity(1024), 0usize, false),
+            |(mut bytes, mut buffer, mut cursor, done)| async move {
                 if done {
                     return None;
                 }
                 loop {
-                    if let Some(newline_idx) = buffer.find('\n') {
-                        let line = buffer[..newline_idx].to_owned();
-                        buffer.drain(..=newline_idx);
-                        match parse_sse_data_line(&line) {
-                            SseDataLine::Done => return None,
-                            SseDataLine::Ignore => continue,
-                            SseDataLine::Data(json_str) => {
-                                let item = serde_json::from_str::<ChatCompletionChunk>(&json_str)
-                                    .map_err(ProtocolError::from);
-                                return Some((item, (bytes, buffer, false)));
+                    if let Some(rel_nl) = buffer[cursor..].iter().position(|&b| b == b'\n') {
+                        let line_end = cursor + rel_nl;
+                        let line_bytes = &buffer[cursor..line_end];
+                        cursor = line_end + 1;
+
+                        let line_cow = String::from_utf8_lossy(line_bytes);
+                        let parsed = match parse_sse_data_line_ref(&line_cow) {
+                            SseDataLineRef::Done => {
+                                return None;
                             }
+                            SseDataLineRef::Ignore => None,
+                            SseDataLineRef::Data(json_str) => Some(
+                                serde_json::from_str::<ChatCompletionChunk>(json_str)
+                                    .map_err(ProtocolError::from),
+                            ),
+                        };
+                        if cursor >= buffer.len() {
+                            buffer.clear();
+                            cursor = 0;
+                        } else if cursor >= 4096 {
+                            buffer.drain(..cursor);
+                            cursor = 0;
                         }
+                        if let Some(item) = parsed {
+                            return Some((item, (bytes, buffer, cursor, false)));
+                        }
+                        continue;
+                    }
+
+                    if cursor > 0 {
+                        buffer.drain(..cursor);
+                        cursor = 0;
                     }
 
                     match bytes.next().await {
                         Some(Ok(chunk)) => {
-                            buffer.push_str(&String::from_utf8_lossy(&chunk));
+                            buffer.extend_from_slice(&chunk);
                         }
                         Some(Err(err)) => {
-                            return Some((Err(ProtocolError::from(err)), (bytes, buffer, true)));
+                            return Some((
+                                Err(ProtocolError::from(err)),
+                                (bytes, buffer, cursor, true),
+                            ));
                         }
                         None => {
-                            if !buffer.trim().is_empty() {
-                                let remaining = std::mem::take(&mut buffer);
-                                if let SseDataLine::Data(json_str) = parse_sse_data_line(&remaining)
+                            if !buffer.is_empty() {
+                                let rem_cow = String::from_utf8_lossy(&buffer);
+                                if let SseDataLineRef::Data(json_str) =
+                                    parse_sse_data_line_ref(&rem_cow)
                                 {
                                     let item =
-                                        serde_json::from_str::<ChatCompletionChunk>(&json_str)
+                                        serde_json::from_str::<ChatCompletionChunk>(json_str)
                                             .map_err(ProtocolError::from);
-                                    return Some((item, (bytes, buffer, true)));
+                                    buffer.clear();
+                                    return Some((item, (bytes, buffer, 0, true)));
                                 }
                             }
                             return None;
@@ -476,6 +501,6 @@ async fn decode_http_json<T: serde::de::DeserializeOwned>(
             body,
         });
     }
-    let text = resp.text().await?;
-    Ok(serde_json::from_str(&text)?)
+    let bytes = resp.bytes().await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }

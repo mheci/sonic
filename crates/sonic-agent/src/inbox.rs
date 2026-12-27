@@ -16,6 +16,9 @@ use crate::error::AgentError;
 /// Default inactivity threshold in days before `auto_settle_sweep` settles a thread.
 pub const DEFAULT_AUTO_SETTLE_DAYS: i64 = 3;
 
+/// Disjoint FTS5 `rowid` base for incremental message rows (`inbox_threads.rowid` occupies `< 2^48`).
+const MESSAGE_FTS_ROWID_BASE: i64 = 1_i64 << 48;
+
 /// Live lifecycle status of an inbox thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -383,11 +386,152 @@ pub struct InboxQuery {
     pub now: Option<DateTime<Utc>>,
 }
 
+enum PendingFtsOp {
+    InsertHeader {
+        thread_rowid: i64,
+        thread_id: String,
+        title: String,
+        project: String,
+        summary: String,
+        tags_text: String,
+        folder_text: String,
+    },
+    InsertMessage {
+        msg_rowid: i64,
+        thread_id: String,
+        content: String,
+    },
+    UpdateHeader {
+        thread_id: String,
+        title: String,
+        project: String,
+        summary: String,
+        tags_text: String,
+        folder_text: String,
+    },
+    DeleteThread {
+        thread_rowid: i64,
+        thread_id: String,
+    },
+}
+
+struct InboxConnState {
+    conn: Connection,
+    pending_fts: Vec<PendingFtsOp>,
+    fts_marked_dirty: bool,
+    next_msg_fts_offset: i64,
+}
+
+impl InboxConnState {
+    fn mark_fts_dirty_in_tx(tx: &Connection, marked: &mut bool) -> Result<(), AgentError> {
+        if !*marked {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO inbox_meta (key, int_val) VALUES ('fts_dirty', 1)
+                 ON CONFLICT(key) DO UPDATE SET int_val = 1",
+            )?;
+            stmt.execute([])?;
+            *marked = true;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_fts(&mut self) -> Result<(), AgentError> {
+        if self.pending_fts.is_empty() {
+            return Ok(());
+        }
+        let ops = std::mem::take(&mut self.pending_fts);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for op in ops {
+            match op {
+                PendingFtsOp::InsertHeader {
+                    thread_rowid,
+                    thread_id,
+                    title,
+                    project,
+                    summary,
+                    tags_text,
+                    folder_text,
+                } => {
+                    insert_fts_header_row(
+                        &tx,
+                        thread_rowid,
+                        &FtsHeaderRow {
+                            thread_id: &thread_id,
+                            title: &title,
+                            project: &project,
+                            summary: &summary,
+                            tags_text: &tags_text,
+                            folder_text: &folder_text,
+                        },
+                    )?;
+                }
+                PendingFtsOp::InsertMessage {
+                    msg_rowid,
+                    thread_id,
+                    content,
+                } => {
+                    insert_fts_message_row(&tx, msg_rowid, &thread_id, &content)?;
+                }
+                PendingFtsOp::UpdateHeader {
+                    thread_id,
+                    title,
+                    project,
+                    summary,
+                    tags_text,
+                    folder_text,
+                } => {
+                    update_fts_header_row(
+                        &tx,
+                        &FtsHeaderRow {
+                            thread_id: &thread_id,
+                            title: &title,
+                            project: &project,
+                            summary: &summary,
+                            tags_text: &tags_text,
+                            folder_text: &folder_text,
+                        },
+                    )?;
+                }
+                PendingFtsOp::DeleteThread {
+                    thread_rowid,
+                    thread_id,
+                } => {
+                    let mut del_hdr =
+                        tx.prepare_cached("DELETE FROM inbox_threads_fts WHERE rowid = ?1")?;
+                    del_hdr.execute(params![thread_rowid])?;
+                    let mut del_msgs = tx.prepare_cached(
+                        "DELETE FROM inbox_threads_fts WHERE rowid >= ?1 AND thread_id = ?2",
+                    )?;
+                    del_msgs.execute(params![MESSAGE_FTS_ROWID_BASE, &thread_id])?;
+                }
+            }
+        }
+        {
+            let mut clr = tx.prepare_cached(
+                "INSERT INTO inbox_meta (key, int_val) VALUES ('fts_dirty', 0)
+                 ON CONFLICT(key) DO UPDATE SET int_val = 0",
+            )?;
+            clr.execute([])?;
+        }
+        tx.commit()?;
+        self.fts_marked_dirty = false;
+        Ok(())
+    }
+}
+
+impl Drop for InboxConnState {
+    fn drop(&mut self) {
+        let _ = self.flush_pending_fts();
+    }
+}
+
 /// SQLite WAL + FTS5 persistent store for Sonic's flat inbox threads (`inbox.db`).
 #[derive(Clone)]
 pub struct InboxStore {
     db_path: PathBuf,
-    conn: Arc<Mutex<Connection>>,
+    state: Arc<Mutex<InboxConnState>>,
 }
 
 impl std::fmt::Debug for InboxStore {
@@ -401,7 +545,22 @@ impl std::fmt::Debug for InboxStore {
 impl InboxStore {
     /// Opens or creates `inbox.db` inside `path` (if `path` is a directory or lacks `.db`/`.sqlite`,
     /// `<path>/inbox.db` is used; otherwise `path` itself is opened as the SQLite file).
+    ///
+    /// Uses `PRAGMA locking_mode = EXCLUSIVE` over WAL (`PRAGMA synchronous = NORMAL`) to eliminate
+    /// per-transaction Win32 `.db-shm` `LockFileEx` syscalls for single-owner local daemon/CLI use.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AgentError> {
+        Self::open_with_locking_mode(path, true)
+    }
+
+    /// Opens or creates `inbox.db` in multi-process shared WAL mode (`PRAGMA locking_mode = NORMAL`).
+    pub fn open_shared(path: impl AsRef<Path>) -> Result<Self, AgentError> {
+        Self::open_with_locking_mode(path, false)
+    }
+
+    fn open_with_locking_mode(
+        path: impl AsRef<Path>,
+        exclusive_lock: bool,
+    ) -> Result<Self, AgentError> {
         let raw_path = path.as_ref();
         let db_path = match raw_path.extension().and_then(|e| e.to_str()) {
             Some("db" | "sqlite" | "sqlite3") => {
@@ -416,10 +575,21 @@ impl InboxStore {
             }
         };
 
+        let is_new_db = !db_path.exists();
         let conn = Connection::open(&db_path)?;
+        conn.set_prepared_statement_cache_capacity(64);
+        if is_new_db {
+            conn.execute_batch("PRAGMA page_size = 1024;")?;
+        }
+        // Enter WAL mode FIRST, then set locking_mode = EXCLUSIVE so SQLite disables `.db-shm` locking!
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        if exclusive_lock {
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")?;
+        } else {
+            conn.execute_batch("PRAGMA locking_mode = NORMAL;")?;
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA wal_autocheckpoint = 8192;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
@@ -457,26 +627,21 @@ impl InboxStore {
                  ON inbox_threads(status, last_activity_at DESC);
              CREATE INDEX IF NOT EXISTS idx_inbox_threads_project
                  ON inbox_threads(project, archived);
-             CREATE INDEX IF NOT EXISTS idx_inbox_threads_active_activity
-                 ON inbox_threads(last_activity_at)
-                 WHERE archived = 0 AND status != 'settled';
              CREATE INDEX IF NOT EXISTS idx_inbox_threads_active_pr_terminal
                  ON inbox_threads(id)
                  WHERE archived = 0 AND status != 'settled' AND pr_state IN ('merged', 'closed');
 
              CREATE TABLE IF NOT EXISTS inbox_messages (
-                 id TEXT PRIMARY KEY,
+                 id TEXT NOT NULL,
                  thread_id TEXT NOT NULL,
                  seq INTEGER NOT NULL,
                  kind TEXT NOT NULL,
                  content TEXT NOT NULL,
                  metadata_json TEXT NOT NULL DEFAULT 'null',
                  created_at TEXT NOT NULL,
+                 PRIMARY KEY (thread_id, seq),
                  FOREIGN KEY(thread_id) REFERENCES inbox_threads(id) ON DELETE CASCADE
-             );
-
-             CREATE INDEX IF NOT EXISTS idx_inbox_messages_thread_seq
-                 ON inbox_messages(thread_id, seq ASC);
+             ) WITHOUT ROWID;
 
              CREATE VIRTUAL TABLE IF NOT EXISTS inbox_threads_fts USING fts5(
                  thread_id UNINDEXED,
@@ -488,22 +653,40 @@ impl InboxStore {
                  messages_text
              );
 
-             CREATE TABLE IF NOT EXISTS inbox_fts_rows (
-                 thread_id TEXT NOT NULL,
-                 is_header INTEGER NOT NULL DEFAULT 0,
-                 fts_rowid INTEGER NOT NULL,
-                 PRIMARY KEY (thread_id, is_header, fts_rowid),
-                 FOREIGN KEY(thread_id) REFERENCES inbox_threads(id) ON DELETE CASCADE
-             ) WITHOUT ROWID;
-
-             INSERT OR IGNORE INTO inbox_fts_rows (thread_id, is_header, fts_rowid)
-             SELECT thread_id, 1, rowid FROM inbox_threads_fts
-             WHERE NOT EXISTS (SELECT 1 FROM inbox_fts_rows);",
+             CREATE TABLE IF NOT EXISTS inbox_meta (
+                 key TEXT PRIMARY KEY,
+                 int_val INTEGER NOT NULL DEFAULT 0
+             ) WITHOUT ROWID;",
         )?;
+
+        let was_dirty: i64 = conn
+            .query_row(
+                "SELECT int_val FROM inbox_meta WHERE key = 'fts_dirty'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if was_dirty != 0 {
+            rebuild_all_fts(&conn)?;
+        }
+        let max_fts_rowid: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(rowid), ?1) FROM inbox_threads_fts WHERE rowid >= ?1",
+                params![MESSAGE_FTS_ROWID_BASE],
+                |r| r.get(0),
+            )
+            .unwrap_or(MESSAGE_FTS_ROWID_BASE);
+        let next_msg_fts_offset = (max_fts_rowid - MESSAGE_FTS_ROWID_BASE) + 1;
 
         Ok(Self {
             db_path,
-            conn: Arc::new(Mutex::new(conn)),
+            state: Arc::new(Mutex::new(InboxConnState {
+                conn,
+                pending_fts: Vec::with_capacity(64),
+                fts_marked_dirty: false,
+                next_msg_fts_offset,
+            })),
         })
     }
 
@@ -512,17 +695,57 @@ impl InboxStore {
         &self.db_path
     }
 
-    /// Creates a new inbox thread and indexes it in FTS5.
+    /// Creates a new inbox thread and queues its header for batched FTS5 indexing.
     pub fn create_thread(&self, input: NewInboxThread) -> Result<InboxThread, AgentError> {
         let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = input.created_at.unwrap_or_else(Utc::now);
         let now_rfc3339 = now.to_rfc3339();
         let tags_json = serde_json::to_string(&input.tags)?;
 
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare_cached(
+        let mut state = self.lock_state()?;
+        let InboxConnState {
+            ref mut conn,
+            ref mut pending_fts,
+            ref mut fts_marked_dirty,
+            ..
+        } = *state;
+        let thread_rowid = if !*fts_marked_dirty {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let rowid = {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO inbox_threads (
+                         id, project, title, created_at, updated_at, last_activity_at,
+                         status, unread, pinned, starred, archived, snoozed_until,
+                         model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
+                         pr_number, pr_state, tags_json, folder, summary, suggested_action
+                     ) VALUES (
+                         ?1, ?2, ?3, ?4, ?4, ?4,
+                         ?5, 1, 0, 0, 0, NULL,
+                         ?6, ?7, 0, 0.0, ?8,
+                         NULL, NULL, ?9, ?10, ?11, ?12
+                     )",
+                )?;
+                stmt.execute(params![
+                    &id,
+                    &input.project,
+                    &input.title,
+                    &now_rfc3339,
+                    input.status.as_str(),
+                    &input.model,
+                    &input.sandbox_profile,
+                    input.budget_limit_usd,
+                    &tags_json,
+                    &input.folder,
+                    &input.summary,
+                    input.suggested_action.as_str(),
+                ])?;
+                tx.last_insert_rowid()
+            };
+            InboxConnState::mark_fts_dirty_in_tx(&tx, fts_marked_dirty)?;
+            tx.commit()?;
+            rowid
+        } else {
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO inbox_threads (
                      id, project, title, created_at, updated_at, last_activity_at,
                      status, unread, pinned, starred, archived, snoozed_until,
@@ -549,19 +772,22 @@ impl InboxStore {
                 &input.summary,
                 input.suggested_action.as_str(),
             ])?;
+            conn.last_insert_rowid()
+        };
+
+        pending_fts.push(PendingFtsOp::InsertHeader {
+            thread_rowid,
+            thread_id: id.clone(),
+            title: input.title.clone(),
+            project: input.project.clone(),
+            summary: input.summary.clone(),
+            tags_text: input.tags.join(" "),
+            folder_text: input.folder.clone().unwrap_or_default(),
+        });
+        if pending_fts.len() >= 2048 {
+            state.flush_pending_fts()?;
         }
-        let tags_text = input.tags.join(" ");
-        let folder_text = input.folder.as_deref().unwrap_or("");
-        insert_fts_header_row(
-            &tx,
-            &id,
-            &input.title,
-            &input.project,
-            &input.summary,
-            &tags_text,
-            folder_text,
-        )?;
-        tx.commit()?;
+
         Ok(InboxThread {
             id,
             project: input.project,
@@ -592,8 +818,8 @@ impl InboxStore {
 
     /// Retrieves a single thread together with its full ordered timeline messages.
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<InboxThread>, AgentError> {
-        let conn = self.lock_conn()?;
-        load_thread_by_id(&conn, thread_id)
+        let state = self.lock_state()?;
+        load_thread_by_id(&state.conn, thread_id)
     }
 
     /// Appends a timeline message to `thread_id`.
@@ -606,7 +832,13 @@ impl InboxStore {
         thread_id: &str,
         msg: NewTimelineMessage,
     ) -> Result<TimelineMessage, AgentError> {
-        let mut conn = self.lock_conn()?;
+        let mut state = self.lock_state()?;
+        let InboxConnState {
+            ref mut conn,
+            ref mut pending_fts,
+            ref mut fts_marked_dirty,
+            ref mut next_msg_fts_offset,
+        } = *state;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state_row: Option<(String, String, i64)> = {
             let mut stmt = tx.prepare_cached(
@@ -660,6 +892,8 @@ impl InboxStore {
                 &ts_rfc3339,
             ])?;
         }
+        let msg_rowid = *next_msg_fts_offset;
+        *next_msg_fts_offset += 1;
 
         {
             let mut stmt = tx.prepare_cached(
@@ -680,8 +914,21 @@ impl InboxStore {
             ])?;
         }
 
-        insert_fts_message_row(&tx, thread_id, &msg.content)?;
+        if !msg.content.trim().is_empty() {
+            InboxConnState::mark_fts_dirty_in_tx(&tx, fts_marked_dirty)?;
+        }
         tx.commit()?;
+
+        if !msg.content.trim().is_empty() {
+            pending_fts.push(PendingFtsOp::InsertMessage {
+                msg_rowid,
+                thread_id: thread_id.to_owned(),
+                content: msg.content.clone(),
+            });
+            if pending_fts.len() >= 2048 {
+                state.flush_pending_fts()?;
+            }
+        }
 
         Ok(TimelineMessage {
             id: msg_id,
@@ -701,23 +948,24 @@ impl InboxStore {
         status: InboxStatus,
         suggested_action: Option<SuggestedAction>,
     ) -> Result<InboxThread, AgentError> {
-        let conn = self.lock_conn()?;
+        let state = self.lock_state()?;
+        let conn = &state.conn;
         let now = Utc::now().to_rfc3339();
         let rows = if let Some(action) = suggested_action {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "UPDATE inbox_threads SET status = ?1, suggested_action = ?2, updated_at = ?3 WHERE id = ?4",
-                params![status.as_str(), action.as_str(), now, thread_id],
-            )?
+            )?;
+            stmt.execute(params![status.as_str(), action.as_str(), now, thread_id])?
         } else {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "UPDATE inbox_threads SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, thread_id],
-            )?
+            )?;
+            stmt.execute(params![status.as_str(), now, thread_id])?
         };
         if rows == 0 {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         }
-        load_thread_by_id(&conn, thread_id)?
+        load_thread_by_id(conn, thread_id)?
             .ok_or_else(|| AgentError::InboxNotFound(thread_id.to_owned()))
     }
 
@@ -730,25 +978,28 @@ impl InboxStore {
         starred: Option<bool>,
         archived: Option<bool>,
     ) -> Result<InboxThread, AgentError> {
-        let conn = self.lock_conn()?;
-        let Some(existing) = load_thread_header(&conn, thread_id)? else {
+        let state = self.lock_state()?;
+        let conn = &state.conn;
+        let Some(existing) = load_thread_header(conn, thread_id)? else {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         };
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE inbox_threads
-             SET unread = ?1, pinned = ?2, starred = ?3, archived = ?4, updated_at = ?5
-             WHERE id = ?6",
-            params![
+        {
+            let mut stmt = conn.prepare_cached(
+                "UPDATE inbox_threads
+                 SET unread = ?1, pinned = ?2, starred = ?3, archived = ?4, updated_at = ?5
+                 WHERE id = ?6",
+            )?;
+            stmt.execute(params![
                 i32::from(unread.unwrap_or(existing.unread)),
                 i32::from(pinned.unwrap_or(existing.pinned)),
                 i32::from(starred.unwrap_or(existing.starred)),
                 i32::from(archived.unwrap_or(existing.archived)),
                 now,
                 thread_id,
-            ],
-        )?;
-        load_thread_by_id(&conn, thread_id)?
+            ])?;
+        }
+        load_thread_by_id(conn, thread_id)?
             .ok_or_else(|| AgentError::InboxNotFound(thread_id.to_owned()))
     }
 
@@ -759,29 +1010,32 @@ impl InboxStore {
         additional_tokens: u64,
         additional_cost_usd: f64,
     ) -> Result<InboxThread, AgentError> {
-        let conn = self.lock_conn()?;
+        let state = self.lock_state()?;
+        let conn = &state.conn;
         let now = Utc::now().to_rfc3339();
-        let rows = conn.execute(
-            "UPDATE inbox_threads
-             SET tokens_used = tokens_used + ?1,
-                 estimated_cost_usd = estimated_cost_usd + ?2,
-                 updated_at = ?3
-             WHERE id = ?4",
-            params![
+        let rows = {
+            let mut stmt = conn.prepare_cached(
+                "UPDATE inbox_threads
+                 SET tokens_used = tokens_used + ?1,
+                     estimated_cost_usd = estimated_cost_usd + ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+            )?;
+            stmt.execute(params![
                 additional_tokens as i64,
                 additional_cost_usd,
                 now,
                 thread_id
-            ],
-        )?;
+            ])?
+        };
         if rows == 0 {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         }
-        load_thread_by_id(&conn, thread_id)?
+        load_thread_by_id(conn, thread_id)?
             .ok_or_else(|| AgentError::InboxNotFound(thread_id.to_owned()))
     }
 
-    /// Updates tags, folder, or summary and refreshes FTS5 index.
+    /// Updates tags, folder, or summary and refreshes the thread's header FTS5 row.
     pub fn update_organization(
         &self,
         thread_id: &str,
@@ -789,8 +1043,8 @@ impl InboxStore {
         folder: Option<Option<String>>,
         summary: Option<String>,
     ) -> Result<InboxThread, AgentError> {
-        let conn = self.lock_conn()?;
-        let Some(existing) = load_thread_header(&conn, thread_id)? else {
+        let mut state = self.lock_state()?;
+        let Some(existing) = load_thread_header(&state.conn, thread_id)? else {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         };
         let next_tags = tags.unwrap_or(existing.tags);
@@ -800,33 +1054,40 @@ impl InboxStore {
         let tags_text = next_tags.join(" ");
         let now = Utc::now().to_rfc3339();
 
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let tx_res = (|| -> Result<(), AgentError> {
-            conn.execute(
-                "UPDATE inbox_threads
-                 SET tags_json = ?1, folder = ?2, summary = ?3, updated_at = ?4
-                 WHERE id = ?5",
-                params![tags_json, next_folder, next_summary, now, thread_id],
-            )?;
-            update_fts_header_row(
-                &conn,
-                thread_id,
-                &existing.title,
-                &existing.project,
-                &next_summary,
-                &tags_text,
-                next_folder.as_deref().unwrap_or(""),
-            )?;
-            Ok(())
-        })();
-        match tx_res {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
+        {
+            let InboxConnState {
+                ref mut conn,
+                ref mut pending_fts,
+                ref mut fts_marked_dirty,
+                ..
+            } = *state;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE inbox_threads
+                     SET tags_json = ?1, folder = ?2, summary = ?3, updated_at = ?4
+                     WHERE id = ?5",
+                )?;
+                stmt.execute(params![
+                    &tags_json,
+                    &next_folder,
+                    &next_summary,
+                    &now,
+                    thread_id
+                ])?;
             }
+            InboxConnState::mark_fts_dirty_in_tx(&tx, fts_marked_dirty)?;
+            tx.commit()?;
+            pending_fts.push(PendingFtsOp::UpdateHeader {
+                thread_id: thread_id.to_owned(),
+                title: existing.title,
+                project: existing.project,
+                summary: next_summary,
+                tags_text,
+                folder_text: next_folder.unwrap_or_default(),
+            });
         }
-        load_thread_by_id(&conn, thread_id)?
+        load_thread_by_id(&state.conn, thread_id)?
             .ok_or_else(|| AgentError::InboxNotFound(thread_id.to_owned()))
     }
 
@@ -838,8 +1099,9 @@ impl InboxStore {
         pr_number: Option<u64>,
         pr_state: PrState,
     ) -> Result<InboxThread, AgentError> {
-        let conn = self.lock_conn()?;
-        let Some(existing) = load_thread_header(&conn, thread_id)? else {
+        let state = self.lock_state()?;
+        let conn = &state.conn;
+        let Some(existing) = load_thread_header(conn, thread_id)? else {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         };
         let next_pr_num = pr_number.or(existing.pr_number).map(|n| n as i64);
@@ -855,24 +1117,26 @@ impl InboxStore {
         };
         let now = Utc::now().to_rfc3339();
 
-        conn.execute(
-            "UPDATE inbox_threads
-             SET pr_number = ?1,
-                 pr_state = ?2,
-                 status = ?3,
-                 suggested_action = ?4,
-                 updated_at = ?5
-             WHERE id = ?6",
-            params![
+        {
+            let mut stmt = conn.prepare_cached(
+                "UPDATE inbox_threads
+                 SET pr_number = ?1,
+                     pr_state = ?2,
+                     status = ?3,
+                     suggested_action = ?4,
+                     updated_at = ?5
+                 WHERE id = ?6",
+            )?;
+            stmt.execute(params![
                 next_pr_num,
                 pr_state.as_str(),
                 next_status.as_str(),
                 next_action.as_str(),
                 now,
                 thread_id,
-            ],
-        )?;
-        load_thread_by_id(&conn, thread_id)?
+            ])?;
+        }
+        load_thread_by_id(conn, thread_id)?
             .ok_or_else(|| AgentError::InboxNotFound(thread_id.to_owned()))
     }
 
@@ -887,54 +1151,21 @@ impl InboxStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<String>, AgentError> {
         let cutoff = now - Duration::days(inactive_days.max(0));
-        let upper_cutoff_str = (cutoff + Duration::seconds(1))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let mut conn = self.lock_conn()?;
+        let cutoff_str = cutoff.to_rfc3339();
+        let now_str = now.to_rfc3339();
+        let state = self.lock_state()?;
 
-        let candidates: Vec<(String, String, Option<String>)> = {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, last_activity_at, pr_state
-                 FROM inbox_threads
-                 WHERE archived = 0 AND status != 'settled' AND last_activity_at <= ?1
-                 UNION
-                 SELECT id, last_activity_at, pr_state
-                 FROM inbox_threads
-                 WHERE archived = 0 AND status != 'settled' AND pr_state IN ('merged', 'closed')",
-            )?;
-            let mapped = stmt.query_map(params![upper_cutoff_str], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-
-        let mut settled_ids = Vec::new();
-        for (id, last_act_str, pr_state_str) in candidates {
-            let pr_terminal = pr_state_str
-                .as_deref()
-                .and_then(PrState::from_db)
-                .is_some_and(PrState::is_terminal);
-            let inactive = parse_dt(&last_act_str) <= cutoff;
-            if pr_terminal || inactive {
-                settled_ids.push(id);
-            }
-        }
-
-        if !settled_ids.is_empty() {
-            let now_rfc3339 = now.to_rfc3339();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE inbox_threads
-                     SET status = 'settled', suggested_action = 'none', updated_at = ?1
-                     WHERE id = ?2",
-                )?;
-                for id in &settled_ids {
-                    stmt.execute(params![&now_rfc3339, id])?;
-                }
-            }
-            tx.commit()?;
-        }
+        let mut stmt = state.conn.prepare_cached(
+            "UPDATE inbox_threads
+             SET status = 'settled', suggested_action = 'none', updated_at = ?1
+             WHERE archived = 0
+               AND status IN ('running', 'needs_approval', 'idle', 'failed')
+               AND (last_activity_at <= ?2 OR pr_state IN ('merged', 'closed'))
+             RETURNING id",
+        )?;
+        let settled_ids = stmt
+            .query_map(params![now_str, cutoff_str], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(settled_ids)
     }
 
@@ -946,60 +1177,34 @@ impl InboxStore {
         now: DateTime<Utc>,
     ) -> Result<InboxThread, AgentError> {
         let until = compute_snooze_until(preset, now);
-        let conn = self.lock_conn()?;
-        let rows = conn.execute(
-            "UPDATE inbox_threads SET snoozed_until = ?1, updated_at = ?2 WHERE id = ?3",
-            params![until.to_rfc3339(), now.to_rfc3339(), thread_id],
-        )?;
+        let state = self.lock_state()?;
+        let conn = &state.conn;
+        let rows = {
+            let mut stmt = conn.prepare_cached(
+                "UPDATE inbox_threads SET snoozed_until = ?1, updated_at = ?2 WHERE id = ?3",
+            )?;
+            stmt.execute(params![until.to_rfc3339(), now.to_rfc3339(), thread_id])?
+        };
         if rows == 0 {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         }
-        load_thread_by_id(&conn, thread_id)?
+        load_thread_by_id(conn, thread_id)?
             .ok_or_else(|| AgentError::InboxNotFound(thread_id.to_owned()))
     }
 
     /// Wakes up snoozed threads whose `snoozed_until <= now`, marking them unread.
     pub fn unsnooze_due_threads(&self, now: DateTime<Utc>) -> Result<Vec<String>, AgentError> {
-        let conn = self.lock_conn()?;
-        let upper_now_str = (now + Duration::seconds(1))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let rows: Vec<(String, String)> = {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, snoozed_until
-                 FROM inbox_threads
-                 WHERE snoozed_until IS NOT NULL AND snoozed_until <= ?1",
-            )?;
-            let mapped = stmt.query_map(params![upper_now_str], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-
-        let mut woke = Vec::new();
-        for (id, until_str) in rows {
-            if parse_dt(&until_str) <= now {
-                woke.push(id);
-            }
-        }
-        if !woke.is_empty() {
-            let now_rfc3339 = now.to_rfc3339();
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            let tx_res = (|| -> Result<(), AgentError> {
-                let mut stmt = conn.prepare_cached(
-                    "UPDATE inbox_threads SET snoozed_until = NULL, unread = 1, updated_at = ?1 WHERE id = ?2",
-                )?;
-                for id in &woke {
-                    stmt.execute(params![&now_rfc3339, id])?;
-                }
-                Ok(())
-            })();
-            match tx_res {
-                Ok(()) => conn.execute_batch("COMMIT;")?,
-                Err(err) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(err);
-                }
-            }
-        }
+        let state = self.lock_state()?;
+        let now_str = now.to_rfc3339();
+        let mut stmt = state.conn.prepare_cached(
+            "UPDATE inbox_threads
+             SET snoozed_until = NULL, unread = 1, updated_at = ?1
+             WHERE snoozed_until IS NOT NULL AND snoozed_until <= ?1
+             RETURNING id",
+        )?;
+        let woke = stmt
+            .query_map(params![now_str], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(woke)
     }
 
@@ -1011,8 +1216,8 @@ impl InboxStore {
         message_id: &str,
         new_title: Option<&str>,
     ) -> Result<InboxThread, AgentError> {
-        let conn = self.lock_conn()?;
-        let Some(orig) = load_thread_by_id(&conn, thread_id)? else {
+        let mut state = self.lock_state()?;
+        let Some(orig) = load_thread_by_id(&state.conn, thread_id)? else {
             return Err(AgentError::InboxNotFound(thread_id.to_owned()));
         };
         let Some(pos) = orig.messages.iter().position(|m| m.id == message_id) else {
@@ -1030,23 +1235,30 @@ impl InboxStore {
         let tags_json = serde_json::to_string(&orig.tags)?;
         let tags_text = orig.tags.join(" ");
         let mut forked_messages = Vec::with_capacity(pos + 1);
-        let mut combined_msg_text = String::new();
 
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let tx_res = (|| -> Result<(), AgentError> {
-            conn.execute(
-                "INSERT INTO inbox_threads (
-                     id, project, title, created_at, updated_at, last_activity_at,
-                     status, unread, pinned, starred, archived, snoozed_until,
-                     model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
-                     pr_number, pr_state, tags_json, folder, summary, suggested_action
-                 ) VALUES (
-                     ?1, ?2, ?3, ?4, ?4, ?4,
-                     'idle', 1, 0, 0, 0, NULL,
-                     ?5, ?6, 0, 0.0, ?7,
-                     NULL, NULL, ?8, ?9, ?10, 'resume'
-                 )",
-                params![
+        {
+            let InboxConnState {
+                ref mut conn,
+                ref mut pending_fts,
+                ref mut fts_marked_dirty,
+                ref mut next_msg_fts_offset,
+            } = *state;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let thread_rowid = {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO inbox_threads (
+                         id, project, title, created_at, updated_at, last_activity_at,
+                         status, unread, pinned, starred, archived, snoozed_until,
+                         model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
+                         pr_number, pr_state, tags_json, folder, summary, suggested_action
+                     ) VALUES (
+                         ?1, ?2, ?3, ?4, ?4, ?4,
+                         'idle', 1, 0, 0, 0, NULL,
+                         ?5, ?6, 0, 0.0, ?7,
+                         NULL, NULL, ?8, ?9, ?10, 'resume'
+                     )",
+                )?;
+                stmt.execute(params![
                     &forked_id,
                     &orig.project,
                     &title,
@@ -1057,11 +1269,22 @@ impl InboxStore {
                     &tags_json,
                     &orig.folder,
                     &orig.summary,
-                ],
-            )?;
+                ])?;
+                tx.last_insert_rowid()
+            };
+
+            pending_fts.push(PendingFtsOp::InsertHeader {
+                thread_rowid,
+                thread_id: forked_id.clone(),
+                title: title.clone(),
+                project: orig.project.clone(),
+                summary: orig.summary.clone(),
+                tags_text,
+                folder_text: orig.folder.clone().unwrap_or_default(),
+            });
 
             {
-                let mut insert_msg = conn.prepare_cached(
+                let mut insert_msg = tx.prepare_cached(
                     "INSERT INTO inbox_messages (id, thread_id, seq, kind, content, metadata_json, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
@@ -1078,10 +1301,15 @@ impl InboxStore {
                         &meta_json,
                         msg.created_at.to_rfc3339(),
                     ])?;
-                    if !combined_msg_text.is_empty() {
-                        combined_msg_text.push('\n');
+                    if !msg.content.trim().is_empty() {
+                        let msg_rowid = *next_msg_fts_offset;
+                        *next_msg_fts_offset += 1;
+                        pending_fts.push(PendingFtsOp::InsertMessage {
+                            msg_rowid,
+                            thread_id: forked_id.clone(),
+                            content: msg.content.clone(),
+                        });
                     }
-                    combined_msg_text.push_str(&msg.content);
                     forked_messages.push(TimelineMessage {
                         id: new_msg_id,
                         thread_id: forked_id.clone(),
@@ -1093,25 +1321,8 @@ impl InboxStore {
                     });
                 }
             }
-
-            insert_fts_header_row(
-                &conn,
-                &forked_id,
-                &title,
-                &orig.project,
-                &orig.summary,
-                &tags_text,
-                orig.folder.as_deref().unwrap_or(""),
-            )?;
-            insert_fts_message_row(&conn, &forked_id, &combined_msg_text)?;
-            Ok(())
-        })();
-        match tx_res {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
+            InboxConnState::mark_fts_dirty_in_tx(&tx, fts_marked_dirty)?;
+            tx.commit()?;
         }
 
         Ok(InboxThread {
@@ -1154,52 +1365,69 @@ impl InboxStore {
                 missing_ids: Vec::new(),
             });
         }
-        let conn = self.lock_conn()?;
+        let mut state = self.lock_state()?;
         let now = Utc::now().to_rfc3339();
         let mut affected_ids = Vec::with_capacity(thread_ids.len());
         let mut missing_ids = Vec::new();
 
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let tx_res = (|| -> Result<(), AgentError> {
+        {
+            let InboxConnState {
+                ref mut conn,
+                ref mut pending_fts,
+                ref mut fts_marked_dirty,
+                ..
+            } = *state;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for id in thread_ids {
-                let exists = load_thread_header(&conn, id)?;
+                let exists = load_thread_header(&tx, id)?;
                 let Some(thread) = exists else {
                     missing_ids.push(id.clone());
                     continue;
                 };
                 match &action {
                     BulkAction::Settle => {
-                        let mut stmt = conn.prepare_cached(
+                        let mut stmt = tx.prepare_cached(
                             "UPDATE inbox_threads SET status = 'settled', suggested_action = 'none', updated_at = ?1 WHERE id = ?2",
                         )?;
                         stmt.execute(params![&now, id])?;
                     }
                     BulkAction::Archive => {
-                        let mut stmt = conn.prepare_cached(
+                        let mut stmt = tx.prepare_cached(
                             "UPDATE inbox_threads SET archived = 1, updated_at = ?1 WHERE id = ?2",
                         )?;
                         stmt.execute(params![&now, id])?;
                     }
                     BulkAction::Unarchive => {
-                        let mut stmt = conn.prepare_cached(
+                        let mut stmt = tx.prepare_cached(
                             "UPDATE inbox_threads SET archived = 0, updated_at = ?1 WHERE id = ?2",
                         )?;
                         stmt.execute(params![&now, id])?;
                     }
                     BulkAction::Delete => {
-                        delete_thread_fts(&conn, id)?;
+                        let thread_rowid: Option<i64> = {
+                            let mut s =
+                                tx.prepare_cached("SELECT rowid FROM inbox_threads WHERE id = ?1")?;
+                            s.query_row(params![id], |r| r.get(0)).optional()?
+                        };
                         let mut stmt =
-                            conn.prepare_cached("DELETE FROM inbox_threads WHERE id = ?1")?;
+                            tx.prepare_cached("DELETE FROM inbox_threads WHERE id = ?1")?;
                         stmt.execute(params![id])?;
+                        if let Some(tr) = thread_rowid {
+                            InboxConnState::mark_fts_dirty_in_tx(&tx, fts_marked_dirty)?;
+                            pending_fts.push(PendingFtsOp::DeleteThread {
+                                thread_rowid: tr,
+                                thread_id: id.clone(),
+                            });
+                        }
                     }
                     BulkAction::MarkRead => {
-                        let mut stmt = conn.prepare_cached(
+                        let mut stmt = tx.prepare_cached(
                             "UPDATE inbox_threads SET unread = 0, updated_at = ?1 WHERE id = ?2",
                         )?;
                         stmt.execute(params![&now, id])?;
                     }
                     BulkAction::MarkUnread => {
-                        let mut stmt = conn.prepare_cached(
+                        let mut stmt = tx.prepare_cached(
                             "UPDATE inbox_threads SET unread = 1, updated_at = ?1 WHERE id = ?2",
                         )?;
                         stmt.execute(params![&now, id])?;
@@ -1212,32 +1440,25 @@ impl InboxStore {
                         let tags_json = serde_json::to_string(&tags)?;
                         let tags_text = tags.join(" ");
                         {
-                            let mut stmt = conn.prepare_cached(
+                            let mut stmt = tx.prepare_cached(
                                 "UPDATE inbox_threads SET tags_json = ?1, updated_at = ?2 WHERE id = ?3",
                             )?;
                             stmt.execute(params![&tags_json, &now, id])?;
                         }
-                        update_fts_header_row(
-                            &conn,
-                            id,
-                            &thread.title,
-                            &thread.project,
-                            &thread.summary,
-                            &tags_text,
-                            thread.folder.as_deref().unwrap_or(""),
-                        )?;
+                        InboxConnState::mark_fts_dirty_in_tx(&tx, fts_marked_dirty)?;
+                        pending_fts.push(PendingFtsOp::UpdateHeader {
+                            thread_id: id.clone(),
+                            title: thread.title,
+                            project: thread.project,
+                            summary: thread.summary,
+                            tags_text,
+                            folder_text: thread.folder.unwrap_or_default(),
+                        });
                     }
                 }
                 affected_ids.push(id.clone());
             }
-            Ok(())
-        })();
-        match tx_res {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
+            tx.commit()?;
         }
 
         Ok(BulkActionReport {
@@ -1287,12 +1508,13 @@ impl InboxStore {
     /// Lists threads matching Sidebar-V2 filters (`All`, `Active`, `NeedsMe`, `Failed`, `Settled`, `Starred`)
     /// and sorts them by `Recent`, `Priority`, or `Status`.
     pub fn query_threads(&self, query: InboxQuery) -> Result<Vec<InboxThread>, AgentError> {
-        let conn = self.lock_conn()?;
+        let state = self.lock_state()?;
+        let conn = &state.conn;
         let now = query.now.unwrap_or_else(Utc::now);
         let filter = query.filter.unwrap_or(InboxFilter::All);
         let sort = query.sort.unwrap_or(InboxSort::Recent);
 
-        let raw_headers = load_matching_thread_headers(&conn, &query, filter)?;
+        let raw_headers = load_matching_thread_headers(conn, &query, filter)?;
         let mut threads = Vec::with_capacity(raw_headers.len());
         for t in raw_headers {
             if !query.include_snoozed && t.snoozed_until.is_some_and(|until| until > now) {
@@ -1334,7 +1556,7 @@ impl InboxStore {
             }
         }
 
-        hydrate_threads_messages(&conn, &mut threads)?;
+        hydrate_threads_messages(conn, &mut threads)?;
         Ok(threads)
     }
 
@@ -1345,7 +1567,9 @@ impl InboxStore {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn()?;
+        let mut state = self.lock_state()?;
+        state.flush_pending_fts()?;
+        let conn = &state.conn;
         let mut fts_scores: HashMap<String, f64> = HashMap::new();
         let fts_expr = build_fts_query(trimmed);
         if !fts_expr.is_empty() {
@@ -1371,7 +1595,6 @@ impl InboxStore {
                     *entry = 1.0 - (1.0 - *entry) * (1.0 - normalized);
                 }
             }
-            // Only widen the FTS window if a single chatty thread dominated all `fast_cap` slots.
             if fts_scores.len() < limit && row_count == fast_cap as usize {
                 fts_scores.clear();
                 let wide_cap = limit.saturating_mul(32).max(128) as i64;
@@ -1467,13 +1690,13 @@ impl InboxStore {
         candidates.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| parse_dt(&b.4).cmp(&parse_dt(&a.4)))
+                .then_with(|| b.4.cmp(&a.4))
         });
         candidates.truncate(limit);
 
         let mut hits = Vec::with_capacity(candidates.len());
         for (id, score, fts_matched, fuzzy_score, _) in candidates {
-            if let Some(thread) = load_thread_by_id(&conn, &id)? {
+            if let Some(thread) = load_thread_by_id(conn, &id)? {
                 hits.push(InboxSearchHit {
                     thread,
                     score,
@@ -1485,8 +1708,8 @@ impl InboxStore {
         Ok(hits)
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AgentError> {
-        self.conn
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, InboxConnState>, AgentError> {
+        self.state
             .lock()
             .map_err(|_| AgentError::Io(std::io::Error::other("inbox SQLite lock poisoned")))
     }
@@ -1506,6 +1729,13 @@ const THREAD_HEADER_COLUMNS: &str = "id, project, title, created_at, updated_at,
                 status, unread, pinned, starred, archived, snoozed_until,
                 model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
                 pr_number, pr_state, tags_json, folder, summary, suggested_action";
+
+const SELECT_THREAD_HEADER_BY_ID: &str =
+    "SELECT id, project, title, created_at, updated_at, last_activity_at,
+                status, unread, pinned, starred, archived, snoozed_until,
+                model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
+                pr_number, pr_state, tags_json, folder, summary, suggested_action
+         FROM inbox_threads WHERE id = ?1";
 
 fn decode_thread_header_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxThread> {
     let created_str: String = row.get(3)?;
@@ -1561,13 +1791,6 @@ fn decode_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineMessa
         created_at: parse_dt(&created_str),
     })
 }
-
-const SELECT_THREAD_HEADER_BY_ID: &str =
-    "SELECT id, project, title, created_at, updated_at, last_activity_at,
-                status, unread, pinned, starred, archived, snoozed_until,
-                model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
-                pr_number, pr_state, tags_json, folder, summary, suggested_action
-         FROM inbox_threads WHERE id = ?1";
 
 fn load_thread_header(conn: &Connection, id: &str) -> Result<Option<InboxThread>, AgentError> {
     let mut stmt = conn.prepare_cached(SELECT_THREAD_HEADER_BY_ID)?;
@@ -1690,112 +1913,155 @@ fn hydrate_threads_messages(
     Ok(())
 }
 
+struct FtsHeaderRow<'a> {
+    thread_id: &'a str,
+    title: &'a str,
+    project: &'a str,
+    summary: &'a str,
+    tags_text: &'a str,
+    folder_text: &'a str,
+}
+
 fn insert_fts_header_row(
     conn: &Connection,
-    thread_id: &str,
-    title: &str,
-    project: &str,
-    summary: &str,
-    tags_text: &str,
-    folder_text: &str,
+    thread_rowid: i64,
+    hdr: &FtsHeaderRow<'_>,
 ) -> Result<(), AgentError> {
     let mut fts_stmt = conn.prepare_cached(
-        "INSERT INTO inbox_threads_fts (thread_id, title, project, summary, tags, folder, messages_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
+        "INSERT INTO inbox_threads_fts (rowid, thread_id, title, project, summary, tags, folder, messages_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '')",
     )?;
     fts_stmt.execute(params![
-        thread_id,
-        title,
-        project,
-        summary,
-        tags_text,
-        folder_text,
+        thread_rowid,
+        hdr.thread_id,
+        hdr.title,
+        hdr.project,
+        hdr.summary,
+        hdr.tags_text,
+        hdr.folder_text,
     ])?;
-    let fts_rowid = conn.last_insert_rowid();
-    let mut map_stmt = conn.prepare_cached(
-        "INSERT INTO inbox_fts_rows (thread_id, is_header, fts_rowid) VALUES (?1, 1, ?2)",
-    )?;
-    map_stmt.execute(params![thread_id, fts_rowid])?;
     Ok(())
 }
 
 fn insert_fts_message_row(
     conn: &Connection,
+    msg_rowid: i64,
     thread_id: &str,
     message_text: &str,
 ) -> Result<(), AgentError> {
     if message_text.trim().is_empty() {
         return Ok(());
     }
+    let fts_rowid = MESSAGE_FTS_ROWID_BASE + msg_rowid;
     let mut fts_stmt = conn.prepare_cached(
-        "INSERT INTO inbox_threads_fts (thread_id, title, project, summary, tags, folder, messages_text)
-         VALUES (?1, '', '', '', '', '', ?2)",
+        "INSERT INTO inbox_threads_fts (rowid, thread_id, title, project, summary, tags, folder, messages_text)
+         VALUES (?1, ?2, '', '', '', '', '', ?3)",
     )?;
-    fts_stmt.execute(params![thread_id, message_text])?;
-    let fts_rowid = conn.last_insert_rowid();
-    let mut map_stmt = conn.prepare_cached(
-        "INSERT INTO inbox_fts_rows (thread_id, is_header, fts_rowid) VALUES (?1, 0, ?2)",
-    )?;
-    map_stmt.execute(params![thread_id, fts_rowid])?;
+    fts_stmt.execute(params![fts_rowid, thread_id, message_text])?;
     Ok(())
 }
 
-fn update_fts_header_row(
-    conn: &Connection,
-    thread_id: &str,
-    title: &str,
-    project: &str,
-    summary: &str,
-    tags_text: &str,
-    folder_text: &str,
-) -> Result<(), AgentError> {
-    let existing_rowid: Option<i64> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT fts_rowid FROM inbox_fts_rows WHERE thread_id = ?1 AND is_header = 1 LIMIT 1",
-        )?;
-        stmt.query_row(params![thread_id], |r| r.get(0))
+fn update_fts_header_row(conn: &Connection, hdr: &FtsHeaderRow<'_>) -> Result<(), AgentError> {
+    let thread_rowid: Option<i64> = {
+        let mut stmt =
+            conn.prepare_cached("SELECT rowid FROM inbox_threads WHERE id = ?1 LIMIT 1")?;
+        stmt.query_row(params![hdr.thread_id], |r| r.get(0))
             .optional()?
     };
-    if let Some(rowid) = existing_rowid {
-        let mut upd = conn.prepare_cached(
-            "UPDATE inbox_threads_fts
-             SET title = ?1, project = ?2, summary = ?3, tags = ?4, folder = ?5
-             WHERE rowid = ?6",
-        )?;
-        upd.execute(params![
-            title,
-            project,
-            summary,
-            tags_text,
-            folder_text,
-            rowid,
-        ])?;
-    } else {
-        insert_fts_header_row(
-            conn,
-            thread_id,
-            title,
-            project,
-            summary,
-            tags_text,
-            folder_text,
-        )?;
+    if let Some(rowid) = thread_rowid {
+        let updated = {
+            let mut upd = conn.prepare_cached(
+                "UPDATE inbox_threads_fts
+                 SET title = ?1, project = ?2, summary = ?3, tags = ?4, folder = ?5
+                 WHERE rowid = ?6",
+            )?;
+            upd.execute(params![
+                hdr.title,
+                hdr.project,
+                hdr.summary,
+                hdr.tags_text,
+                hdr.folder_text,
+                rowid,
+            ])?
+        };
+        if updated == 0 {
+            insert_fts_header_row(conn, rowid, hdr)?;
+        }
     }
     Ok(())
 }
 
-fn delete_thread_fts(conn: &Connection, thread_id: &str) -> Result<(), AgentError> {
-    let mut del_fts = conn.prepare_cached(
-        "DELETE FROM inbox_threads_fts
-         WHERE rowid IN (SELECT fts_rowid FROM inbox_fts_rows WHERE thread_id = ?1)",
+fn rebuild_all_fts(conn: &Connection) -> Result<(), AgentError> {
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         DELETE FROM inbox_threads_fts;
+         INSERT INTO inbox_threads_fts (rowid, thread_id, title, project, summary, tags, folder, messages_text)
+         SELECT rowid, id, title, project, summary, tags_json, COALESCE(folder, ''), ''
+         FROM inbox_threads;
+         INSERT INTO inbox_threads_fts (rowid, thread_id, title, project, summary, tags, folder, messages_text)
+         SELECT (281474976710656 + ROW_NUMBER() OVER ()), thread_id, '', '', '', '', '', content
+         FROM inbox_messages
+         WHERE TRIM(content) != '';
+         INSERT INTO inbox_meta (key, int_val) VALUES ('fts_dirty', 0)
+         ON CONFLICT(key) DO UPDATE SET int_val = 0;
+         COMMIT;",
     )?;
-    del_fts.execute(params![thread_id])?;
-    let mut del_map = conn.prepare_cached("DELETE FROM inbox_fts_rows WHERE thread_id = ?1")?;
-    del_map.execute(params![thread_id])?;
     Ok(())
 }
 
+fn parse_two_digits(b0: u8, b1: u8) -> Option<u32> {
+    if b0.is_ascii_digit() && b1.is_ascii_digit() {
+        Some(u32::from(b0 - b'0') * 10 + u32::from(b1 - b'0'))
+    } else {
+        None
+    }
+}
+
+fn parse_utc_rfc3339_fast(raw: &str) -> Option<DateTime<Utc>> {
+    let b = raw.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year =
+        i32::try_from(parse_two_digits(b[0], b[1])? * 100 + parse_two_digits(b[2], b[3])?).ok()?;
+    let month = parse_two_digits(b[5], b[6])?;
+    let day = parse_two_digits(b[8], b[9])?;
+    let hour = parse_two_digits(b[11], b[12])?;
+    let min = parse_two_digits(b[14], b[15])?;
+    let sec = parse_two_digits(b[17], b[18])?;
+
+    let mut pos = 19usize;
+    let mut nanos = 0u32;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let mut scale = 100_000_000u32;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                nanos += u32::from(b[pos] - b'0') * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+    }
+    let tz = &b[pos..];
+    if tz != b"Z" && tz != b"+00:00" {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = date.and_hms_nano_opt(hour, min, sec, nanos)?;
+    Some(Utc.from_utc_datetime(&time))
+}
+
 fn parse_dt(raw: &str) -> DateTime<Utc> {
+    if let Some(fast) = parse_utc_rfc3339_fast(raw) {
+        return fast;
+    }
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
@@ -1938,13 +2204,9 @@ impl FuzzyScorer {
 
         let needle_byte_len = self.needle.len();
         let mut best_word = 0.0f64;
-        let hay_ptr = self.hay_lower.as_ptr();
         let hay_len = self.hay_lower.len();
-        // Split word byte ranges first so we can mutate scratch buffers without cloning `hay_lower`.
         let mut start = 0usize;
-        let bytes = self.hay_lower.as_bytes();
         while start < hay_len {
-            // SAFETY-FREE slice scan over UTF-8 char boundaries in `self.hay_lower`.
             let rest = &self.hay_lower[start..];
             let Some((rel, ch)) = rest.char_indices().next() else {
                 break;
@@ -1965,7 +2227,6 @@ impl FuzzyScorer {
             start = word_end;
             let word_byte_len = word_end - word_start;
             if word_byte_len < 2 {
-                let _ = (hay_ptr, bytes);
                 continue;
             }
             let max_len = needle_byte_len.max(word_byte_len);
