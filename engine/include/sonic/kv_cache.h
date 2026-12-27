@@ -55,6 +55,9 @@ public:
     // Truncate sequence length (for speculative decoding rollback or session reset)
     void truncate(int new_seq_len, cudaStream_t stream = nullptr);
 
+    // Copy a single KV slot across all physical layers (for non-contiguous Tree Speculation compaction!)
+    void copy_kv_slot(int dst_pos, int src_pos, cudaStream_t stream);
+
     // Ensure logical pages for positions [start_pos, start_pos + n_tokens) are mapped in VRAM
     Status ensure_positions(int start_pos, int n_tokens, cudaStream_t stream = nullptr);
 
@@ -81,6 +84,14 @@ public:
                            const int32_t* d_pos,
                            int n_tokens,
                            cudaStream_t stream);
+
+    // Batched multi-sequence CUDA Graph compatible KV append: token `b` writes to slot `d_kv_slots[b]`.
+    void append_kv_batched_gpu(int layer,
+                               const float* d_k,
+                               const float* d_v,
+                               const int32_t* d_kv_slots,
+                               int batch_size,
+                               cudaStream_t stream);
 
     // Update GPU-resident `d_seq_len` (for CUDA Graph compatible decode)
     void set_seq_len(int seq_len, cudaStream_t stream = nullptr);

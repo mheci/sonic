@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
     int max_ctx = 4352;
     bool quick = false;
     bool all_tiers = true;
+    bool run_profile = false;
+    bool lm_head_q4 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -56,13 +58,15 @@ int main(int argc, char** argv) {
             else json_out = "-";
         }
         else if (a == "--kv-dtype") kv_dtype = parse_kv_dtype(next());
+        else if (a == "--lm-head-q4") lm_head_q4 = true;
         else if (a == "--ctx") max_ctx = std::stoi(next());
         else if (a == "--quick") quick = true;
         else if (a == "--no-tiers") all_tiers = false;
+        else if (a == "--profile") run_profile = true;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: sonic-bench --model <gguf> [--mmproj <gguf>] [--mtp <gguf>] "
                         "[--image <path>] [--audio <path>] [--kv-dtype f16|fp8|q8] "
-                        "[--ctx 4352] [--quick] [--no-tiers] [--json-out <file>] [--json [file|-]]\n");
+                        "[--ctx 4352] [--quick] [--no-tiers] [--profile] [--json-out <file>] [--json [file|-]]\n");
             return 0;
         }
     }
@@ -103,6 +107,162 @@ int main(int argc, char** argv) {
                 gpu.total_bytes / (1024.0 * 1024.0),
                 gpu.free_bytes / (1024.0 * 1024.0));
 
+    if (run_profile) {
+        std::printf("\n=== Kernel Microbenchmark Profiler (RTX 4060 sm_89) ===\n");
+        sonic::CudaStream stream;
+        stream.create();
+        sonic::CublasHandle cublas;
+        cublas.create(stream.get());
+
+        auto time_ms = [&](int iters, auto&& fn) {
+            for (int i = 0; i < 3; ++i) fn();
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            cudaEventRecord(ev0, stream.get());
+            for (int i = 0; i < iters; ++i) fn();
+            cudaEventRecord(ev1, stream.get());
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+            return static_cast<double>(ms) / iters;
+        };
+
+        // Allocate workspace + representative Gemma 4 weight tensors
+        sonic::CudaBuffer d_w_q4k(10240ULL * (2560 / 256) * 144);
+        sonic::CudaBuffer d_w_q4k_b(10240ULL * (2560 / 256) * 144);
+        sonic::CudaBuffer d_w_q6k_down(2560ULL * (10240 / 256) * 210);
+        sonic::CudaBuffer d_w_q6k_lm(262144ULL * (2560 / 256) * 210);
+        sonic::CudaBuffer d_w_bf16_ple(10752ULL * 2560 * 2);
+        sonic::CudaBuffer d_x(512ULL * 10240 * sizeof(float));
+        sonic::CudaBuffer d_y(512ULL * 262144 * sizeof(float));
+        sonic::CudaBuffer d_q8(512ULL * (10240 / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_fw(56ULL * 1024 * 1024);
+        sonic::CudaBuffer d_fx(24ULL * 1024 * 1024);
+        sonic::CudaBuffer d_fy(24ULL * 1024 * 1024);
+        d_w_q4k.zero(); d_w_q4k_b.zero(); d_w_q6k_down.zero(); d_w_q6k_lm.zero();
+        d_w_bf16_ple.zero(); d_x.zero(); d_q8.zero();
+
+        sonic::kernels::MatmulWorkspace ws{};
+        ws.cublas = cublas.get();
+        ws.f16_weight_scratch = d_fw.data();
+        ws.f16_weight_scratch_bytes = d_fw.size();
+        ws.f16_input_scratch = d_fx.data();
+        ws.f16_input_scratch_bytes = d_fx.size();
+        ws.f16_output_scratch = d_fy.data();
+        ws.f16_output_scratch_bytes = d_fy.size();
+        ws.q8_1_scratch = d_q8.as<sonic::kernels::BlockQ8_1>();
+        ws.q8_1_scratch_blocks = d_q8.size() / sizeof(sonic::kernels::BlockQ8_1);
+
+        auto report_gemm = [&](const char* name, int M, int N, int K, size_t w_bytes, auto&& fn) {
+            const double ms = time_ms(M >= 128 ? 10 : 30, fn);
+            const double gbps = (static_cast<double>(w_bytes) / 1e9) / (ms / 1e3);
+            const double tflops = (2.0 * M * N * K / 1e12) / (ms / 1e3);
+            std::printf("  %-34s M=%4d N=%6d K=%5d | %6.3f ms | %6.1f GB/s | %6.2f TFLOP/s\n",
+                        name, M, N, K, ms, gbps, tflops);
+        };
+
+        for (int M : {1, 5, 8}) {
+            report_gemm("Q4_K DP4A ffn_gate", M, 10240, 2560, d_w_q4k.size(), [&]() {
+                sonic::kernels::matmul_q8_1(d_w_q4k.data(), sonic::DType::Q4_K, ws.q8_1_scratch, d_y.as<float>(), M, 10240, 2560, stream.get());
+            });
+            report_gemm("Q4_K DP4A Gate+Up+GeGLU", M, 10240, 2560, d_w_q4k.size() * 2, [&]() {
+                sonic::kernels::matmul_gate_up_geglu_q4_k_q8_1(d_w_q4k.data(), d_w_q4k_b.data(), ws.q8_1_scratch, d_y.as<float>(), M, 10240, 2560, stream.get());
+            });
+            report_gemm("Q6_K DP4A ffn_down", M, 2560, 10240, d_w_q6k_down.size(), [&]() {
+                sonic::kernels::matmul_q8_1(d_w_q6k_down.data(), sonic::DType::Q6_K, ws.q8_1_scratch, d_y.as<float>(), M, 2560, 10240, stream.get());
+            });
+            report_gemm("Q6_K DP4A LM Head 262k", M, 262144, 2560, d_w_q6k_lm.size(), [&]() {
+                sonic::kernels::matmul_q8_1(d_w_q6k_lm.data(), sonic::DType::Q6_K, ws.q8_1_scratch, d_y.as<float>(), M, 262144, 2560, stream.get());
+            });
+        }
+        report_gemm("BF16 M=1 per_layer_model_proj", 1, 10752, 2560, d_w_bf16_ple.size(), [&]() {
+            sonic::kernels::matmul(d_w_bf16_ple.data(), sonic::DType::BF16, d_x.as<float>(), d_y.as<float>(), 1, 10752, 2560, ws, stream.get());
+        });
+        report_gemm("Q4_K dequant->F16 + cuBLAS", 512, 10240, 2560, d_w_q4k.size(), [&]() {
+            sonic::kernels::matmul_f16_prefill(d_w_q4k.data(), sonic::DType::Q4_K, d_fx.data(), d_fy.data(), true, 512, 10240, 2560, ws, stream.get());
+        });
+        report_gemm("Q6_K dequant->F16 + cuBLAS", 512, 2560, 10240, d_w_q6k_down.size(), [&]() {
+            sonic::kernels::matmul_f16_prefill(d_w_q6k_down.data(), sonic::DType::Q6_K, d_fx.data(), d_fy.data(), true, 512, 2560, 10240, ws, stream.get());
+        });
+        report_gemm("Pure cuBLAS FP16 (no dequant)", 512, 10240, 2560, 10240ULL * 2560 * 2, [&]() {
+            sonic::kernels::matmul_f16_prefill(d_fw.data(), sonic::DType::F16, d_fx.data(), d_fy.data(), true, 512, 10240, 2560, ws, stream.get());
+        });
+        report_gemm("Q4_K dequant_to_f16 only", 512, 10240, 2560, d_w_q4k.size(), [&]() {
+            sonic::kernels::dequantize_to_f16(d_w_q4k.data(), sonic::DType::Q4_K, d_fw.data(), 10240, 2560, stream.get());
+        });
+        report_gemm("Q6_K dequant_to_f16 only", 512, 2560, 10240, d_w_q6k_down.size(), [&]() {
+            sonic::kernels::dequantize_to_f16(d_w_q6k_down.data(), sonic::DType::Q6_K, d_fw.data(), 2560, 10240, stream.get());
+        });
+
+        // Profile NEW RepackedQ4K (242 TOPS INT8 TC) & RepackedQ6K (121 TFLOPS FP16 TC)!
+        std::printf("\n--- NEW RepackedQ4K & RepackedQ6K Tensor Core / GEMV Kernels ---\n");
+        sonic::CudaBuffer d_rep_q4k(sonic::kernels::repacked_q4_k_bytes(10240, 2560));
+        sonic::CudaBuffer d_rep_q4k_b(sonic::kernels::repacked_q4_k_bytes(10240, 2560));
+        sonic::CudaBuffer d_rep_q6k_down(sonic::kernels::repacked_q6_k_bytes(2560, 10240));
+        sonic::CudaBuffer d_rep_q6k_lm(sonic::kernels::repacked_q6_k_bytes(262144, 2560));
+        sonic::kernels::repack_q4_k(d_w_q4k.data(), d_rep_q4k.data(), 10240, 2560, stream.get());
+        sonic::kernels::repack_q4_k(d_w_q4k_b.data(), d_rep_q4k_b.data(), 10240, 2560, stream.get());
+        sonic::kernels::repack_q6_k(d_w_q6k_down.data(), d_rep_q6k_down.data(), 2560, 10240, stream.get());
+        sonic::kernels::repack_q6_k(d_w_q6k_lm.data(), d_rep_q6k_lm.data(), 262144, 2560, stream.get());
+        stream.synchronize();
+
+        sonic::CudaBuffer d_q8k(1024ULL * (10240 / 256) * sizeof(sonic::kernels::BlockQ8_K));
+        d_q8k.zero();
+        sonic::CudaBuffer d_lt_ws(32ULL * 1024 * 1024);
+
+        for (int M : {1, 5, 8, 16, 512}) {
+            if (M == 512) {
+                report_gemm("RepackedQ4K Q8_K TC ffn_gate", M, 10240, 2560, d_rep_q4k.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_q8_k(d_rep_q4k.data(), d_q8k.as<sonic::kernels::BlockQ8_K>(), d_fy.data(), true, M, 10240, 2560, stream.get());
+                });
+                report_gemm("Q4_K->FP8 + cublasLt FP8 TC", M, 10240, 2560, d_w_q4k.size(), [&]() {
+                    sonic::kernels::dequant_q4_k_to_fp8_per_tensor(d_w_q4k.data(), d_fw.data(), nullptr, 10240, 2560, stream.get());
+                    sonic::kernels::matmul_fp8_cublaslt_bench(d_fw.data(), d_fx.data(), d_fy.data(), M, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+                });
+                report_gemm("Pure cublasLt FP8 TC (no dq)", M, 10240, 2560, 10240ULL * 2560, [&]() {
+                    sonic::kernels::matmul_fp8_cublaslt_bench(d_fw.data(), d_fx.data(), d_fy.data(), M, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+                });
+                report_gemm("RepackedQ4K Q8_K TC (M=1024)", 1024, 10240, 2560, d_rep_q4k.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_q8_k(d_rep_q4k.data(), d_q8k.as<sonic::kernels::BlockQ8_K>(), d_fy.data(), true, 1024, 10240, 2560, stream.get());
+                });
+                report_gemm("Q4_K->FP8 + cublasLt (M=1024)", 1024, 10240, 2560, d_w_q4k.size(), [&]() {
+                    sonic::kernels::dequant_q4_k_to_fp8_per_tensor(d_w_q4k.data(), d_fw.data(), nullptr, 10240, 2560, stream.get());
+                    sonic::kernels::matmul_fp8_cublaslt_bench(d_fw.data(), d_fx.data(), d_fy.data(), 1024, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+                });
+            } else {
+                report_gemm("RepackedQ4K TC/GEMV ffn_gate", M, 10240, 2560, d_rep_q4k.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_q8_1(d_rep_q4k.data(), ws.q8_1_scratch, d_y.data(), false, M, 10240, 2560, stream.get());
+                });
+            }
+            if (M <= 16) {
+                report_gemm("RepackedQ4K Gate+Up+GeGLU", M, 10240, 2560, d_rep_q4k.size() * 2, [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_gate_up_geglu_q8_1(d_rep_q4k.data(), d_rep_q4k_b.data(), ws.q8_1_scratch, d_y.as<float>(), nullptr, M, 10240, 2560, stream.get());
+                });
+            }
+            if (M == 1) {
+                report_gemm("RepackedQ6K DP4A ffn_down", 1, 2560, 10240, d_rep_q6k_down.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6k_down.data(), ws.q8_1_scratch, d_y.as<float>(), 2560, 10240, 0.0f, stream.get());
+                });
+                report_gemm("RepackedQ6K DP4A LM Head 262k", 1, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6k_lm.data(), ws.q8_1_scratch, d_y.as<float>(), 262144, 2560, 30.0f, stream.get());
+                });
+            } else {
+                report_gemm("RepackedQ6K TC ffn_down", M, 2560, 10240, d_rep_q6k_down.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_f16(d_rep_q6k_down.data(), d_fx.data(), d_y.data(), false, M, 2560, 10240, 0.0f, stream.get());
+                });
+                if (M <= 16) {
+                    report_gemm("RepackedQ6K TC LM Head 262k", M, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                        sonic::kernels::matmul_repacked_q6_k_f16(d_rep_q6k_lm.data(), d_fx.data(), d_y.data(), false, M, 262144, 2560, 30.0f, stream.get());
+                    });
+                }
+            }
+        }
+        return 0;
+    }
+
     // 1. Core LLM Prefill / Decode / Context Scaling / MTP / KV Persistence under GPU_RAM
     //    (Does NOT load 946 MiB mmproj during text benchmarks -> zero WDDM VRAM paging, matching llama-bench!)
     {
@@ -113,6 +273,7 @@ int main(int argc, char** argv) {
         opts.auto_discover_companions = false;
         opts.tier_mode = sonic::MemoryTierMode::GPU_RAM;
         opts.kv_dtype = kv_dtype;
+        opts.lm_head_q4 = lm_head_q4;
         opts.max_context = max_ctx;
 
         sonic::Status st = engine.load(opts);
@@ -252,6 +413,120 @@ int main(int argc, char** argv) {
                                 g2.decode_tok_per_sec, g2.mtp_acceptance_rate * 100.0, g2.mtp_speedup);
                     report["mtp_coding_tok_per_s"] = g2.decode_tok_per_sec;
                     report["mtp_coding_acceptance_rate"] = g2.mtp_acceptance_rate;
+                }
+
+                // Deep Linear MTP K=8 (L2-pinned FP8 4L assistant + 37.7 MB Q4_G32 LM head!)
+                {
+                    sonic::GenerateRequest r8 = r1;
+                    r8.mtp_draft_tokens = 8;
+                    sonic::GenerateRequest w8 = r8; w8.max_tokens = 16; sonic::GenerateResult wg;
+                    engine.generate(w8, wg);
+                    sonic::GenerateResult g8;
+                    if (engine.generate(r8, g8)) {
+                        std::printf("MTP (K=8, reasoning): %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step\n",
+                                    g8.decode_tok_per_sec, g8.mtp_acceptance_rate * 100.0, g8.mtp_speedup);
+                        report["mtp_k8_reasoning_tok_per_s"] = g8.decode_tok_per_sec;
+                    }
+                    sonic::GenerateRequest r8c = r2;
+                    r8c.mtp_draft_tokens = 8;
+                    sonic::GenerateResult g8c;
+                    if (engine.generate(r8c, g8c)) {
+                        std::printf("MTP (K=8, coding):    %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step\n",
+                                    g8c.decode_tok_per_sec, g8c.mtp_acceptance_rate * 100.0, g8c.mtp_speedup);
+                        report["mtp_k8_coding_tok_per_s"] = g8c.decode_tok_per_sec;
+                    }
+                }
+
+                // 16-Node Spine+Sibling Tree Speculation (1 root + 8 spine + 7 top-2 siblings in ONE M=16 pass!)
+                {
+                    sonic::GenerateRequest rt = r1;
+                    rt.use_spec_tree = true;
+                    sonic::GenerateRequest wt = rt; wt.max_tokens = 16; sonic::GenerateResult wg;
+                    engine.generate(wt, wg);
+                    sonic::GenerateResult gt;
+                    if (engine.generate(rt, gt)) {
+                        std::printf("MTP-Tree (M=16, reasoning): %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step | exact=%s\n",
+                                    gt.decode_tok_per_sec, gt.mtp_acceptance_rate * 100.0, gt.mtp_speedup,
+                                    (gt.text == g1.text) ? "YES" : "NO");
+                        report["mtp_tree_reasoning_tok_per_s"] = gt.decode_tok_per_sec;
+                    }
+                    sonic::GenerateRequest rtc = r2;
+                    rtc.use_spec_tree = true;
+                    sonic::GenerateResult gtc;
+                    if (engine.generate(rtc, gtc)) {
+                        std::printf("MTP-Tree (M=16, coding):    %.2f tok/s | accept=%.1f%% | avg=%.2f tok/step | exact=%s\n",
+                                    gtc.decode_tok_per_sec, gtc.mtp_acceptance_rate * 100.0, gtc.mtp_speedup,
+                                    (gtc.text == g2.text) ? "YES" : "NO");
+                        report["mtp_tree_coding_tok_per_s"] = gtc.decode_tok_per_sec;
+                    }
+                }
+
+                // Lossless Hybrid Suffix-Automaton + MTP-Tree across realistic agent workloads!
+                {
+                    auto run_hybrid_case = [&](const char* label, const char* key, const std::string& prompt, int max_tok) {
+                        sonic::GenerateRequest req_ref;
+                        req_ref.messages = {{"user", prompt}};
+                        req_ref.max_tokens = max_tok;
+                        req_ref.sampling.temperature = 0.0f;
+                        req_ref.reset_kv = true;
+                        sonic::GenerateResult res_ref;
+                        engine.generate(req_ref, res_ref);
+
+                        sonic::GenerateRequest req_hyb = req_ref;
+                        req_hyb.use_mtp = true;
+                        req_hyb.use_spec_tree = true;
+                        req_hyb.use_spec_hybrid = true;
+                        sonic::GenerateResult res_hyb;
+                        if (engine.generate(req_hyb, res_hyb)) {
+                            std::printf("Hybrid Suffix+Tree (%-11s): %.2f tok/s | avg=%.2f tok/step | exact=%s\n",
+                                        label, res_hyb.decode_tok_per_sec, res_hyb.mtp_speedup,
+                                        (res_hyb.text == res_ref.text) ? "YES" : "NO");
+                            report[key] = res_hyb.decode_tok_per_sec;
+                        }
+                    };
+                    run_hybrid_case("code-edit", "hybrid_code_edit_tok_per_s",
+                        "Refactor the following C++20 struct so `resize` returns `bool` instead of `void` "
+                        "and checks `new_cap <= max_cap`, keeping all other comments, names, and methods verbatim:\n"
+                        "```cpp\n"
+                        "struct RingBuffer {\n"
+                        "    std::vector<uint8_t> data;\n"
+                        "    size_t head = 0;\n"
+                        "    size_t tail = 0;\n"
+                        "    size_t max_cap = 65536;\n"
+                        "    // Reset read and write cursors without freeing memory\n"
+                        "    void clear() { head = 0; tail = 0; }\n"
+                        "    // Resize backing storage to new_cap bytes\n"
+                        "    void resize(size_t new_cap) { data.resize(new_cap); clear(); }\n"
+                        "    // Return current byte capacity\n"
+                        "    size_t capacity() const { return data.size(); }\n"
+                        "};\n"
+                        "```", 200);
+                    run_hybrid_case("json-schema", "hybrid_json_tok_per_s",
+                        "Convert these 4 service entries into a compact JSON array preserving every field name and value verbatim:\n"
+                        "1. name=sonic-engine, port=11434, tier=GPU_RAM_NVME, status=healthy, kv_dtype=FP8_E4M3\n"
+                        "2. name=sonic-daemon, port=11435, tier=GPU_RAM, status=healthy, kv_dtype=F16\n"
+                        "3. name=sonic-studio, port=11436, tier=GPU_ONLY, status=healthy, kv_dtype=F16\n"
+                        "4. name=sonic-worker, port=11437, tier=GPU_RAM_NVME, status=healthy, kv_dtype=FP8_E4M3", 200);
+                    run_hybrid_case("long-summ", "hybrid_summary_tok_per_s",
+                        "Summarize the following technical release notes into 4 concise bullet points reusing exact component names and metrics:\n"
+                        "- Sonic Engine v2 introduces load-time repacked SuperTileQ4K and SuperTileQ6K Tensor Core layouts on NVIDIA sm_89 Ada Lovelace GPUs, eliminating intermediate FP16 dequantization scratch buffers during batched verification and continuous batching.\n"
+                        "- Native sm_89 FP8_E4M3 cublasLtMatmul prefill with dynamic per-tensor scaling and fused GeGLU-to-FP8 kernels accelerates 512-token and 2048-token prompt ingestion beyond 6,900 tok/s while preserving 100% lossless greedy parity on short prompts.\n"
+                        "- The 4-layer gemma4-assistant MTP drafter is quantized into a 10.9 MiB contiguous FP8 pool pinned inside Ada's 24 MiB L2 cache paired with a 37.7 MiB Group-32 INT4 fused Top-2 LM head, enabling 16-node confidence-targeted tree verification and lossless O(1) suffix-lookup hybrid speculation.\n"
+                        "- Continuous batched multi-agent decode supports up to 16 independent paged KV sequences concurrently inside a single CUDA Graph for parallel agent worktrees.", 160);
+                }
+            }
+        }
+
+        // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16 independent KV sequences!)
+        if (!quick) {
+            std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16) ---\n");
+            for (int bs : {1, 4, 8, 16}) {
+                double agg = 0.0, per_seq = 0.0;
+                bool exact = false;
+                if (engine.benchmark_batched_decode(bs, 64, agg, per_seq, exact)) {
+                    std::printf("Batched Multi-Agent (B=%2d, 64 steps): %6.2f agg tok/s (%5.2f tok/s/seq) | seq0_exact=%s\n",
+                                bs, agg, per_seq, exact ? "YES" : "NO");
+                    report[std::string("batch_") + std::to_string(bs) + "_agg_tok_per_s"] = agg;
                 }
             }
         }

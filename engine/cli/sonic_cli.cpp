@@ -48,6 +48,8 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-k") gen_req.mtp_draft_tokens = std::stoi(next());
+        else if (a == "--spec-tree") gen_req.use_spec_tree = true;
+        else if (a == "--spec-hybrid") gen_req.use_spec_hybrid = true;
         else if (a == "--prompt" || a == "-p") user_prompt = next();
         else if (a == "--system") system_prompt = next();
         else if (a == "--image") {
@@ -65,6 +67,7 @@ int main(int argc, char** argv) {
         else if (a == "--min-p") gen_req.sampling.min_p = std::stof(next());
         else if (a == "--tier") load_opts.tier_mode = parse_tier(next());
         else if (a == "--kv-dtype") load_opts.kv_dtype = parse_kv_dtype(next());
+        else if (a == "--lm-head-q4") load_opts.lm_head_q4 = true;
         else if (a == "--ctx") load_opts.max_context = std::stoi(next());
         else if (a == "--think") gen_req.enable_thinking = true;
         else if (a == "--raw") raw_mode = true;

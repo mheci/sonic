@@ -507,6 +507,22 @@ ManagedTensor* TieredMemoryManager::find(const std::string& name) {
     return it == tensor_map_.end() ? nullptr : it->second;
 }
 
+bool TieredMemoryManager::replace_vram_buffer(ManagedTensor* t, CudaBuffer&& new_buf, bool mark_repacked) {
+    if (!t || t->tier != TensorTier::VRAM || !t->gpu_ptr) return false;
+    for (auto& blk : vram_blocks_) {
+        if (blk.data() == t->gpu_ptr) {
+            const size_t old_sz = blk.size();
+            const size_t new_sz = new_buf.size();
+            blk = std::move(new_buf);
+            t->gpu_ptr = blk.data();
+            t->repacked = mark_repacked;
+            vram_used_ = vram_used_ - old_sz + new_sz;
+            return true;
+        }
+    }
+    return false;
+}
+
 Status TieredMemoryManager::load_to_ram_lru(ManagedTensor* t, void*& out_ram_ptr) {
     auto it = ram_lru_map_.find(t);
     if (it != ram_lru_map_.end()) {

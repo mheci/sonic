@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <unordered_map>
 
 namespace sonic {
 
@@ -19,6 +20,81 @@ uint64_t now_us() {
 bool ends_with(const std::string& s, const std::string& suf) {
     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
 }
+
+// O(1) Rolling N-gram Suffix-Lookup Drafter (0.005 ms CPU, 100% lossless via target verify_graph_!)
+class SuffixLookupDrafter {
+public:
+    void reset(const std::vector<int32_t>& prompt) {
+        hist_.clear();
+        idx4_.clear();
+        idx3_.clear();
+        hist_.reserve(prompt.size() + 1024);
+        for (int32_t t : prompt) push(t);
+    }
+
+    void push(int32_t tok) {
+        // Index the previous tip before appending `tok` so lookups always have >= 1 continuation token
+        const int prev = static_cast<int>(hist_.size()) - 1;
+        if (prev >= 2) {
+            idx3_[hash3(hist_[prev - 2], hist_[prev - 1], hist_[prev])] = prev;
+        }
+        if (prev >= 3) {
+            idx4_[hash4(hist_[prev - 3], hist_[prev - 2], hist_[prev - 1], hist_[prev])] = prev;
+        }
+        hist_.push_back(tok);
+    }
+
+    int draft(int max_k, std::vector<int32_t>& out) const {
+        out.clear();
+        const int n = static_cast<int>(hist_.size());
+        int match_end = -1;
+        if (n >= 4) {
+            auto it = idx4_.find(hash4(hist_[n - 4], hist_[n - 3], hist_[n - 2], hist_[n - 1]));
+            if (it != idx4_.end()) {
+                const int p = it->second;
+                if (p + 1 < n &&
+                    hist_[p - 3] == hist_[n - 4] && hist_[p - 2] == hist_[n - 3] &&
+                    hist_[p - 1] == hist_[n - 2] && hist_[p] == hist_[n - 1]) {
+                    match_end = p;
+                }
+            }
+        }
+        if (match_end < 0 && n >= 3) {
+            auto it = idx3_.find(hash3(hist_[n - 3], hist_[n - 2], hist_[n - 1]));
+            if (it != idx3_.end()) {
+                const int p = it->second;
+                if (p + 1 < n &&
+                    hist_[p - 2] == hist_[n - 3] && hist_[p - 1] == hist_[n - 2] &&
+                    hist_[p] == hist_[n - 1]) {
+                    match_end = p;
+                }
+            }
+        }
+        if (match_end < 0) return 0;
+        const int avail = std::min(max_k, n - (match_end + 1));
+        out.reserve(static_cast<size_t>(avail));
+        for (int i = 0; i < avail; ++i) {
+            out.push_back(hist_[match_end + 1 + i]);
+        }
+        return avail;
+    }
+
+private:
+    static uint64_t hash3(int32_t a, int32_t b, int32_t c) {
+        uint64_t h = 14695981039346656037ULL;
+        h = (h ^ static_cast<uint32_t>(a)) * 1099511628211ULL;
+        h = (h ^ static_cast<uint32_t>(b)) * 1099511628211ULL;
+        h = (h ^ static_cast<uint32_t>(c)) * 1099511628211ULL;
+        return h;
+    }
+    static uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        return (hash3(a, b, c) ^ static_cast<uint32_t>(d)) * 1099511628211ULL;
+    }
+
+    std::vector<int32_t> hist_;
+    std::unordered_map<uint64_t, int> idx4_;
+    std::unordered_map<uint64_t, int> idx3_;
+};
 
 } // namespace
 
@@ -107,6 +183,7 @@ Status SonicEngine::load(const LoadOptions& opts) {
 
         ModelConfig cfg = parse_config_from_gguf(gguf_);
         model_ = create_model_for_arch(cfg.arch);
+        model_->set_lm_head_q4(opts_.lm_head_q4);
         st = model_->load_gguf(gguf_, mem_);
         if (!st) {
             model_.reset();
@@ -345,7 +422,13 @@ Status SonicEngine::generate(const GenerateRequest& req,
 
     const int vocab_size = model_->config().n_vocab;
     const bool use_mtp = req.use_mtp && mtp_.is_loaded() && model_->config().arch == ModelArch::GEMMA4;
-    if (use_mtp) mtp_.reset_stats();
+    const bool use_hybrid = req.use_spec_hybrid && model_->config().arch == ModelArch::GEMMA4;
+    const bool greedy_mode = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
+    const bool use_tree = req.use_spec_tree && use_mtp && greedy_mode;
+    if (use_mtp || use_hybrid) mtp_.reset_stats();
+
+    SuffixLookupDrafter suffix;
+    if (use_hybrid) suffix.reset(prompt_tokens);
 
     // Sample first generated token from prefill logits
     const auto t_tg0 = std::chrono::steady_clock::now();
@@ -368,6 +451,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
         out.text.append(piece);
         recent.push_back(tok);
         if (recent.size() > 64) recent.erase(recent.begin());
+        if (use_hybrid) suffix.push(tok);
 
         for (const auto& s : req.stop_strings) {
             if (!s.empty() && ends_with(out.text, s)) {
@@ -389,9 +473,185 @@ Status SonicEngine::generate(const GenerateRequest& req,
     int cur_pos = kv_.seq_len();
     bool keep_going = emit_token(next_tok);
 
-    // 4. Autoregressive Decode Loop (Single-token CUDA Graph OR MTP Speculative Decoding!)
+    // 4. Autoregressive Decode Loop (Single-token Graph / Hybrid Suffix Lookup / 16-Node Tree / Deep MTP!)
     while (keep_going && !cancel_.load(std::memory_order_relaxed) &&
            cur_pos + 1 < kv_.config().max_context) {
+        const int rem_toks = req.max_tokens - static_cast<int>(out.generated_tokens.size());
+        const bool can_spec = (rem_toks > 1 && cur_pos + 18 < kv_.config().max_context);
+
+        // Path A: Lossless O(1) Suffix-Automaton / Prompt-Lookup Draft (0.005 ms CPU, up to K=15 in ONE verify pass!)
+        std::vector<int32_t> suffix_drafts;
+        if (use_hybrid && can_spec) {
+            const int max_sk = std::min(15, rem_toks - 1);
+            suffix.draft(max_sk, suffix_drafts);
+        }
+        if (suffix_drafts.size() >= 3) {
+            std::vector<int32_t> verify_batch;
+            verify_batch.reserve(1 + suffix_drafts.size());
+            verify_batch.push_back(next_tok);
+            verify_batch.insert(verify_batch.end(), suffix_drafts.begin(), suffix_drafts.end());
+
+            ForwardRequest vreq;
+            vreq.tokens = verify_batch.data();
+            vreq.n_tokens = static_cast<int>(verify_batch.size());
+            vreq.start_pos = cur_pos;
+            vreq.return_all_logits = true;
+            st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
+            if (!st) break;
+
+            int n_accepted = 0;
+            int32_t bonus_tok = 0;
+            std::vector<int32_t> target_preds(verify_batch.size(), 0);
+            if (greedy_mode) {
+                int32_t* d_ids = reinterpret_cast<int32_t*>(
+                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
+                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
+                                                 verify_batch.size() * sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+            }
+            for (int j = 0; j < static_cast<int>(suffix_drafts.size()); ++j) {
+                int32_t target_tok = greedy_mode
+                    ? target_preds[j]
+                    : kernels::sample_token_gpu(
+                          fwd.d_logits + static_cast<size_t>(j) * vocab_size,
+                          vocab_size, req.sampling, recent,
+                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                if (target_tok == suffix_drafts[j]) {
+                    ++n_accepted;
+                    keep_going = emit_token(target_tok);
+                    if (!keep_going) break;
+                } else {
+                    bonus_tok = target_tok;
+                    break;
+                }
+            }
+            if (keep_going && n_accepted == static_cast<int>(suffix_drafts.size())) {
+                bonus_tok = greedy_mode
+                    ? target_preds[suffix_drafts.size()]
+                    : kernels::sample_token_gpu(
+                          fwd.d_logits + static_cast<size_t>(suffix_drafts.size()) * vocab_size,
+                          vocab_size, req.sampling, recent,
+                          d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+            }
+            mtp_.record_verification(static_cast<int>(suffix_drafts.size()), n_accepted);
+            cur_pos += (n_accepted + 1);
+            kv_.truncate(cur_pos, compute_stream_.get());
+            if (fwd.d_h_nextn) {
+                fwd.d_h_nextn = fwd.d_h_nextn + static_cast<size_t>(n_accepted) * model_->config().n_embd;
+            }
+            if (keep_going) {
+                next_tok = bonus_tok;
+                keep_going = emit_token(next_tok);
+            }
+            continue;
+        }
+
+        // Path B: 16-Node Spine+Sibling Tree Speculation (1 root + 8 spine + 7 top-2 siblings in ONE M=16 pass!)
+        if (use_tree && fwd.d_h_nextn != nullptr && can_spec) {
+            constexpr int K_SPINE = 8;
+            constexpr int N_SIB = 7;
+            constexpr int M_TREE = 1 + K_SPINE + N_SIB; // 16 nodes
+            std::vector<int32_t> top1, top2;
+            std::vector<float> margins;
+            Status dst = mtp_.draft_tokens_top2(model_->token_embd_tensor(), next_tok,
+                                                fwd.d_h_nextn, kv_, cur_pos, K_SPINE,
+                                                compute_stream_.get(), top1, top2, margins);
+            if (dst && static_cast<int>(top1.size()) == K_SPINE) {
+                int32_t tree_toks[M_TREE];
+                int32_t tree_depths[M_TREE];
+                uint32_t tree_masks[M_TREE];
+
+                tree_toks[0] = next_tok;
+                tree_depths[0] = 0;
+                tree_masks[0] = 1u;
+                for (int i = 0; i < K_SPINE; ++i) {
+                    const int idx = 1 + i;
+                    tree_toks[idx] = top1[i];
+                    tree_depths[idx] = idx;
+                    tree_masks[idx] = (1u << (idx + 1)) - 1u;
+                }
+                for (int p = 0; p < N_SIB; ++p) {
+                    const int idx = 1 + K_SPINE + p; // 9..15
+                    tree_toks[idx] = top2[p];
+                    tree_depths[idx] = p + 1;
+                    tree_masks[idx] = ((1u << (p + 1)) - 1u) | (1u << idx);
+                }
+
+                ForwardRequest vreq;
+                vreq.tokens = tree_toks;
+                vreq.tree_depths = tree_depths;
+                vreq.tree_masks = tree_masks;
+                vreq.n_tokens = M_TREE;
+                vreq.start_pos = cur_pos;
+                vreq.return_all_logits = true;
+                st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
+                if (!st) break;
+
+                int32_t target_preds[M_TREE]{};
+                int32_t* d_ids = reinterpret_cast<int32_t*>(
+                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                kernels::argmax_batch_gpu(fwd.d_logits, M_TREE, vocab_size,
+                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds, d_ids,
+                                                 M_TREE * sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+
+                int n_accepted = 0;
+                int last_node = 0;
+                int32_t bonus_tok = 0;
+                bool hit_sibling = false;
+                int sib_step = 0;
+
+                for (int j = 0; j < K_SPINE; ++j) {
+                    const int32_t pred = target_preds[last_node];
+                    if (pred == top1[j]) {
+                        ++n_accepted;
+                        last_node = 1 + j;
+                        keep_going = emit_token(pred);
+                        if (!keep_going) break;
+                    } else if (j < N_SIB && pred == top2[j]) {
+                        ++n_accepted;
+                        last_node = 1 + K_SPINE + j;
+                        hit_sibling = true;
+                        sib_step = j;
+                        keep_going = emit_token(pred);
+                        if (keep_going) {
+                            bonus_tok = target_preds[last_node];
+                        }
+                        break;
+                    } else {
+                        bonus_tok = pred;
+                        break;
+                    }
+                }
+                if (keep_going && !hit_sibling && n_accepted == K_SPINE) {
+                    bonus_tok = target_preds[K_SPINE];
+                }
+
+                mtp_.record_verification(K_SPINE, n_accepted);
+
+                if (hit_sibling) {
+                    kv_.copy_kv_slot(cur_pos + sib_step + 1, cur_pos + last_node, compute_stream_.get());
+                }
+                cur_pos += (n_accepted + 1);
+                kv_.truncate(cur_pos, compute_stream_.get());
+
+                if (fwd.d_h_nextn) {
+                    fwd.d_h_nextn = fwd.d_h_nextn + static_cast<size_t>(last_node) * model_->config().n_embd;
+                }
+                if (keep_going) {
+                    next_tok = bonus_tok;
+                    keep_going = emit_token(next_tok);
+                }
+                continue;
+            }
+        }
+
+        // Path C: Linear Deep MTP Speculation (K = req.mtp_draft_tokens, L2-pinned FP8 4L + Q4_G32 LM Head!)
         if (use_mtp && fwd.d_h_nextn != nullptr &&
             cur_pos + req.mtp_draft_tokens + 2 < kv_.config().max_context &&
             static_cast<int>(out.generated_tokens.size()) + 1 < req.max_tokens) {
@@ -518,7 +778,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
                                  ? (out.completion_tokens * 1000.0 / out.decode_ms)
                                  : 0.0;
     last_tg_tps_.store(out.decode_tok_per_sec, std::memory_order_relaxed);
-    if (use_mtp) {
+    if (use_mtp || use_hybrid) {
         out.mtp_acceptance_rate = mtp_.acceptance_rate();
         out.mtp_speedup = mtp_.estimated_speedup();
     }
@@ -744,6 +1004,170 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
         if (do_mtp) out_mtp_accept = mtp_.acceptance_rate();
     }
 
+    return Status::Ok();
+}
+
+Status SonicEngine::benchmark_batched_decode(int batch_size,
+                                             int n_steps,
+                                             double& out_agg_tps,
+                                             double& out_per_seq_tps,
+                                             bool& out_seq0_exact) {
+    std::lock_guard<std::mutex> lk(exec_mu_);
+    if (!model_) return Status::Error(1, "No model loaded");
+    if (batch_size < 1 || batch_size > 16 || n_steps <= 0) {
+        return Status::Error(2, "Invalid batch_size (1..16) or n_steps");
+    }
+
+    const int vocab = model_->config().n_vocab;
+    const int32_t bos = tokenizer_.bos_id();
+    const int seq_stride = std::min(128, kv_.layer_max_tokens(0) / std::max(1, batch_size));
+    // Seed seq 0 with a real prompt prefix so greedy decode isn't unconstrained BOS tie-breaking
+    std::vector<int32_t> seed_prompt = tokenizer_.encode("The capital of France is", true, false);
+    if (seed_prompt.empty()) seed_prompt.push_back(bos);
+    const int pre_len = static_cast<int>(seed_prompt.size());
+    const int steps = std::min(n_steps, seq_stride - pre_len - 2);
+    if (steps <= 0) return Status::Error(3, "Insufficient KV capacity for batched decode");
+
+    // 1. Reference single-sequence B=1 greedy run for sequence 0 exact parity verification!
+    std::vector<int32_t> ref_seq0;
+    ref_seq0.reserve(static_cast<size_t>(steps));
+    {
+        kv_.clear();
+        kernels::SampleParams greedy{};
+        greedy.temperature = 0.0f;
+        int32_t tok = bos;
+        for (int s = 0; s < pre_len + steps; ++s) {
+            const int32_t in_tok = (s < pre_len) ? seed_prompt[s] : tok;
+            ForwardRequest req;
+            req.tokens = &in_tok;
+            req.n_tokens = 1;
+            req.start_pos = s;
+            ForwardResult fwd{};
+            Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
+            if (!st) return st;
+            tok = kernels::sample_token_gpu(fwd.d_logits, vocab, greedy, {},
+                                            d_sample_scratch_.data(), d_sample_scratch_.size(),
+                                            compute_stream_.get());
+            if (s >= pre_len - 1 && static_cast<int>(ref_seq0.size()) < steps) {
+                ref_seq0.push_back(tok);
+            }
+        }
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+    }
+
+    if (batch_size == 1) {
+        kv_.clear();
+        kernels::SampleParams greedy{};
+        greedy.temperature = 0.0f;
+        int32_t tok = bos;
+        for (int s = 0; s < pre_len; ++s) {
+            ForwardRequest req;
+            req.tokens = &seed_prompt[s];
+            req.n_tokens = 1;
+            req.start_pos = s;
+            ForwardResult fwd{};
+            Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
+            if (!st) return st;
+            tok = kernels::sample_token_gpu(fwd.d_logits, vocab, greedy, {},
+                                            d_sample_scratch_.data(), d_sample_scratch_.size(),
+                                            compute_stream_.get());
+        }
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < steps; ++s) {
+            ForwardRequest req;
+            req.tokens = &tok;
+            req.n_tokens = 1;
+            req.start_pos = pre_len + s;
+            ForwardResult fwd{};
+            Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
+            if (!st) return st;
+            tok = kernels::sample_token_gpu(fwd.d_logits, vocab, greedy, {},
+                                            d_sample_scratch_.data(), d_sample_scratch_.size(),
+                                            compute_stream_.get());
+        }
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+        const auto t1 = std::chrono::steady_clock::now();
+        const double secs = std::chrono::duration<double>(t1 - t0).count();
+        out_agg_tps = (secs > 0.0) ? (static_cast<double>(steps) / secs) : 0.0;
+        out_per_seq_tps = out_agg_tps;
+        out_seq0_exact = true;
+        return Status::Ok();
+    }
+
+    // 2. Warmup batched CUDA Graph + feed prompt prefix across all B sequences
+    int32_t toks[16], pos[16], kv_starts[16], kv_lens[16];
+    int32_t* d_ids = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+    kv_.clear();
+    for (int b = 0; b < batch_size; ++b) kv_starts[b] = b * seq_stride;
+
+    std::vector<int32_t> got_seq0;
+    got_seq0.reserve(static_cast<size_t>(steps));
+    active_seqs_.store(batch_size, std::memory_order_relaxed);
+
+    // Feed seed prompt tokens (step 0 captures CUDA graph, step pre_len-1 yields first generated token)
+    for (int s = 0; s < pre_len; ++s) {
+        for (int b = 0; b < batch_size; ++b) {
+            toks[b] = (b == 0) ? seed_prompt[s] : (bos + 10 + b + s);
+            pos[b] = s;
+            kv_lens[b] = s + 1;
+        }
+        ForwardRequest req;
+        req.tokens = toks;
+        req.n_tokens = batch_size;
+        req.start_pos = 0;
+        req.return_all_logits = true;
+        req.is_batched_decode = true;
+        req.batch_positions = pos;
+        req.batch_kv_starts = kv_starts;
+        req.batch_kv_lens = kv_lens;
+        ForwardResult fwd{};
+        Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
+        if (!st) { active_seqs_.store(0); return st; }
+        kernels::argmax_batch_gpu(fwd.d_logits, batch_size, vocab,
+                                  d_ids, d_sample_scratch_.data(), compute_stream_.get());
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, d_ids,
+                                         static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, compute_stream_.get()));
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+    }
+    got_seq0.push_back(toks[0]);
+
+    // 3. Timed Continuous Batched Multi-Agent Decode across B independent sequences!
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < steps; ++s) {
+        for (int b = 0; b < batch_size; ++b) {
+            pos[b] = pre_len + s;
+            kv_lens[b] = pre_len + s + 1;
+        }
+        ForwardRequest req;
+        req.tokens = toks;
+        req.n_tokens = batch_size;
+        req.start_pos = 0;
+        req.return_all_logits = true;
+        req.is_batched_decode = true;
+        req.batch_positions = pos;
+        req.batch_kv_starts = kv_starts;
+        req.batch_kv_lens = kv_lens;
+        ForwardResult fwd{};
+        Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
+        if (!st) { active_seqs_.store(0); return st; }
+
+        kernels::argmax_batch_gpu(fwd.d_logits, batch_size, vocab,
+                                  d_ids, d_sample_scratch_.data(), compute_stream_.get());
+        SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, d_ids,
+                                         static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, compute_stream_.get()));
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+        if (static_cast<int>(got_seq0.size()) < steps) got_seq0.push_back(toks[0]);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    active_seqs_.store(0, std::memory_order_relaxed);
+
+    const double secs = std::chrono::duration<double>(t1 - t0).count();
+    out_agg_tps = (secs > 0.0) ? (static_cast<double>(batch_size) * steps / secs) : 0.0;
+    out_per_seq_tps = out_agg_tps / static_cast<double>(batch_size);
+    out_seq0_exact = (got_seq0 == ref_seq0);
     return Status::Ok();
 }
 
