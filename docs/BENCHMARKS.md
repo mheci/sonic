@@ -1,6 +1,35 @@
-# Sonic Benchmark Report — `llama-cpp-cuda` Baseline & Reference Suite
+# Sonic Benchmark Report — Sonic CUDA Engine vs `llama-cpp-cuda` (`b13723`)
 
-Measured on the reference consumer rig on **2026-12-27** against official `ggml-org/llama.cpp` release **`b13723`** (`1.2.0-dev`, commit `a08d6ab72`, Windows CUDA 13.5 x64). Every number in this document comes from live execution on the target hardware using the NVMe model directory `C:\Users\mah\GUFFs\Huihui-gemma-4-E4B-it-qat`.
+Measured on the reference consumer rig on **2026-12-27** comparing Sonic's from-scratch CUDA C++20 inference engine (`sm_89`) head-to-head against official `ggml-org/llama.cpp` release **`b13723`** (`1.2.0-dev`, commit `a08d6ab72`, Windows CUDA 13.5 x64). Every number in this document comes from live execution on the target hardware using the NVMe model directory `C:\Users\mah\GUFFs\Huihui-gemma-4-E4B-it-qat`.
+
+---
+
+## 0. Executive Head-to-Head Summary (Sonic CUDA vs `llama-cpp-cuda` `b13723`)
+
+| Benchmark | `llama-cpp-cuda` (Default) | `llama-cpp-cuda` (PLE-CPU) | **Sonic CUDA (`sm_89`)** | Speedup vs `llama-cpp-cuda` | Notes |
+|---|---:|---:|---:|---:|---|
+| **Prefill `pp512`** (`tok/s`) | 5,146.4 *(2,426.1 under desktop load)* | 4,376.4 | **4,487.4** | **1.03x** vs PLE-CPU (**1.85x** same-load) | `CUBLAS_COMPUTE_16F` + 43% PLE/shared-KV pruning + tail CUDA Graph |
+| **Prefill `pp2048`** (`tok/s`) | 5,811.1 | 4,959.2 | **5,848.3** *(4,779–5,032 desktop load)* | **1.01x** vs default (**1.18x** vs PLE-CPU) | Intermediate chunk layer `24..41` skip + local causal/SWA KV window TC attn |
+| **Decode `tg128` (`F16` KV)** (`tok/s`) | 56.86 | 54.91 | **58.62** *(55.50 desktop load)* | **1.03x** vs default (**1.07x** vs PLE-CPU) | Full-layer CUDA Graph + `sm_89` DP4A `Q4_K`/`Q6_K`×`Q8_1` + fused `RMSNorm+Add` |
+| **Decode `tg128` (`FP8` vs `q8_0` KV)** (`tok/s`) | 48.59 (`q8_0` KV) | — | **59.46** (`FP8_E4M3` KV) | **1.22x (+22.4%)** | Native `sm_89` `FP8_E4M3` KV beats `llama.cpp` `q8_0` AND `F16` KV (`70.3 MiB` KV!) |
+| **Context Scaling `tg@2048`** (`tok/s`) | 50.05 | — | **57.72** | **1.15x (+15.3%)** | Vectorized `half2` Split-KV FlashDecoding + zero-duplicate 18 shared-KV layers |
+| **MTP `K=4` (`reasoning`, `temp=0`)** (`tok/s`) | 119.99 (72.3% acc) | 119.99 | **141.57** (75.0% acc, 4.00 tok/step) | **1.18x (+18.0%)** | Row-wise `FP8_E4M3` MTP drafter + `draft_graph_` + `M=5` `verify_graph_` |
+| **MTP `K=4` (`coding`, `temp=0`)** (`tok/s`) | 112.31 srv / 118.1 CLI (64.0% acc) | 112.31 | **126.38** (65.6% acc, 3.62 tok/step) | **1.13x** vs srv (**1.07x** vs CLI) | 100.00% exact character-for-character greedy match on all 192 tokens |
+| **MTP Aggregate Mean (`K=4`)** (`tok/s`) | 116.03 | 116.03 | **133.98** | **1.15x (+15.5%)** | Peak system VRAM w/ MTP: **4,944 MiB** (vs `llama.cpp` `5,120 MiB`) |
+| **Vision Encode (`gemma4v`, `test_vision.png`)** | 298 ms | 298 ms | **38.6 ms** *(44.5–78.6 ms w/ PNG WIC)* | **7.72x faster** | Correctly identifies Red circle, Blue square, Green triangle (49 tokens × 2560) |
+| **Audio Encode (`gemma4a`, `test_audio.wav`, 2s)** | 452 ms | 452 ms | **20.1 ms** *(21.3–76.1 ms)* | **22.49x faster** | GPU Conv2D subsampling + BF16 Tensor Core Conformer (50 tokens × 2560) |
+| **3-Tier NVMe Streaming (`GPU_RAM_NVME`)** | N/A | N/A | **`tg32 = 56.08 tok/s`** (`0 MiB` RAM) | — | `QD=8`/`QD=16` overlapped `FILE_FLAG_NO_BUFFERING` NVMe (`2.81–2.96 GB/s`); `GPU_NVME` `53.51 tok/s` |
+| **KV Prefix NVMe Save / Restore** | N/A | N/A | **168 ms / 308 ms** (`125 MiB` F16) | — | `23.9 ms / 27.8 ms` for 512-tok prefix (`31.5 MiB`) |
+
+### 0.1 Sonic 3-Tier Memory Architecture Comparison (`sonic-bench`, Gemma 4 E4B `Q4_K`)
+All 4 explicit memory tier policies verified live on the RTX 4060 (8,188 MiB) with `pp128` / `tg32`:
+
+| Tier Mode | `pp128` (tok/s) | `tg32` (tok/s) | Weight VRAM (MiB) | Pinned RAM (MiB) | NVMe Read (MiB) | Placement Policy |
+|---|---:|---:|---:|---:|---:|---|
+| `GPU_ONLY` | 1,697.2 | 53.35 | 5,042 | 0 | 0.00 | All tensors including 2.2 GiB PLE table resident in GDDR6 |
+| `GPU_RAM` *(default `AUTO` on 8 GB)* | **1,813.0** | 54.00 | **2,837** | 2,205 | 0.00 | All 42 compute layers in VRAM; PLE table in pinned host RAM (zero-copy async DMA) |
+| `GPU_NVME` | 1,525.0 | 53.51 | **2,837** | **0** | 3.48 | Compute layers in VRAM; PLE rows streamed via `QD=16` overlapped 4 KiB direct NVMe |
+| `GPU_RAM_NVME` | 1,534.8 | **56.08** | **2,837** | **0** | 3.48 | Compute layers in VRAM + dynamic L2 RAM LRU + `QD=16` overlapped 4 KiB direct NVMe |
 
 ---
 

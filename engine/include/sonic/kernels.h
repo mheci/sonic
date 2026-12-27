@@ -9,14 +9,94 @@
 
 namespace sonic::kernels {
 
-// Workspace passed to GEMM/GEMV for prefill dequant + cuBLAS Tensor Core path
+// Quantized activation block for sm_89 DP4A dot products (40 bytes, 8-byte aligned)
+struct alignas(8) BlockQ8_1 {
+    float  d;       // scale = absmax / 127.0f
+    float  s;       // d * sum(qs[0..31]) for Q4_K min term
+    int8_t qs[32];  // 32 int8 activations (8 int32 words)
+};
+static_assert(sizeof(BlockQ8_1) == 40, "BlockQ8_1 must be 40 bytes");
+
+// Workspace passed to GEMM/GEMV for prefill dequant + cuBLAS Tensor Core path + DP4A Q8_1 scratch
 struct MatmulWorkspace {
     cublasHandle_t cublas = nullptr;
     void* f16_weight_scratch = nullptr; // e.g. 64 MiB F16 scratch for tiled dequant
     size_t f16_weight_scratch_bytes = 0;
-    void* f16_input_scratch = nullptr;  // e.g. 16 MiB F16 scratch for input conversion
+    void* f16_input_scratch = nullptr;  // e.g. 48 MiB F16 scratch for input conversion
     size_t f16_input_scratch_bytes = 0;
+    void* f16_output_scratch = nullptr; // e.g. 24 MiB F16 scratch for 60 TFLOP/s CUBLAS_COMPUTE_16F
+    size_t f16_output_scratch_bytes = 0;
+    BlockQ8_1* q8_1_scratch = nullptr;  // Scratch buffer for DP4A Q8_1 activations
+    size_t q8_1_scratch_blocks = 0;
 };
+
+// Quantize F32 activations X[M, K] -> BlockQ8_1[M, K/32]
+void quantize_f32_to_q8_1(const float* X, BlockQ8_1* out, int M, int K, cudaStream_t stream);
+
+// Fused RMSNorm -> BlockQ8_1 (optionally also writing F32 output if out_f32 != nullptr)
+void rms_norm_to_q8_1(const float* x,
+                      const float* weight,
+                      float* out_f32,
+                      BlockQ8_1* out_q8,
+                      int M,
+                      int K,
+                      float eps,
+                      cudaStream_t stream);
+
+// Quantize BF16 weight matrix [N, K] -> FP8_E4M3 [N, K] + per-row float scale [N] (for 2x faster MTP drafter!)
+void quantize_bf16_to_fp8_rowwise(const void* src_bf16,
+                                  void* dst_fp8,
+                                  float* dst_row_scales,
+                                  int N,
+                                  int K,
+                                  cudaStream_t stream);
+
+// Fast 1-load-per-lane M=1 FP8_E4M3 x F32 row-scaled GEMV (2 rows/warp -> 2x faster MTP 262k LM head!)
+void matmul_fp8_rowwise_m1(const void* W_fp8,
+                           const float* W_row_scales,
+                           const float* X,
+                           float* Y,
+                           int N,
+                           int K,
+                           cudaStream_t stream);
+
+// DP4A quantized matmul using pre-quantized Q8_1 activations (M = 1..8, single weight read for all M!)
+void matmul_q8_1(const void* W,
+                 DType w_dtype,
+                 const BlockQ8_1* X_q8,
+                 float* Y,
+                 int M,
+                 int N,
+                 int K,
+                 cudaStream_t stream);
+
+// Vectorized F32 <-> F16 conversions and fused F16 GeGLU for zero-roundtrip Tensor Core prefill
+void cast_f32_to_f16(const float* src, void* dst_f16, int64_t n, cudaStream_t stream);
+void cast_f16_to_f32(const void* src_f16, float* dst, int64_t n, cudaStream_t stream);
+void geglu_f16(const void* gate_f16, const void* up_f16, void* out_f16, int64_t n, cudaStream_t stream);
+
+// Tensor Core GEMM taking pre-converted F16 input X_f16[M, K] and optionally writing F16 output directly
+// (avoids redundant F32<->F16 conversions across Q/K/V and Gate/Up/GeGLU/Down in prefill!)
+void matmul_f16_prefill(const void* W,
+                        DType w_dtype,
+                        const void* X_f16,
+                        void* Y_out,
+                        bool y_is_f16,
+                        int M,
+                        int N,
+                        int K,
+                        const MatmulWorkspace& ws,
+                        cudaStream_t stream);
+
+// Fused FFN Gate + Up + GeGLU (Q4_K weights x Q8_1 activations) in a single kernel pass!
+void matmul_gate_up_geglu_q4_k_q8_1(const void* W_gate,
+                                    const void* W_up,
+                                    const BlockQ8_1* X_q8,
+                                    float* Y,
+                                    int M,
+                                    int N,
+                                    int K,
+                                    cudaStream_t stream);
 
 // Y[M, N] = X[M, K] @ W^T, where W has GGML shape [K, N] (N rows of K elements) in `w_dtype`.
 // Automatically uses warp-specialized vectorized GEMV for M <= 8 and tiled F16 dequant + cuBLAS
@@ -64,6 +144,26 @@ void rms_norm(const float* x,
               float eps,
               float weight_scale,
               cudaStream_t stream);
+
+// Fused RMSNorm -> F16 output (eliminates intermediate F32 write/read during Tensor Core prefill!)
+void rms_norm_to_f16(const float* x,
+                     const float* weight,
+                     void* out_f16,
+                     int n_rows,
+                     int dim,
+                     float eps,
+                     cudaStream_t stream);
+
+// Fused Post-Norm + Residual Add (+ optional layer_output_scale multiply on final residual):
+// residual[row, i] = (residual[row, i] + rms_norm(x, weight)[row, i]) * (d_out_scale ? *d_out_scale : 1.0f)
+void rms_norm_residual_add(const float* x,
+                           const float* weight,
+                           float* residual_inout,
+                           const float* d_out_scale,
+                           int n_rows,
+                           int dim,
+                           float eps,
+                           cudaStream_t stream);
 
 // LayerNorm with mean subtraction (used by Gemma 4 audio Conv2D subsampling)
 void layer_norm(const float* x,
@@ -140,6 +240,8 @@ void concat_last_dim(const float* a, int d1,
                      cudaStream_t stream);
 
 // FlashAttention Prefill (n_tokens >= 1, causal + optional SWA window, GQA, paged F16/FP8/Q8 KV)
+// Optional `ws`: when provided and n_tokens >= 32 on F16 KV, accelerates Q@K^T and P@V with cuBLAS Tensor Cores!
+// Optional `d_start_pos`: when non-null, reads start_pos from GPU memory (CUDA Graph compatible!).
 void flash_attention_prefill(const float* Q,        // [n_tokens, n_q_heads, head_dim]
                              const PagedKVCache& kv,
                              int layer,
@@ -148,7 +250,9 @@ void flash_attention_prefill(const float* Q,        // [n_tokens, n_q_heads, hea
                              int n_tokens,
                              int n_q_heads,
                              float attn_scale,
-                             cudaStream_t stream);
+                             cudaStream_t stream,
+                             const MatmulWorkspace* ws = nullptr,
+                             const int32_t* d_start_pos = nullptr);
 
 // Split-KV FlashDecoding for single-token decode (CUDA Graph compatible — reads *d_seq_len on GPU!)
 // `split_scratch`: device float buffer of size >= n_q_heads * 8 * (head_dim + 2)
@@ -179,6 +283,25 @@ int32_t sample_token_gpu(const float* d_logits,
                          void* d_scratch,
                          size_t scratch_bytes,
                          cudaStream_t stream);
+
+// Zero-sync GPU greedy argmax for M logit rows -> writes M token IDs to `d_out_ids` on GPU
+void argmax_batch_gpu(const float* d_logits,
+                      int M,
+                      int vocab_size,
+                      int32_t* d_out_ids,
+                      void* d_scratch,
+                      cudaStream_t stream);
+
+// Zero-sync single-row GPU argmax writing result into both `d_out_a` and optional `d_out_b`
+void argmax_single_to_gpu(const float* d_logits,
+                          int vocab_size,
+                          void* d_scratch,
+                          int32_t* d_out_a,
+                          int32_t* d_out_b,
+                          cudaStream_t stream);
+
+// Increment a GPU int32 scalar by 1 (for CUDA Graph recurrent loops)
+void increment_i32_gpu(int32_t* d_val, cudaStream_t stream);
 
 // MoE Top-K softmax router (for DeepSeek / Qwen MoE / Gemma 4 MoE)
 void moe_topk_softmax(const float* router_logits, // [n_tokens, n_experts]

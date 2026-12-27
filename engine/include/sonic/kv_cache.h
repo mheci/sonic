@@ -74,6 +74,14 @@ public:
                               const int32_t* d_pos,
                               cudaStream_t stream);
 
+    // Multi-token CUDA Graph compatible KV append reading base position from `*d_pos` on GPU.
+    void append_kv_gpu_pos(int layer,
+                           const float* d_k,
+                           const float* d_v,
+                           const int32_t* d_pos,
+                           int n_tokens,
+                           cudaStream_t stream);
+
     // Update GPU-resident `d_seq_len` (for CUDA Graph compatible decode)
     void set_seq_len(int seq_len, cudaStream_t stream = nullptr);
     int  seq_len() const { return seq_len_; }
