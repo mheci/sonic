@@ -9,21 +9,21 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
 
-            <!-- Live hot-swappable Sonic ThemeSheet Brushes -->
-            <SolidColorBrush x:Key="SonicBgBrush" Color="#0B0D12" />
-            <SolidColorBrush x:Key="SonicSurfaceBrush" Color="#121620" />
-            <SolidColorBrush x:Key="SonicSurfaceElevatedBrush" Color="#1A2030" />
-            <SolidColorBrush x:Key="SonicBorderBrush" Color="#263046" />
-            <SolidColorBrush x:Key="SonicTextBrush" Color="#E8ECF4" />
-            <SolidColorBrush x:Key="SonicTextMutedBrush" Color="#8B95A8" />
-            <SolidColorBrush x:Key="SonicAccentBrush" Color="#38BDF8" />
-            <SolidColorBrush x:Key="SonicAccentSecondaryBrush" Color="#818CF8" />
-            <SolidColorBrush x:Key="SonicSuccessBrush" Color="#34D399" />
-            <SolidColorBrush x:Key="SonicWarningBrush" Color="#FBBF24" />
-            <SolidColorBrush x:Key="SonicDangerBrush" Color="#F87171" />
-            <SolidColorBrush x:Key="SonicCodeBgBrush" Color="#0E121B" />
-            <SolidColorBrush x:Key="SonicDiffAddBrush" Color="#133629" />
-            <SolidColorBrush x:Key="SonicDiffDelBrush" Color="#3B1820" />
+            <!-- Live hot-swappable Sonic Brand Palette (Charcoal + Deep Sonic Blue + Electric Cyan) -->
+            <SolidColorBrush x:Key="SonicBgBrush" Color="#0B0F17" />
+            <SolidColorBrush x:Key="SonicSurfaceBrush" Color="#0A1628" />
+            <SolidColorBrush x:Key="SonicSurfaceElevatedBrush" Color="#111E36" />
+            <SolidColorBrush x:Key="SonicBorderBrush" Color="#1E3252" />
+            <SolidColorBrush x:Key="SonicTextBrush" Color="#EDF4FF" />
+            <SolidColorBrush x:Key="SonicTextMutedBrush" Color="#8AA2C4" />
+            <SolidColorBrush x:Key="SonicAccentBrush" Color="#00D4FF" />
+            <SolidColorBrush x:Key="SonicAccentSecondaryBrush" Color="#3B82F6" />
+            <SolidColorBrush x:Key="SonicSuccessBrush" Color="#10B981" />
+            <SolidColorBrush x:Key="SonicWarningBrush" Color="#F59E0B" />
+            <SolidColorBrush x:Key="SonicDangerBrush" Color="#F43F5E" />
+            <SolidColorBrush x:Key="SonicCodeBgBrush" Color="#070B12" />
+            <SolidColorBrush x:Key="SonicDiffAddBrush" Color="#0D2F27" />
+            <SolidColorBrush x:Key="SonicDiffDelBrush" Color="#361422" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>
