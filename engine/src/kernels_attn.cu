@@ -1050,6 +1050,10 @@ void flash_decoding_batched(const float* Q, const PagedKVCache& kv, int layer, f
                             const int32_t* d_kv_starts, const int32_t* d_kv_lens,
                             int batch_size, int n_q_heads, float attn_scale, cudaStream_t stream) {
     if (batch_size <= 0) return;
+    if (flash_decoding_gqa_batched(Q, kv, layer, O, nullptr, nullptr, d_kv_starts, d_kv_lens,
+                                   batch_size, n_q_heads, attn_scale, stream)) {
+        return;
+    }
     switch (kv.dtype()) {
         case KVCacheDType::FP8_E4M3:
             dispatch_decode_batched<1>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);

@@ -62,7 +62,7 @@ struct ForwardRequest {
     const uint8_t* is_raw_embd_mask = nullptr; // Optional host [n_tokens]: 1 if row is raw embedding
     const int32_t* tree_depths = nullptr;   // Optional host [n_tokens]: RoPE depth offsets for Tree Speculation
     const uint32_t* tree_masks = nullptr;   // Optional host [n_tokens]: ancestor bitmasks for Tree Speculation
-    // Optional Continuous Batched Multi-Sequence Decode (B = n_tokens in [2..16]):
+    // Optional Continuous Batched Multi-Sequence Decode (B = n_tokens in [2..128]):
     bool is_batched_decode = false;
     const int32_t* batch_positions = nullptr; // [B] RoPE position per sequence
     const int32_t* batch_kv_starts = nullptr; // [B] base physical KV slot per sequence
@@ -206,9 +206,10 @@ private:
     CudaBuffer d_ple_gate_;    // [M, d_ple]
     CudaBuffer d_h_nextn_;     // [max(M_out, 32), n_embd]
     CudaBuffer d_logits_;      // [M_out, n_vocab]
-    CudaBuffer d_greedy_ids_;  // [32] GPU fused argmax token IDs
-    CudaBuffer d_lm_argmax_scratch_; // [64 KiB] block top-1 scratch for fused zero-logits argmax LM head
+    CudaBuffer d_greedy_ids_;  // [128] GPU fused argmax token IDs
+    CudaBuffer d_lm_argmax_scratch_; // [512 KiB] block top-1 scratch for fused zero-logits argmax LM head
     CudaBuffer d_split_kv_;    // Split-KV FlashDecoding scratch
+    CudaBuffer d_attn_counters_; // [64] int32 zero-initialized counters for single-launch GQA Split-KV FlashDecoding
     CudaBuffer d_f16_w_scratch_;
     CudaBuffer d_f16_x_scratch_;
     CudaBuffer d_f16_y_scratch_;
@@ -216,7 +217,7 @@ private:
     CudaBuffer d_q8k_x_;       // Prefill INT8 TC Q8_K super-block activation scratch
     CudaBuffer d_fp8_scales_;  // Device float pool: [0..1023] per-tensor W scales, [1024..1027] dynamic X scales
 
-    // Single-token decode, multi-M (2..32) Tree/Linear verify & Prefill pruned-tail CUDA Graph state
+    // Single-token decode, multi-M (2..32) Tree/Linear verify, B (2..128) Batched Decode & Prefill pruned-tail CUDA Graphs
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     cudaGraph_t decode_graph_greedy_ = nullptr;
@@ -225,10 +226,10 @@ private:
     cudaGraphExec_t verify_graph_execs_[33]{};
     cudaGraph_t verify_graphs_greedy_[33]{};
     cudaGraphExec_t verify_graph_greedy_execs_[33]{};
-    cudaGraph_t batch_graphs_[33]{};
-    cudaGraphExec_t batch_graph_execs_[33]{};
-    cudaGraph_t batch_graphs_greedy_[33]{};
-    cudaGraphExec_t batch_graph_greedy_execs_[33]{};
+    cudaGraph_t batch_graphs_[129]{};
+    cudaGraphExec_t batch_graph_execs_[129]{};
+    cudaGraph_t batch_graphs_greedy_[129]{};
+    cudaGraphExec_t batch_graph_greedy_execs_[129]{};
     cudaGraph_t tail_graph_ = nullptr;
     cudaGraphExec_t tail_graph_exec_ = nullptr;
     const PagedKVCache* graph_kv_ptr_ = nullptr;

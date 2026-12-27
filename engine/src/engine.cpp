@@ -1184,8 +1184,8 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
                                              bool& out_seq0_exact) {
     std::lock_guard<std::mutex> lk(exec_mu_);
     if (!model_) return Status::Error(1, "No model loaded");
-    if (batch_size < 1 || batch_size > 16 || n_steps <= 0) {
-        return Status::Error(2, "Invalid batch_size (1..16) or n_steps");
+    if (batch_size < 1 || batch_size > 128 || n_steps <= 0) {
+        return Status::Error(2, "Invalid batch_size (1..128) or n_steps");
     }
 
     const int vocab = model_->config().n_vocab;
@@ -1273,7 +1273,7 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
     }
 
     // 2. Warmup batched CUDA Graph + feed prompt prefix across all B sequences
-    int32_t toks[16], pos[16], kv_starts[16], kv_lens[16];
+    int32_t toks[128], pos[128], kv_starts[128], kv_lens[128];
     int32_t* d_ids = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
     kv_.clear();
     for (int b = 0; b < batch_size; ++b) kv_starts[b] = b * seq_stride;
@@ -1359,6 +1359,15 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
     out_agg_tps = (secs > 0.0) ? (static_cast<double>(batch_size) * steps / secs) : 0.0;
     out_per_seq_tps = out_agg_tps / static_cast<double>(batch_size);
     out_seq0_exact = (got_seq0 == ref_seq0);
+    if (!out_seq0_exact) {
+        for (size_t i = 0; i < std::min(got_seq0.size(), ref_seq0.size()); ++i) {
+            if (got_seq0[i] != ref_seq0[i]) {
+                std::printf("  [SEQ0 DIFF B=%d] step %zu/%zu: got=%d ref=%d\n",
+                            batch_size, i, ref_seq0.size(), got_seq0[i], ref_seq0[i]);
+                break;
+            }
+        }
+    }
     return Status::Ok();
 }
 
