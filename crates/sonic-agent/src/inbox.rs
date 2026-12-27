@@ -497,39 +497,63 @@ impl InboxStore {
         let tags_json = serde_json::to_string(&input.tags)?;
 
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO inbox_threads (
-                 id, project, title, created_at, updated_at, last_activity_at,
-                 status, unread, pinned, starred, archived, snoozed_until,
-                 model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
-                 pr_number, pr_state, tags_json, folder, summary, suggested_action
-             ) VALUES (
-                 ?1, ?2, ?3, ?4, ?5, ?6,
-                 ?7, 1, 0, 0, 0, NULL,
-                 ?8, ?9, 0, 0.0, ?10,
-                 NULL, NULL, ?11, ?12, ?13, ?14
-             )",
-            params![
-                id,
-                input.project,
-                input.title,
-                now.to_rfc3339(),
-                now.to_rfc3339(),
-                now.to_rfc3339(),
-                input.status.as_str(),
-                input.model,
-                input.sandbox_profile,
-                input.budget_limit_usd,
-                tags_json,
-                input.folder,
-                input.summary,
-                input.suggested_action.as_str(),
-            ],
-        )?;
-        reindex_thread_fts(&conn, &id)?;
-        let thread =
-            load_thread_by_id(&conn, &id)?.ok_or_else(|| AgentError::InboxNotFound(id.clone()))?;
-        Ok(thread)
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<InboxThread, AgentError> {
+            conn.execute(
+                "INSERT INTO inbox_threads (
+                     id, project, title, created_at, updated_at, last_activity_at,
+                     status, unread, pinned, starred, archived, snoozed_until,
+                     model, sandbox_profile, tokens_used, estimated_cost_usd, budget_limit_usd,
+                     pr_number, pr_state, tags_json, folder, summary, suggested_action
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6,
+                     ?7, 1, 0, 0, 0, NULL,
+                     ?8, ?9, 0, 0.0, ?10,
+                     NULL, NULL, ?11, ?12, ?13, ?14
+                 )",
+                params![
+                    id,
+                    input.project,
+                    input.title,
+                    now.to_rfc3339(),
+                    now.to_rfc3339(),
+                    now.to_rfc3339(),
+                    input.status.as_str(),
+                    input.model,
+                    input.sandbox_profile,
+                    input.budget_limit_usd,
+                    tags_json,
+                    input.folder,
+                    input.summary,
+                    input.suggested_action.as_str(),
+                ],
+            )?;
+            let tags_text = input.tags.join(" ");
+            let folder_text = input.folder.as_deref().unwrap_or("");
+            conn.execute(
+                "INSERT INTO inbox_threads_fts (thread_id, title, project, summary, tags, folder, messages_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
+                params![
+                    id,
+                    input.title,
+                    input.project,
+                    input.summary,
+                    tags_text,
+                    folder_text,
+                ],
+            )?;
+            load_thread_by_id(&conn, &id)?.ok_or_else(|| AgentError::InboxNotFound(id.clone()))
+        })();
+        match tx_res {
+            Ok(thread) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(thread)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     /// Retrieves a single thread together with its full ordered timeline messages.
@@ -563,20 +587,6 @@ impl InboxStore {
         let ts = msg.created_at.unwrap_or_else(Utc::now);
         let metadata_json = serde_json::to_string(&msg.metadata)?;
 
-        conn.execute(
-            "INSERT INTO inbox_messages (id, thread_id, seq, kind, content, metadata_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                msg_id,
-                thread_id,
-                next_seq,
-                msg.kind.as_str(),
-                msg.content,
-                metadata_json,
-                ts.to_rfc3339(),
-            ],
-        )?;
-
         // Reversible settle: any new activity on a settled thread wakes it back up!
         let next_status = match (existing.status, msg.kind) {
             (_, TimelineItemKind::Approval) => InboxStatus::NeedsApproval,
@@ -591,25 +601,50 @@ impl InboxStore {
             _ => existing.suggested_action,
         };
 
-        conn.execute(
-            "UPDATE inbox_threads
-             SET updated_at = ?1,
-                 last_activity_at = ?2,
-                 status = ?3,
-                 unread = 1,
-                 snoozed_until = NULL,
-                 suggested_action = ?4
-             WHERE id = ?5",
-            params![
-                ts.to_rfc3339(),
-                ts.to_rfc3339(),
-                next_status.as_str(),
-                next_action.as_str(),
-                thread_id,
-            ],
-        )?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let tx_res = (|| -> Result<(), AgentError> {
+            conn.execute(
+                "INSERT INTO inbox_messages (id, thread_id, seq, kind, content, metadata_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    msg_id,
+                    thread_id,
+                    next_seq,
+                    msg.kind.as_str(),
+                    msg.content,
+                    metadata_json,
+                    ts.to_rfc3339(),
+                ],
+            )?;
 
-        reindex_thread_fts(&conn, thread_id)?;
+            conn.execute(
+                "UPDATE inbox_threads
+                 SET updated_at = ?1,
+                     last_activity_at = ?2,
+                     status = ?3,
+                     unread = 1,
+                     snoozed_until = NULL,
+                     suggested_action = ?4
+                 WHERE id = ?5",
+                params![
+                    ts.to_rfc3339(),
+                    ts.to_rfc3339(),
+                    next_status.as_str(),
+                    next_action.as_str(),
+                    thread_id,
+                ],
+            )?;
+
+            reindex_thread_fts(&conn, thread_id)?;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
 
         Ok(TimelineMessage {
             id: msg_id,
@@ -1179,30 +1214,75 @@ impl InboxStore {
             }
         }
 
-        let all_ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT id FROM inbox_threads")?;
-            let mapped = stmt.query_map([], |row| row.get(0))?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-
         let mut hits = Vec::new();
-        for id in all_ids {
-            let Some(thread) = load_thread_by_id(&conn, &id)? else {
-                continue;
-            };
-            let fts_score = fts_scores.get(&id).copied().unwrap_or(0.0);
-            let fts_matched = fts_score > 0.0;
-            let fuzzy_score = compute_thread_fuzzy_score(&thread, trimmed);
-            if !fts_matched && fuzzy_score < 0.25 {
-                continue;
+        if fts_scores.len() >= limit {
+            let mut ranked_fts: Vec<(String, f64)> = fts_scores.into_iter().collect();
+            ranked_fts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            ranked_fts.truncate(limit.saturating_mul(2));
+            for (id, fts_score) in ranked_fts {
+                let Some(thread) = load_thread_by_id(&conn, &id)? else {
+                    continue;
+                };
+                let fuzzy_score = compute_thread_header_fuzzy_score(&thread, trimmed);
+                let combined = fts_score * 0.65 + fuzzy_score * 0.35;
+                hits.push(InboxSearchHit {
+                    thread,
+                    score: combined,
+                    fts_matched: true,
+                    fuzzy_score,
+                });
             }
-            let combined = fts_score * 0.65 + fuzzy_score * 0.35;
-            hits.push(InboxSearchHit {
-                thread,
-                score: combined,
-                fts_matched,
-                fuzzy_score,
-            });
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, project, summary, tags_json, folder FROM inbox_threads",
+            )?;
+            let header_rows: Vec<(String, String, String, String, String, Option<String>)> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let q_lower = trimmed.to_ascii_lowercase();
+            let mut candidates: Vec<(String, f64, bool, f64)> = Vec::new();
+            for (id, title, project, summary, tags_json, folder) in header_rows {
+                let fts_score = fts_scores.get(&id).copied().unwrap_or(0.0);
+                let fts_matched = fts_score > 0.0;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let fuzzy_score = compute_fields_fuzzy_score(
+                    &q_lower,
+                    &title,
+                    &project,
+                    &summary,
+                    folder.as_deref().unwrap_or(""),
+                    &tags,
+                );
+                if !fts_matched && fuzzy_score < 0.25 {
+                    continue;
+                }
+                let combined = fts_score * 0.65 + fuzzy_score * 0.35;
+                candidates.push((id, combined, fts_matched, fuzzy_score));
+            }
+            candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            candidates.truncate(limit);
+
+            for (id, combined, fts_matched, fuzzy_score) in candidates {
+                if let Some(thread) = load_thread_by_id(&conn, &id)? {
+                    hits.push(InboxSearchHit {
+                        thread,
+                        score: combined,
+                        fts_matched,
+                        fuzzy_score,
+                    });
+                }
+            }
         }
 
         hits.sort_by(|a, b| {
@@ -1388,30 +1468,41 @@ fn build_fts_query(raw: &str) -> String {
         .join(" OR ")
 }
 
-fn compute_thread_fuzzy_score(thread: &InboxThread, query: &str) -> f64 {
-    let q = query.to_ascii_lowercase();
+fn compute_thread_header_fuzzy_score(thread: &InboxThread, query: &str) -> f64 {
+    compute_fields_fuzzy_score(
+        &query.to_ascii_lowercase(),
+        &thread.title,
+        &thread.project,
+        &thread.summary,
+        thread.folder.as_deref().unwrap_or(""),
+        &thread.tags,
+    )
+}
+
+fn compute_fields_fuzzy_score(
+    q: &str,
+    title: &str,
+    project: &str,
+    summary: &str,
+    folder: &str,
+    tags: &[String],
+) -> f64 {
     let mut best = 0.0f64;
 
     let weighted_fields = [
-        (thread.title.as_str(), 1.0),
-        (thread.project.as_str(), 0.85),
-        (thread.summary.as_str(), 0.80),
-        (thread.folder.as_deref().unwrap_or(""), 0.70),
+        (title, 1.0),
+        (project, 0.85),
+        (summary, 0.80),
+        (folder, 0.70),
     ];
     for (field, weight) in weighted_fields {
-        let s = fuzzy_match_score(&q, &field.to_ascii_lowercase()) * weight;
+        let s = fuzzy_match_score(q, &field.to_ascii_lowercase()) * weight;
         if s > best {
             best = s;
         }
     }
-    for tag in &thread.tags {
-        let s = fuzzy_match_score(&q, &tag.to_ascii_lowercase()) * 0.90;
-        if s > best {
-            best = s;
-        }
-    }
-    for msg in &thread.messages {
-        let s = fuzzy_match_score(&q, &msg.content.to_ascii_lowercase()) * 0.75;
+    for tag in tags {
+        let s = fuzzy_match_score(q, &tag.to_ascii_lowercase()) * 0.90;
         if s > best {
             best = s;
         }
