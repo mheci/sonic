@@ -1078,8 +1078,8 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
 
     // 3. All 42 layers in a SINGLE CUDA Graph:
     //    - M = 2..31: Zero-Spill 4-Way Split-K BlockQ8_1 INT8/FP16 TC + Smem8 Fused Gate+Up+GeGLU
-    //    - Batched M = 32..128: Zero-Spill L2-Swizzled BlockQ8_K 123+ TOPS INT8 TC + 121 TFLOP/s FP16-Accum Direct Q6_K TC!
-    const bool use_q8k_high_b = (is_batched_decode && M >= 32);
+    //    - M = 32..128 (Verify SpecTrie & Batched): Zero-Spill L2-Swizzled BlockQ8_K 123+ TOPS INT8 TC + 121 TFLOP/s Direct Q6_K TC!
+    const bool use_q8k_high_b = (M >= 32);
     auto* q8k = d_q8k_x_.as<kernels::BlockQ8_K>();
 
     auto layer_needs_norm_f32 = [&](int l) -> bool {
@@ -1152,7 +1152,9 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                     static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
                     static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
                     d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
-                    kv, il, nullptr, d_batch_kv_slots_.as<int32_t>(),
+                    kv, il,
+                    is_batched_decode ? nullptr : d_kv_base_pos_.as<int32_t>(),
+                    is_batched_decode ? d_batch_kv_slots_.as<int32_t>() : nullptr,
                     M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
             } else if (owns_kv) {
                 kernels::matmul_repacked_q4_k_q8k_v3(lw.wq->gpu_ptr, q8k, d_q_.data(), false, M, q_dim, cfg_.n_embd, stream);
@@ -1176,7 +1178,9 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                     static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
                     static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
                     d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
-                    kv, il, nullptr, d_batch_kv_slots_.as<int32_t>(),
+                    kv, il,
+                    is_batched_decode ? nullptr : d_kv_base_pos_.as<int32_t>(),
+                    is_batched_decode ? d_batch_kv_slots_.as<int32_t>() : nullptr,
                     M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
             } else {
                 kernels::matmul_repacked_q4_k_q8k_v3(lw.wq->gpu_ptr, q8k, d_q_.data(), false, M, q_dim, cfg_.n_embd, stream);
@@ -1280,8 +1284,8 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
             attn_fused_out = kernels::flash_attention_verify_gqa(
                 d_q_.as<float>(), kv, il,
                 (wo_q4 || wo_q6) ? nullptr : d_attn_out_.as<float>(),
-                wo_q4 ? q8 : nullptr,
-                wo_q6 ? d_f16_x_scratch_.data() : nullptr,
+                (wo_q4 && !use_q8k_high_b) ? q8 : nullptr,
+                wo_f16_direct ? d_f16_x_scratch_.data() : nullptr,
                 d_kv_base_pos_.as<int32_t>(), d_tree_mask_.as<uint32_t>(),
                 M, cfg_.n_heads, cfg_.attn_scale, stream);
             if (!attn_fused_out) {
@@ -1318,7 +1322,7 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                                       d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, ws, stream);
         }
 
-        // Mega-fused post_attn_norm + residual_add + ffn_norm -> q8 (or d_norm_ for zero-spill Q8_K at B >= 32!)
+        // Mega-fused post_attn_norm + residual_add + ffn_norm -> q8 (or d_norm_ for zero-spill Q8_K at M >= 32!)
         kernels::rms_norm_residual_add_to_q8_1(
             d_proj_out_.as<float>(),
             static_cast<const float*>(lw.post_attn_norm->gpu_ptr),
@@ -1328,7 +1332,7 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
             use_q8k_high_b ? nullptr : q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
         rec_ev(P_WO);
 
-        // FFN: Zero-Spill Fused Gate+Up+GeGLU Q8_K 123+ TOPS INT8 TC (B >= 32) OR Smem8 BlockQ8_1 (M = 2..31)!
+        // FFN: Zero-Spill Fused Gate+Up+GeGLU Q8_K 123+ TOPS INT8 TC (M >= 32) OR Smem8 BlockQ8_1 (M = 2..31)!
         if (use_q8k_high_b && lw.ffn_gate->repacked && lw.ffn_up->repacked &&
             lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K &&
             lw.ffn_down->repacked && (lw.ffn_down->meta.dtype == DType::Q6_K || lw.ffn_down->meta.dtype == DType::Q4_K)) {
@@ -1394,6 +1398,7 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
         const bool has_ple = (d_ple > 0 && lw.ple_inp_gate != nullptr);
         const bool ple_fast = (has_ple && lw.ple_inp_gate->repacked && lw.ple_inp_gate->meta.dtype == DType::Q4_K &&
                                lw.ple_proj->repacked && (d_ple % 32) == 0);
+        const float* out_scale_ptr = lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr;
         const float* next_norm_w = (il + 1 < cfg_.n_layers)
                                        ? static_cast<const float*>(layers_[il + 1].attn_norm->gpu_ptr)
                                        : static_cast<const float*>(w_output_norm_->gpu_ptr);
@@ -1427,7 +1432,7 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                 d_proj_out_.as<float>(),
                 static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
                 d_hidden_.as<float>(),
-                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                out_scale_ptr,
                 next_norm_w, next_out_f32, next_q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
             next_attn_norm_primed = true;
             rec_ev(P_PLE_BLK);
@@ -1449,7 +1454,7 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                 d_proj_out_.as<float>(),
                 static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
                 d_hidden_.as<float>(),
-                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                out_scale_ptr,
                 next_norm_w, next_out_f32, next_q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
             next_attn_norm_primed = true;
             rec_ev(P_PLE_BLK);
@@ -1458,7 +1463,7 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                 d_proj_out_.as<float>(),
                 static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
                 d_hidden_.as<float>(),
-                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                out_scale_ptr,
                 next_norm_w, next_out_f32, next_q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
             next_attn_norm_primed = true;
             rec_ev(P_FFN_DN);
@@ -1468,9 +1473,9 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
 
     // 4. Final Norm (already fused into layer 41 when next_attn_norm_primed!)
     if (!next_attn_norm_primed) {
-        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
-                                  static_cast<const float*>(w_output_norm_->gpu_ptr),
-                                  d_h_nextn_.as<float>(), nullptr, M, cfg_.n_embd, cfg_.rms_eps, stream);
+        kernels::rms_norm(d_hidden_.as<float>(),
+                          static_cast<const float*>(w_output_norm_->gpu_ptr),
+                          d_h_nextn_.as<float>(), M, cfg_.n_embd, cfg_.rms_eps, 1.0f, stream);
     }
 
     // 5. Batched LM Head: 121 TFLOP/s Direct Zero-Spill RepackedQ6K FP16 TC Zero-Logits Argmax (M = 2..128, 1x VRAM read!)
