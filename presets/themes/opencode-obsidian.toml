@@ -1,0 +1,61 @@
+id = "opencode-obsidian"
+name = "OpenCode Obsidian"
+author = "Sonic Contributors"
+variant = "dark"
+version = "1.0.0"
+
+[palette]
+bg = "#0E0E10"
+surface = "#131316"
+surface_elevated = "#18181C"
+border = "#26262C"
+text = "#ECECEF"
+text_muted = "#8E8E98"
+accent = "#00D4FF"
+accent_secondary = "#52A8FF"
+success = "#34D399"
+warning = "#FBBF24"
+danger = "#F87171"
+code_bg = "#111114"
+diff_add = "#122B22"
+diff_del = "#2F151A"
+
+[typography]
+font_sans = "Inter"
+font_mono = "JetBrains Mono"
+xs = 11.0
+sm = 12.0
+base = 14.0
+md = 15.0
+lg = 18.0
+xl = 22.0
+xxl = 28.0
+display = 36.0
+line_height = 1.45
+mono_line_height = 1.4
+
+[radii]
+none = 0.0
+sm = 4.0
+md = 6.0
+lg = 10.0
+xl = 14.0
+pill = 999.0
+
+[spacing]
+xxs = 2.0
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+xxl = 32.0
+
+[effects]
+glass_opacity = 0.96
+backdrop_blur_px = 0.0
+glow_radius_px = 6.0
+glow_intensity = 0.08
+shadow_elevation = 4.0
+scanline_opacity = 0.0
+animation_speed = 1.0

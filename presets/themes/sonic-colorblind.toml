@@ -1,0 +1,61 @@
+id = "sonic-colorblind"
+name = "Sonic Colorblind Safe"
+author = "Sonic Contributors"
+variant = "dark"
+version = "1.0.0"
+
+[palette]
+bg = "#0B0F17"
+surface = "#111827"
+surface_elevated = "#1A2334"
+border = "#2D3B52"
+text = "#F3F4F6"
+text_muted = "#9CA3AF"
+accent = "#56B4E9"
+accent_secondary = "#CC79A7"
+success = "#009E73"
+warning = "#E69F00"
+danger = "#D55E00"
+code_bg = "#080C13"
+diff_add = "#0B332A"
+diff_del = "#3D1E0A"
+
+[typography]
+font_sans = "Inter"
+font_mono = "Cascadia Code"
+xs = 11.0
+sm = 12.0
+base = 14.0
+md = 15.0
+lg = 18.0
+xl = 22.0
+xxl = 28.0
+display = 36.0
+line_height = 1.48
+mono_line_height = 1.42
+
+[radii]
+none = 0.0
+sm = 4.0
+md = 8.0
+lg = 12.0
+xl = 16.0
+pill = 999.0
+
+[spacing]
+xxs = 2.0
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+xxl = 32.0
+
+[effects]
+glass_opacity = 0.92
+backdrop_blur_px = 8.0
+glow_radius_px = 10.0
+glow_intensity = 0.12
+shadow_elevation = 8.0
+scanline_opacity = 0.0
+animation_speed = 1.0

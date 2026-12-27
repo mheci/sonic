@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "skills": {
+    "sonic-harness-dev": {
+      "source": "mheci/sonic",
+      "sourceType": "local",
+      "path": ".sonic/skills/sonic-harness-dev/SKILL.md",
+      "computedHash": "872b41406e98033ed36e86c633fafa36aae512bccb5ddf76e0e2f3516a87506a"
+    },
+    "code-review": {
+      "source": "mheci/sonic",
+      "sourceType": "local",
+      "path": "presets/skills/code-review/SKILL.md",
+      "computedHash": "c858dc579866adee57f7bb314ee68ae7c8c31c837e2de7d07233eb07fc958c8e"
+    },
+    "cuda-profiling": {
+      "source": "mheci/sonic",
+      "sourceType": "local",
+      "path": "presets/skills/cuda-profiling/SKILL.md",
+      "computedHash": "5fe5a4f40ed7abc84a3f64d1ddeb311a03703e02c5446b9905aa1e2887931989"
+    },
+    "git-worktree-flow": {
+      "source": "mheci/sonic",
+      "sourceType": "local",
+      "path": "presets/skills/git-worktree-flow/SKILL.md",
+      "computedHash": "e65ed2066a1c87b2245df8e209e0b6b4587b6647f695eeaf66b2292064df1f08"
+    }
+  }
+}
