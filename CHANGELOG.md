@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to **Sonic** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.1.0] — 2026-12-27 (Desktop Harness Edition)
+
+### Added
+
+#### Core Rust Harness & CLI (`crates/`)
+- **Skills & `skills.sh` Native Parity (`crates/sonic-agent`)**: Full `agentskills.io` `SKILL.md` frontmatter parser & validator, canonical `.sonic/skills/` and `~/.sonic/skills/` roots, cross-agent interop discovery (`.agents`, `.claude`, `.cursor`, `.github`, `.gemini`, `copilot`, `opencode`), `skills-lock.json` SHA-256 `computedHash` pinning (`--frozen-lockfile`), native `find`/`add`/`list`/`use`/`check`/`update`/`remove`/`init`/`config`/`sync` parity, Pre-Install Trust Report, and skill trigger evaluation harness.
+- **15 Built-in Named Sub-Agents & Swarm Orchestrator (`crates/sonic-agent`)**: Specialist roles (`Scout`, `Planner`, `Implementer`, `Refactorer`, `Debugger`, `Tester`, `Reviewer`, `SecurityAuditor`, `BuildFixer`, `DocsWriter`, `GitHand`, `Profiler`, `Upgrader`, `UiAgent`, `Packager`) with budgets, tool allowlists, sandbox inheritance, leader/worker & peer topologies, Debate Mode, Consensus voting, work-stealing scheduler, blackboard sync (`docs/SWARM_STATE.md`), and JSON checkpoints.
+- **Inbox Sidebar V2 Data Engine (`crates/sonic-agent`)**: SQLite WAL `inbox.db` backing flat active-first triage, automatic 3-day inactivity & PR-merge auto-settle, instant reversible unsettle, snooze presets (`1h`, `Tomorrow 9:00`, `Next Monday`), FTS5 search, bulk actions, fork-from-any-message, and Markdown/JSON export.
+- **Multi-Provider Router (`crates/sonic-agent`)**: Unified `ProviderRegistry` spanning built-in Sonic CUDA `engine/`, Anthropic, OpenAI, Google Gemini, xAI Grok, Mistral, DeepSeek, OpenRouter, GitHub Models, Ollama, LM Studio, `llama.cpp`, vLLM, and custom OpenAI-compatible endpoints with capability matrix, USD pricing table, routing policies, automatic failover, and offline prompt queue.
+- **Managed Built-in LSP Engine (`crates/sonic-lsp`)**: JSON-RPC 2.0 stdio transport and crash-restarting supervisor across 18+ language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright`, `typescript-language-server`, `csharp-ls`/OmniSharp, `jdtls`, `lua-language-server`, `bash-language-server`, `yaml`, `json`, `html`, `css`, `texlab`, `nixd`, `terraform-ls`, `dockerfile`, `svelte`, `astro`, `kotlin`), `.sonic/lsp.toml` overrides, and zero-dependency fallback outline extractor covering 50+ file extensions.
+- **Parallel Code Checkers & Formatters (`crates/sonic-checkers`)**: 30+ linters, formatters, and security scanners (`clang-tidy`, `cppcheck`, `eslint`, `biome`, `prettier`, `ruff`, `mypy`, `clippy`, `rustfmt`, `go-vet`, `staticcheck`, `shellcheck`, `hadolint`, `actionlint`, `semgrep`, `trivy`, `gitleaks`, etc.) with SARIF 2.1.0 parsing, SHA-256 content-hash cache, delta mode, baseline expiries, Fix-All preview, and `BuildFixerLoop`.
+- **Per-Session Native Sandbox & Security (`crates/sonic-sandbox`)**: Four explicit profiles (`Strict`, `Standard`, `Relaxed`, `Custom`), `.sonic/sandbox.toml` & `.sonic/policy.toml`, live `CapabilitiesReport`, Win32 Job Objects + AppContainer + Firewall specs + optional `.wsb`/Hyper-V + DPAPI vault, Linux `bwrap`/namespaces/cgroups/seccomp + Secret Service vault, WSL 2 path bridge, CoW overlay workspace (`diff`/`discard`/`promote`), prompt-injection screener, secret redactor, output sanitizer, and SHA-256 hash-chained audit log (`verify_chain`).
+- **Extensibility & Local Daemon (`crates/sonic-ext`, `crates/sonic-agentd`, `crates/sonic-cli`)**: Hot-reload TOML themes (`sonic-dark`, `sonic-light`, `sonic-high-contrast`, `sonic-colorblind`, `opencode-obsidian`), curated MCP server recipes (`presets/mcp/recipes.toml`), 16-node UI DSL, Rhai scripting, capability-gated `wasmtime` WASM plugins, local daemon (`127.0.0.1:11436`), and headless `sonic` CLI (`--version`, `doctor --json`, `bench --json --check-budgets`).
+
+#### Native Desktop Shells
+- **Windows 11 WinUI 3 (`gui/SonicStudio.WinUI`)**: `.NET 10` + Windows App SDK 1.8 native desktop harness with `MicaBackdrop`, Inbox Sidebar V2 landing experience, thread timeline & rich composer (`@`/`/`, effective-capabilities popover, Sonic Speed Mode), Skills/Swarm/Diagnostics/Sandbox/Terminal/Settings views, 4-source local model hub, 60 Hz engine telemetry, live A/B benchmark arena, Malleable Studio, `sonic://` activation, and full English (`en-US`) + Arabic RTL (`ar-SA`) `.resw` localization.
+- **Linux Native GPU Shell (`crates/sonic-linux`)**: Native Rust GPU desktop shell powered by `anomalyco/rune` replicating `opencode-desktop`'s minimalist obsidian workstation aesthetic (`#0E0E10`/`#131316`/`#18181C` + `#00D4FF` Sonic accent), strictly **local-only** with zero cloud login/sync, full Inbox Sidebar V2 + 3-pane drawer parity, and `--headless-check` container smoke-test mode.
+
+#### Built-in Local CUDA C++20/23 Engine (`engine/`)
+- Zero-dependency `sm_89` CUDA inference runtime with full Gemma 4 E4B math parity (`gemma4` PLE, 18 shared KV layers, `gemma4v` vision, `gemma4a` audio Conformer, `gemma4-assistant` MTP), repacked `SuperTileQ4K`/`SuperTileQ6K`, FP8 E4M3 prefill (`7,311 tok/s` `pp2048`), `16k10` EAGLE-2 & Hybrid Suffix+Tree speculation (`283.9–521.5 tok/s`, 100% exact), continuous batched multi-agent decode (`930.2 agg tok/s` at `B=16`), and 3-tier `GPU_ONLY`/`GPU_RAM`/`GPU_NVME`/`GPU_RAM_NVME` direct NVMe streaming.
+
+#### Packaging, CI/CD, Brand & Governance
+- **GitHub Actions CI & Releases (`.github/workflows/`)**: Parallel `ci.yml`, tag-driven `release.yml`, and self-hosted `cuda-bench.yml` with `gitleaks`, CycloneDX SBOM, and GitHub Artifact Attestation (SLSA provenance).
+- **4 Desktop Packaging Targets**: Windows MSIX + WiX v4 MSI + Winget + Chocolatey (`packaging/windows/`), Debian Stable `.deb` with clean `debian:stable` container smoke tests (`packaging/debian/`), Fedora Stable `.rpm` with clean `fedora:latest` container smoke tests (`packaging/fedora/`), and NixOS flake (`flake.nix`) + `nixosModules.sonic` + `homeManagerModules.sonic` (`packaging/nix/`).
+- **Brand, Architecture & Governance**: `BRANDING.md`, `design/tokens.json` (WCAG AA/AAA verified across 4 themes), geometric SVG/PNG/ICO brand & tray assets (`assets/`), 6 ADRs (`docs/adr/0001`–`0006`), 600-feature `docs/ROADMAP.md`, `docs/THREAT_MODEL.md`, `docs/SIGNING.md`, `docs/NIXOS.md`, `docs/SWARM_STATE.md`, `AGENTS.md`, `skills.md`, MIT `LICENSE`, and GitHub governance templates.
