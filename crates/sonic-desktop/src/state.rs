@@ -306,11 +306,19 @@ impl SonicLinuxApp {
                     agentd_online,
                     server_online,
                     decode_tok_per_sec,
+                    vram_used_gib,
+                    vram_total_gib,
                 } => {
                     self.runtime.agentd_online = agentd_online;
                     self.runtime.server_online = server_online;
                     if let Some(tps) = decode_tok_per_sec {
                         self.runtime.decode_tok_per_sec = tps;
+                    }
+                    if let Some(used) = vram_used_gib {
+                        self.runtime.vram_used_gib = used;
+                    }
+                    if let Some(total) = vram_total_gib {
+                        self.runtime.vram_total_gib = total;
                     }
                 }
                 DaemonEvent::ChatReply {

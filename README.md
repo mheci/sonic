@@ -44,7 +44,7 @@ No Electron bloat. No forced cloud login. No unsolicited telemetry.
 
 ### 3. Built-in CUDA C++20/23 Local Inference Engine (`engine/`, Optional)
 - Zero-dependency GGUF v2/v3 + Safetensors runtime targeting NVIDIA `sm_89` (CUDA 13.5+) with full **Gemma 4 E4B** support (`gemma4` PLE, 18 shared KV layers, proportional NeoX RoPE, `gemma4v` vision, `gemma4a` audio Conformer, `gemma4-assistant` 4-layer shared-KV MTP) alongside Llama, Qwen2/3, Mistral, and DeepSeek/MoE.
-- Load-time repacked `SuperTileQ4K`/`SuperTileQ6K`, `sm_89` FP8 Tensor Core prefill, `16k10` EAGLE-2 + Hybrid Suffix+Tree lossless speculation, continuous batched multi-agent decode (`B=1..16`), and unified 3-tier `GPU_ONLY`/`GPU_RAM`/`GPU_NVME`/`GPU_RAM_NVME` direct NVMe streaming.
+- Load-time repacked `SuperTileQ4K`/`SuperTileQ6K`, `105 TOPS` `sm_89` INT8 Tensor Core prefill + fused `sm_89` FlashAttention-2, `17.96 MiB` L2-resident MTP + `M=32` `SpecTrie` Hybrid lossless speculation, continuous batched multi-agent decode (`B=1..128`), pre-captured Vision/Audio CUDA Graphs, and unified 3-tier `GPU_ONLY`/`GPU_RAM`/`GPU_NVME`/`GPU_RAM_NVME` IOCP direct NVMe streaming.
 
 ---
 
@@ -136,21 +136,21 @@ sonic sessions list                  # View active & settled Inbox Sidebar V2 th
 
 ## Verified RTX 4060 8 GB Benchmarks (`Huihui-gemma-4-E4B-it-qat`)
 
-Full methodology, 19-iteration engineering log (including negative experiments), and greedy parity checks live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/OPTIMIZATION_LOG.md`](docs/OPTIMIZATION_LOG.md).
+Full methodology, 35-iteration engineering log (including negative experiments), and 14-case lossless greedy parity checks live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/OPTIMIZATION_LOG.md`](docs/OPTIMIZATION_LOG.md).
 
-| Workload (`C:\Users\mah\GUFFs\Huihui-gemma-4-E4B-it-qat`) | Sonic CUDA (`sm_89`) | `llama-cpp-cuda` (`b13723`) | Gain |
+| Workload (`C:\Users\mah\GUFFs\Huihui-gemma-4-E4B-it-qat`) | Sonic CUDA (`sm_89` Round 3) | `llama-cpp-cuda` (`b13723`) | Gain |
 |---|---:|---:|---:|
-| `pp512` Prefill | **6,461.7 tok/s** | 5,146.4 tok/s | +25.6% (+595% vs v0) |
-| `pp2048` Prefill (`pp4096`: `7,554`) | **7,311.4 tok/s** | 5,811.1 tok/s | +25.8% |
-| `tg128` (`F16` KV, lossless) | **67.43 tok/s** (`67.61` tg256) | 56.86 tok/s | +18.6% |
-| `tg128` (`FP8_E4M3` vs `q8_0` KV) | **63.96 tok/s** | 48.59 tok/s | +31.6% |
-| `tg@2048` / `tg@4096` Context | **63.70 / 61.18 tok/s** | 50.05 / 49.97 tok/s | +27.3% / +22.4% |
-| Pure `MTP-Tree (16k10, M=16)` (`reasoning` / `coding`) | **283.89 / 237.1–244.9 tok/s** | 120.0 / 118.1 tok/s (`K=4`) | **2.37x** (100% exact) |
-| Lossless `Hybrid Suffix+Tree` (`code-edit` / `json` / `long-summ`) | **433.1 / 332.2 / 521.5 tok/s** | — | **3.6x–4.3x** (100% exact) |
-| Continuous Batched Multi-Agent (`B=4 / 8 / 16`) | **269.3 / 531.7 / 930.24 agg tok/s** | — | 13.7x scaling (`seq0` exact) |
-| Vision Encode (`gemma4v`, 224px PNG) | **34.1 ms** | 298.0 ms | **8.74x faster** |
-| Audio Encode (`gemma4a`, 2.0s WAV) | **15.0 ms** | 452.0 ms | **30.1x faster** |
-| `GPU_NVME` / `GPU_RAM_NVME` (`0 MiB` RAM) | **61.95 / 61.52 tok/s** (`2.96 GB/s`) | — | Zero permanent RAM |
+| `pp53` Short Prompt (`M=53`) | **2,215.2 tok/s** (`23.9 ms`) | — | **2.91x** vs Round 2 |
+| `pp512` Prefill | **7,270.9 tok/s** | 5,146.4 tok/s | **+41.3%** (`7.82x` vs v0) |
+| `pp2048` / `pp4096` Prefill | **8,073.1 / 8,007.0 tok/s** | 5,811.1 tok/s | **+38.9%** |
+| `tg128` (`F16` KV, lossless) | **62.5–67.4 tok/s** | 56.86 tok/s | **+10–19%** |
+| Pure `MTP-Tree` (`reasoning` / `coding`) | **286.2–300.5 / 259.2 tok/s** | 120.0 / 118.1 tok/s (`K=4`) | **2.50x** (100% exact) |
+| Lossless `SpecTrie` Hybrid (`code-edit` / `long-summ`) | **491.5–561.8 / 561.4–570.6 tok/s** | — | **4.7x–10.0x** (100% exact) |
+| Continuous Batched Multi-Agent (`B=32 / 64 / 128`) | **1,153 / 1,783 / 2,061.4 agg tok/s** | — | **35.5x** vs `llama.cpp` (`seq0` exact) |
+| Vision Encode (`gemma4v`, 224px PNG) | **2.0–2.4 ms** | 298.0 ms | **124x–150x faster** |
+| Audio Encode (`gemma4a`, 2.0s WAV) | **2.0–2.3 ms** | 452.0 ms | **196x–228x faster** |
+| Cold Load (`GPU_NVME`) / KV Restore (`225 MiB`) | **819 ms / 40.6 ms** (`5.54 GB/s`) | — | **3.24x / 3.8x faster** |
+| Rust Harness `sonic bench` (end-to-end) | **105.1 ms** | — | **5.01x** vs pre-Round 3 |
 
 ---
 

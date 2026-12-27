@@ -345,7 +345,7 @@ void HttpServer::handle_client(intptr_t sock_fd) {
     }
 
     // ---- GET /sonic/v1/telemetry ----
-    if (method == "GET" && (path == "/sonic/v1/telemetry" || path == "/health")) {
+    if (method == "GET" && (path == "/sonic/v1/telemetry" || path == "/v1/telemetry" || path == "/health")) {
         send_json_response(s, 200, "OK", make_telemetry_json(engine_.telemetry()).dump());
         close_sock(s);
         return;
