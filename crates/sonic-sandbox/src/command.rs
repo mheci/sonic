@@ -150,8 +150,15 @@ impl CommandSession {
             }
             #[cfg(not(windows))]
             {
-                let mut c = Command::new("/usr/bin/env");
-                c.args(["bash", "-lc", shell_cmd]);
+                let has_bash = std::env::var_os("PATH").is_some_and(|paths| {
+                    std::env::split_paths(&paths).any(|dir| dir.join("bash").is_file())
+                });
+                let mut c = if has_bash {
+                    Command::new("bash")
+                } else {
+                    Command::new("sh")
+                };
+                c.args(["-c", shell_cmd]);
                 c
             }
         } else {
