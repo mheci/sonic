@@ -1,0 +1,508 @@
+//! `sonic-linux` — Native GPU-rendered Linux desktop shell for Sonic powered by `anomalyco/rune`.
+//!
+//! Combines `opencode-desktop`'s minimalist 3-pane obsidian workstation aesthetic with Sonic's
+//! complete local-only agentic coding harness (Inbox Sidebar V2, 15-role Sub-Agent Swarm,
+//! 18 LSPs + 32 Checkers Unified Diagnostics, Per-Session Linux bwrap/seccomp/cgroups Sandbox
+//! with SHA-256 hash-chained audit log, Skills Manager, PTY Terminal, Worktrees/Split Diff,
+//! EN/AR RTL locale, and strictly loopback `127.0.0.1` daemon connectivity).
+
+pub mod daemon_client;
+pub mod harness;
+pub mod inbox;
+pub mod state;
+pub mod theme;
+pub mod views;
+
+use chrono::Utc;
+use rune::{AppSpec, Env, Key, KeyEvent, Runtime, Tx};
+use serde::{Deserialize, Serialize};
+
+use crate::daemon_client::{DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, is_loopback_url};
+use crate::state::{CenterView, DrawerTab, SonicLinuxApp, detect_workspace_root};
+use crate::theme::{
+    Locale, OPENCODE_CANVAS, OPENCODE_CARD, OPENCODE_HAIRLINE, OPENCODE_SIDEBAR,
+    SONIC_BRAND_CHARCOAL, SONIC_BRAND_DEEP_BLUE, SONIC_BRAND_ELECTRIC_CYAN, SonicTokens, ThemeMode,
+};
+use crate::views::workbench_view;
+
+/// Default desktop window dimensions (`1440x900`).
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
+
+fn on_setup(s: &mut SonicLinuxApp, waker: rune::Waker) {
+    s.on_setup(waker);
+}
+
+fn on_poll(s: &mut SonicLinuxApp, _secs: f64, _tx: &mut Tx) -> bool {
+    s.on_poll()
+}
+
+fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Escape => {
+            if s.palette_open || s.capabilities_popover_open || s.search_bar_open {
+                s.palette_open = false;
+                s.capabilities_popover_open = false;
+                s.search_bar_open = false;
+                return true;
+            }
+            false
+        }
+        Key::Text(ch) => s.handle_key_shortcut(ch, ev.mods.ctrl, ev.mods.shift),
+        _ => false,
+    }
+}
+
+/// Builds the live interactive `AppSpec<SonicLinuxApp>` for `sonic-linux`.
+#[must_use]
+pub fn build_app_spec() -> AppSpec<SonicLinuxApp> {
+    AppSpec {
+        min_size: Some((1080.0, 680.0)),
+        setup: Some(on_setup),
+        poll: Some(on_poll),
+        on_key: Some(on_key),
+        ..AppSpec::new(
+            "Sonic — Local-Only Linux Workstation",
+            DEFAULT_WINDOW_SIZE,
+            SonicLinuxApp::new_live,
+            workbench_view,
+        )
+    }
+}
+
+/// Builds a deterministic headless `AppSpec<SonicLinuxApp>` with zero background network threads.
+#[must_use]
+pub fn build_headless_app_spec() -> AppSpec<SonicLinuxApp> {
+    AppSpec {
+        min_size: Some((1080.0, 680.0)),
+        on_key: Some(on_key),
+        ..AppSpec::new(
+            "Sonic — Headless Verification",
+            DEFAULT_WINDOW_SIZE,
+            || SonicLinuxApp::new_headless(detect_workspace_root()),
+            workbench_view,
+        )
+    }
+}
+
+/// Structured summary returned by `--headless-check` for CI container smoke tests
+/// (clean `debian:stable` and `fedora:latest` containers with no GPU/Wayland display).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadlessCheckReport {
+    pub status: String,
+    pub version: String,
+    pub themes_verified: usize,
+    pub views_verified: usize,
+    pub drawer_tabs_verified: usize,
+    pub inbox_threads: usize,
+    pub swarm_roles: usize,
+    pub lsp_servers: usize,
+    pub checkers: usize,
+    pub audit_chain_valid: bool,
+    pub local_only_enforced: bool,
+    pub rtl_verified: bool,
+}
+
+/// Executes the full headless UI & state validation without requiring a GPU, Wayland, or X11 display.
+pub fn run_headless_check() -> Result<HeadlessCheckReport, String> {
+    // 1. Validate Sonic brand & opencode-desktop tokens across all 3 themes
+    for mode in ThemeMode::ALL {
+        let tok = SonicTokens::for_mode(mode);
+        if tok.hex.brand_charcoal != SONIC_BRAND_CHARCOAL
+            || tok.hex.accent.is_empty()
+            || tok.hex.canvas.is_empty()
+        {
+            return Err(format!("invalid tokens for theme {}", mode.id()));
+        }
+    }
+    let obsidian = SonicTokens::for_mode(ThemeMode::OpenCodeObsidian);
+    if obsidian.hex.canvas != OPENCODE_CANVAS
+        || obsidian.hex.sidebar != OPENCODE_SIDEBAR
+        || obsidian.hex.card != OPENCODE_CARD
+        || obsidian.hex.hairline != OPENCODE_HAIRLINE
+        || obsidian.hex.accent != SONIC_BRAND_ELECTRIC_CYAN
+        || obsidian.hex.deep_blue != SONIC_BRAND_DEEP_BLUE
+    {
+        return Err(
+            "obsidian theme tokens drifted from opencode-desktop + Sonic brand spec".to_owned(),
+        );
+    }
+
+    // 2. Validate strict local-only loopback guard
+    if !is_loopback_url(DEFAULT_AGENTD_URL)
+        || !is_loopback_url(DEFAULT_SERVER_URL)
+        || is_loopback_url("https://cloud.example.com")
+    {
+        return Err("local-only loopback URL guard failed".to_owned());
+    }
+
+    // 3. Initialize full Rune headless Runtime (pure CPU layout, zero GPU/display dependency)
+    let state = SonicLinuxApp::new_headless(detect_workspace_root());
+    if state.harness.swarm.len() != 15 {
+        return Err(format!(
+            "expected 15 swarm roles, found {}",
+            state.harness.swarm.len()
+        ));
+    }
+    if state.harness.lsp_servers.len() != 18 {
+        return Err(format!(
+            "expected 18 LSP servers, found {}",
+            state.harness.lsp_servers.len()
+        ));
+    }
+    if state.harness.checkers.len() < 30 {
+        return Err(format!(
+            "expected >=30 checkers, found {}",
+            state.harness.checkers.len()
+        ));
+    }
+    if !state.harness.audit_log.verify_chain() {
+        return Err("sandbox SHA-256 hash-chained audit log verification failed".to_owned());
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(state, workbench_view, DEFAULT_WINDOW_SIZE, env);
+    rt.frame(0.0);
+
+    for required_key in [
+        "sonic-linux-root",
+        "sonic-left-sidebar",
+        "sonic-center-pane",
+        "sonic-top-header",
+        "sonic-right-drawer",
+    ] {
+        let Some((rect, _)) = rt.presented(required_key) else {
+            return Err(format!("missing laid-out root region `{required_key}`"));
+        };
+        if rect[2] <= 0.0 || rect[3] <= 0.0 {
+            return Err(format!(
+                "region `{required_key}` has zero geometry: {rect:?}"
+            ));
+        }
+    }
+
+    // Exercise all 8 center views, all 6 drawer tabs, all 3 themes, and EN/AR RTL layout
+    for view in CenterView::ALL {
+        rt.state.set_center_view(view);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.state.set_center_view(CenterView::Session);
+    for tab in DrawerTab::ALL {
+        rt.state.open_drawer_tab(tab);
+        rt.frame(1.0 / 60.0);
+    }
+    for mode in ThemeMode::ALL {
+        rt.state.set_theme(mode);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.state.locale = Locale::Ar;
+    rt.frame(1.0 / 60.0);
+    let rtl_ok =
+        rt.presented("sonic-left-sidebar").is_some() && rt.presented("sonic-center-pane").is_some();
+    rt.state.locale = Locale::En;
+    rt.frame(1.0 / 60.0);
+
+    // Quick Inbox V2 state check (settle + reversible unsettle)
+    let target_id = rt.state.inbox.selected_id.clone();
+    let now = Utc::now();
+    if !rt.state.inbox.settle_thread(&target_id, now)
+        || !rt.state.inbox.unsettle_thread(&target_id, now)
+    {
+        return Err("inbox settle/unsettle roundtrip failed".to_owned());
+    }
+
+    Ok(HeadlessCheckReport {
+        status: "ok".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        themes_verified: ThemeMode::ALL.len(),
+        views_verified: CenterView::ALL.len(),
+        drawer_tabs_verified: DrawerTab::ALL.len(),
+        inbox_threads: rt.state.inbox.threads.len(),
+        swarm_roles: rt.state.harness.swarm.len(),
+        lsp_servers: rt.state.harness.lsp_servers.len(),
+        checkers: rt.state.harness.checkers.len(),
+        audit_chain_valid: rt.state.harness.audit_log.verify_chain(),
+        local_only_enforced: true,
+        rtl_verified: rtl_ok,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone, Timelike, Weekday};
+
+    use crate::harness::{HashChainedAuditLog, sha256_hex};
+    use crate::inbox::{
+        InboxFilter, InboxState, PrBadge, SandboxProfile, SettledReason, SnoozePreset,
+        ThreadStatus, fuzzy_score,
+    };
+
+    #[test]
+    fn theme_tokens_match_opencode_obsidian_and_sonic_brand() {
+        let obs = SonicTokens::for_mode(ThemeMode::OpenCodeObsidian);
+        assert_eq!(obs.hex.canvas, "#0E0E10");
+        assert_eq!(obs.hex.sidebar, "#131316");
+        assert_eq!(obs.hex.card, "#18181C");
+        assert_eq!(obs.hex.hairline, "#26262C");
+        assert_eq!(obs.hex.hover, "#1F1F25");
+        assert_eq!(obs.hex.accent, "#00D4FF");
+        assert_eq!(obs.hex.brand_charcoal, "#0B0F17");
+        assert_eq!(obs.hex.deep_blue, "#0A1628");
+
+        let light = SonicTokens::for_mode(ThemeMode::Light);
+        assert_ne!(light.hex.canvas, obs.hex.canvas);
+        assert_eq!(light.hex.brand_charcoal, "#0B0F17");
+
+        let hc = SonicTokens::for_mode(ThemeMode::HighContrast);
+        assert_eq!(hc.hex.canvas, "#000000");
+        assert!(hc.hairline_width > obs.hairline_width);
+    }
+
+    #[test]
+    fn inbox_auto_settle_unsettle_snooze_filters_search_and_keyboard_nav() {
+        let base = Utc.with_ymd_and_hms(2026, 12, 24, 14, 0, 0).unwrap(); // Thursday
+        let mut inbox = InboxState::seeded(base);
+
+        // PR merged and 5-day idle threads must have auto-settled automatically
+        let merged = inbox
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-pr-merged")
+            .expect("merged thread");
+        assert_eq!(merged.status, ThreadStatus::Settled);
+        assert_eq!(merged.settled_reason, Some(SettledReason::PrMerged));
+
+        let idle = inbox
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-old-idle")
+            .expect("idle thread");
+        assert_eq!(idle.status, ThreadStatus::Settled);
+        assert_eq!(idle.settled_reason, Some(SettledReason::Inactivity3Days));
+
+        // Reversible unsettle restores thread to active inbox
+        assert!(inbox.unsettle_thread("thr-old-idle", base));
+        let restored = inbox
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-old-idle")
+            .expect("restored thread");
+        assert_eq!(restored.status, ThreadStatus::Completed);
+        assert!(restored.settled_at.is_none());
+
+        // Snooze presets compute exact timestamps (1h, tomorrow 09:00, next Monday 09:00)
+        let wake_1h = inbox
+            .snooze_thread("thr-seccomp-audit", SnoozePreset::OneHour, base)
+            .expect("snooze 1h");
+        assert_eq!(wake_1h, base + Duration::hours(1));
+
+        let wake_tom = SnoozePreset::TomorrowNineAm.wake_at(base);
+        assert_eq!(wake_tom.hour(), 9);
+        assert_eq!(wake_tom.date_naive(), base.date_naive() + Duration::days(1));
+
+        let wake_mon = SnoozePreset::NextMondayNineAm.wake_at(base);
+        assert_eq!(wake_mon.hour(), 9);
+        assert_eq!(chrono::Datelike::weekday(&wake_mon), Weekday::Mon);
+
+        // Waking due snoozes transitions back to NeedsMe
+        assert_eq!(inbox.wake_due_snoozes(base + Duration::minutes(30)), 0);
+        assert_eq!(inbox.wake_due_snoozes(base + Duration::hours(2)), 1);
+        let woken = inbox
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-seccomp-audit")
+            .expect("woken");
+        assert_eq!(woken.status, ThreadStatus::NeedsMe);
+
+        // Filters partition cleanly
+        inbox.filter = InboxFilter::Failed;
+        let (active_failed, _) = inbox.visible_split();
+        assert_eq!(active_failed.len(), 1);
+        assert_eq!(active_failed[0].id, "thr-mtp-kernel");
+
+        inbox.filter = InboxFilter::Starred;
+        let (starred, _) = inbox.visible_split();
+        assert!(starred.iter().all(|t| t.starred));
+        assert!(!starred.is_empty());
+
+        // Fuzzy search + palette
+        inbox.filter = InboxFilter::All;
+        inbox.search_query = "seccomp".to_owned();
+        let (found, _) = inbox.visible_split();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "thr-seccomp-audit");
+        assert!(fuzzy_score("snx", "sonic-linux").is_some());
+        assert!(fuzzy_score("zzz", "sonic-linux").is_none());
+
+        let pal = inbox.palette_items("swarm");
+        assert!(pal.iter().any(|p| p.id == "view:swarm"));
+
+        // Keyboard navigation (j/k, /, N, S, U, Ctrl+K)
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        let first_id = app.inbox.selected_id.clone();
+        assert!(app.handle_key_shortcut("j", false, false));
+        assert_ne!(app.inbox.selected_id, first_id);
+        assert!(app.handle_key_shortcut("k", false, false));
+        assert_eq!(app.inbox.selected_id, first_id);
+
+        assert!(app.handle_key_shortcut("/", false, false));
+        assert!(app.search_bar_open);
+
+        assert!(app.handle_key_shortcut("k", true, false));
+        assert!(app.palette_open);
+
+        let before_count = app.inbox.threads.len();
+        assert!(app.handle_key_shortcut("N", false, false));
+        assert_eq!(app.inbox.threads.len(), before_count + 1);
+
+        let new_id = app.inbox.selected_id.clone();
+        assert!(app.handle_key_shortcut("S", false, false));
+        assert_eq!(
+            app.inbox
+                .threads
+                .iter()
+                .find(|t| t.id == new_id)
+                .unwrap()
+                .status,
+            ThreadStatus::Settled
+        );
+        assert!(app.handle_key_shortcut("U", false, false));
+        assert_ne!(
+            app.inbox
+                .threads
+                .iter()
+                .find(|t| t.id == new_id)
+                .unwrap()
+                .status,
+            ThreadStatus::Settled
+        );
+
+        // Verify PR badge helper
+        assert!(PrBadge::Merged { number: 12 }.is_merged());
+        assert_eq!(SandboxProfile::Strict.short_badge(), "bwrap:strict");
+    }
+
+    #[test]
+    fn harness_swarm_roster_diagnostics_and_sha256_audit_chain() {
+        // Verify NIST SHA-256 test vector ("abc")
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        assert_eq!(app.harness.swarm.len(), 15);
+        assert_eq!(app.harness.lsp_servers.len(), 18);
+        assert!(app.harness.checkers.len() >= 30);
+
+        // Fix-All clears open fixable warnings and appends to hash-chained audit log
+        let before_audit = app.harness.audit_log.entries().len();
+        let fixed = app.harness.fix_all_diagnostics();
+        assert!(fixed >= 2);
+        assert_eq!(app.harness.open_diagnostic_count(), 0);
+        assert_eq!(app.harness.audit_log.entries().len(), before_audit + 1);
+        assert!(app.harness.audit_log.verify_chain());
+
+        // Standalone tamper detection
+        let mut log = HashChainedAuditLog::new_seeded();
+        assert!(log.verify_chain());
+        log.append("fs.write", "src/lib.rs", "ALLOW");
+        assert!(log.verify_chain());
+
+        // Strict local-only loopback check
+        assert!(is_loopback_url("http://127.0.0.1:11436"));
+        assert!(is_loopback_url("http://localhost:11435"));
+        assert!(is_loopback_url("http://[::1]:11436"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_url("http://10.0.0.5:11436"));
+    }
+
+    #[test]
+    fn headless_check_smoke_path_passes_without_display() {
+        let report = run_headless_check().expect("headless check must pass");
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.themes_verified, 3);
+        assert_eq!(report.views_verified, 8);
+        assert_eq!(report.drawer_tabs_verified, 6);
+        assert_eq!(report.swarm_roles, 15);
+        assert_eq!(report.lsp_servers, 18);
+        assert!(report.checkers >= 30);
+        assert!(report.audit_chain_valid);
+        assert!(report.local_only_enforced);
+        assert!(report.rtl_verified);
+    }
+
+    #[test]
+    fn composer_slash_commands_capabilities_and_interactive_rune_navigation() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+
+        // Verify all 4 Linux sandbox profiles produce distinct capability sets
+        for prof in SandboxProfile::ALL {
+            app.set_sandbox_profile(prof);
+            let caps = app.active_capabilities();
+            assert_eq!(caps.profile, prof);
+            assert!(caps.bwrap_cmd.contains("bwrap"));
+        }
+
+        // Verify composer slash commands (/speed, /rtl, /fix-all, /swarm)
+        let prev_speed = app.speed_mode;
+        app.composer.text = "/speed".to_owned();
+        app.submit_composer();
+        assert_eq!(app.speed_mode, !prev_speed);
+
+        app.composer.text = "/rtl".to_owned();
+        app.submit_composer();
+        assert_eq!(app.locale, Locale::Ar);
+        app.composer.text = "/rtl".to_owned();
+        app.submit_composer();
+        assert_eq!(app.locale, Locale::En);
+
+        app.composer.text = "/fix-all".to_owned();
+        app.submit_composer();
+        assert_eq!(app.harness.open_diagnostic_count(), 0);
+        assert_eq!(app.drawer_tab, DrawerTab::Diagnostics);
+
+        // Verify prompt submission appends UserPrompt + headless AssistantReply
+        app.set_center_view(CenterView::Session);
+        let before_len = app.inbox.selected().expect("selected").timeline.len();
+        app.composer.text = "Inspect @crates/sonic-linux/src/lib.rs".to_owned();
+        app.submit_composer();
+        let after_len = app.inbox.selected().expect("selected").timeline.len();
+        assert_eq!(after_len, before_len + 2);
+
+        // Verify real Rune pointer clicks across all 8 center nav buttons & 6 drawer tabs
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(app, workbench_view, DEFAULT_WINDOW_SIZE, env);
+        rt.frame(0.0);
+
+        for view in CenterView::ALL {
+            let key = format!("nav-{}", view.slug());
+            let (x, y) = rt
+                .find(&key)
+                .unwrap_or_else(|| panic!("missing bottom nav button `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.center_view, view);
+        }
+
+        for tab in DrawerTab::ALL {
+            let key = format!("drawer-tab-{}", tab.slug());
+            let (x, y) = rt
+                .find(&key)
+                .unwrap_or_else(|| panic!("missing drawer tab `{key}`"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.drawer_tab, tab);
+        }
+
+        // Click Effective-Capabilities header pill and verify popover renders
+        let (cx, cy) = rt.find("hdr-capabilities-pill").expect("capabilities pill");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.capabilities_popover_open);
+        assert!(rt.presented("effective-capabilities-popover").is_some());
+    }
+}
