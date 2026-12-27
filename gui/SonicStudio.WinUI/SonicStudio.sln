@@ -1,0 +1,33 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.36109.1
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SonicStudio.Core", "SonicStudio.Core\SonicStudio.Core.csproj", "{B7E35A21-7D6B-4C5E-A28E-11C4A9A6E101}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SonicStudio.WinUI", "SonicStudio.WinUI\SonicStudio.WinUI.csproj", "{C8F46B32-8E7C-4D6F-B39F-22D5B0B7F202}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SonicStudio.Tests", "SonicStudio.Tests\SonicStudio.Tests.csproj", "{D9057C43-9F8D-4E70-C4A0-33E6C1C80303}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B7E35A21-7D6B-4C5E-A28E-11C4A9A6E101}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{B7E35A21-7D6B-4C5E-A28E-11C4A9A6E101}.Debug|x64.Build.0 = Debug|Any CPU
+		{B7E35A21-7D6B-4C5E-A28E-11C4A9A6E101}.Release|x64.ActiveCfg = Release|Any CPU
+		{B7E35A21-7D6B-4C5E-A28E-11C4A9A6E101}.Release|x64.Build.0 = Release|Any CPU
+		{C8F46B32-8E7C-4D6F-B39F-22D5B0B7F202}.Debug|x64.ActiveCfg = Debug|x64
+		{C8F46B32-8E7C-4D6F-B39F-22D5B0B7F202}.Debug|x64.Build.0 = Debug|x64
+		{C8F46B32-8E7C-4D6F-B39F-22D5B0B7F202}.Release|x64.ActiveCfg = Release|x64
+		{C8F46B32-8E7C-4D6F-B39F-22D5B0B7F202}.Release|x64.Build.0 = Release|x64
+		{D9057C43-9F8D-4E70-C4A0-33E6C1C80303}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{D9057C43-9F8D-4E70-C4A0-33E6C1C80303}.Debug|x64.Build.0 = Debug|Any CPU
+		{D9057C43-9F8D-4E70-C4A0-33E6C1C80303}.Release|x64.ActiveCfg = Release|Any CPU
+		{D9057C43-9F8D-4E70-C4A0-33E6C1C80303}.Release|x64.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
