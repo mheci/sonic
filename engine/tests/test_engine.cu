@@ -1089,6 +1089,61 @@ int main() try {
         EXPECT_NEAR(err_res, 0.0f, 1e-4, "Vectorized rms_norm_residual_add (dim=2560)");
         EXPECT_NEAR(err_f16, 0.0f, 2e-3, "Vectorized rms_norm_to_f16 (dim=2560)");
         EXPECT_NEAR(err_geglu, 0.0f, 1e-4, "Vectorized geglu_f32 (dim=2560)");
+
+        // Verify exact BF16 x F32 smem-cached matmul accuracy across M=1, 5, 16, 32
+        {
+            constexpr int N_BF = 192;
+            constexpr int K_BF = 512;
+            constexpr int M_BF = 32;
+            std::mt19937 rng_bf(4242);
+            std::uniform_real_distribution<float> dist_bf(-1.0f, 1.0f);
+            std::vector<__nv_bfloat16> h_w_bf(N_BF * K_BF);
+            std::vector<float> h_w_ref(N_BF * K_BF);
+            for (int i = 0; i < N_BF * K_BF; ++i) {
+                const __nv_bfloat16 b = __float2bfloat16(dist_bf(rng_bf));
+                h_w_bf[i] = b;
+                h_w_ref[i] = __bfloat162float(b);
+            }
+            std::vector<float> h_x_bf(M_BF * K_BF);
+            for (float& v : h_x_bf) v = dist_bf(rng_bf);
+
+            sonic::CudaBuffer d_w_bf(h_w_bf.size() * sizeof(__nv_bfloat16));
+            sonic::CudaBuffer d_x_bf(h_x_bf.size() * sizeof(float));
+            sonic::CudaBuffer d_y_bf(M_BF * N_BF * sizeof(float));
+            sonic::CudaBuffer d_fw_bf(4ULL * 1024 * 1024);
+            sonic::CudaBuffer d_fx_bf(4ULL * 1024 * 1024);
+            SONIC_CUDA_CHECK(cudaMemcpy(d_w_bf.data(), h_w_bf.data(), h_w_bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_x_bf.data(), h_x_bf.data(), h_x_bf.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            sonic::CublasHandle cublas_bf;
+            cublas_bf.create();
+            sonic::kernels::MatmulWorkspace ws_bf{};
+            ws_bf.cublas = cublas_bf.get();
+            ws_bf.f16_weight_scratch = d_fw_bf.data();
+            ws_bf.f16_weight_scratch_bytes = d_fw_bf.size();
+            ws_bf.f16_input_scratch = d_fx_bf.data();
+            ws_bf.f16_input_scratch_bytes = d_fx_bf.size();
+
+            for (int tm : {1, 5, 16, 32}) {
+                sonic::kernels::matmul(d_w_bf.data(), sonic::DType::BF16,
+                                       d_x_bf.as<float>(), d_y_bf.as<float>(),
+                                       tm, N_BF, K_BF, ws_bf, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y_bf(tm * N_BF);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y_bf.data(), d_y_bf.data(), h_y_bf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double max_mag = 1.0, max_err = 0.0;
+                for (int m = 0; m < tm; ++m) {
+                    for (int r = 0; r < N_BF; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K_BF; ++k) ref += static_cast<double>(h_w_ref[r * K_BF + k]) * h_x_bf[m * K_BF + k];
+                        max_mag = std::max(max_mag, std::fabs(ref));
+                        max_err = std::max(max_err, std::fabs(h_y_bf[m * N_BF + r] - ref));
+                    }
+                }
+                const double tol = (tm <= 8) ? 1e-4 : 1.5e-2; // M<=8 exact F32 input; M>=16 BF16 TC
+                EXPECT_NEAR(max_err / max_mag, 0.0, tol, "BF16 matmul accuracy (M=1,5,16,32)");
+            }
+        }
     }
 
     if (g_failures == 0) {
