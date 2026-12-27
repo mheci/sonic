@@ -33,6 +33,7 @@ use crate::benchmarks::RunBenchmarksRequest;
 use crate::catalog::CatalogSource;
 use crate::downloader::StartDownloadRequest;
 use crate::error::{DaemonError, DaemonResult};
+use crate::harness_routes;
 use crate::state::DaemonState;
 
 /// Default bind address for `sonic-agentd`.
@@ -87,14 +88,77 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/context/fork", post(context_fork_handler))
         .route("/api/context/rewind", post(context_rewind_handler))
         .route("/api/context/compact", post(context_compact_handler))
-        // Skills (`SKILL.md`)
+        // Skills (`SKILL.md` + `skills.sh` & lockfile)
         .route(
             "/api/skills",
             get(skills_list_handler).post(skills_create_or_update_handler),
         )
         .route("/api/skills/toggle", post(skills_toggle_handler))
         .route("/api/skills/distill", post(skills_distill_handler))
-        // MCP & Sandbox Policy
+        .route("/api/skills/find", get(harness_routes::skills_find_handler))
+        .route(
+            "/api/skills/trust",
+            post(harness_routes::skills_trust_handler),
+        )
+        .route(
+            "/api/skills/lock/verify",
+            get(harness_routes::skills_lock_verify_handler),
+        )
+        .route(
+            "/api/skills/interop",
+            get(harness_routes::skills_interop_handler),
+        )
+        // Inbox Thread Store (`InboxStore`)
+        .route(
+            "/api/inbox/threads",
+            get(harness_routes::inbox_threads_list_handler)
+                .post(harness_routes::inbox_threads_create_handler),
+        )
+        .route(
+            "/api/inbox/threads/{id}/settle",
+            post(harness_routes::inbox_thread_settle_handler),
+        )
+        .route(
+            "/api/inbox/threads/{id}/unsettle",
+            post(harness_routes::inbox_thread_unsettle_handler),
+        )
+        .route(
+            "/api/inbox/threads/{id}/snooze",
+            post(harness_routes::inbox_thread_snooze_handler),
+        )
+        .route(
+            "/api/inbox/auto-settle",
+            post(harness_routes::inbox_auto_settle_handler),
+        )
+        .route(
+            "/api/inbox/search",
+            get(harness_routes::inbox_search_handler),
+        )
+        // Sub-Agent Swarm (`SubAgentRoster`)
+        .route(
+            "/api/swarm/roster",
+            get(harness_routes::swarm_roster_handler),
+        )
+        .route(
+            "/api/swarm/presets",
+            get(harness_routes::swarm_presets_handler),
+        )
+        // Managed LSP (`sonic-lsp`)
+        .route("/api/lsp/servers", get(harness_routes::lsp_servers_handler))
+        .route(
+            "/api/lsp/outline",
+            post(harness_routes::lsp_outline_handler),
+        )
+        // Code Checkers (`sonic-checkers`)
+        .route(
+            "/api/checkers/list",
+            get(harness_routes::checkers_list_handler),
+        )
+        .route(
+            "/api/checkers/run",
+            post(harness_routes::checkers_run_handler),
+        )
+        // MCP, Per-Session Sandbox & Audit
         .route(
             "/api/mcp/servers",
             get(mcp_servers_list_handler).post(mcp_servers_register_handler),
@@ -105,6 +169,27 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(sandbox_policy_get_handler).put(sandbox_policy_put_handler),
         )
         .route("/api/sandbox/exec", post(sandbox_exec_handler))
+        .route(
+            "/api/sandbox/profiles",
+            get(harness_routes::sandbox_profiles_handler),
+        )
+        .route(
+            "/api/sandbox/capabilities",
+            get(harness_routes::sandbox_capabilities_handler),
+        )
+        .route(
+            "/api/sandbox/audit/verify",
+            post(harness_routes::sandbox_audit_verify_handler),
+        )
+        // Multi-Provider Router (`ProviderRegistry`)
+        .route(
+            "/api/providers",
+            get(harness_routes::providers_list_handler),
+        )
+        .route(
+            "/api/providers/route",
+            post(harness_routes::providers_route_handler),
+        )
         // Scheduled Automations (Cron)
         .route(
             "/api/cron/jobs",
@@ -1025,7 +1110,7 @@ async fn sandbox_policy_put_handler(
     };
 
     let compiled = SandboxPolicy::new(&workspace_root, next_mode, next_rules)?;
-    *guard = SandboxRuntime::new(compiled);
+    *guard = SandboxRuntime::new(compiled).with_audit_log(state.audit_log.clone());
 
     Ok(Json(json!({
         "workspace_root": guard.policy().workspace_root(),

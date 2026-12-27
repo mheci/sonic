@@ -14,6 +14,8 @@ sonic-protocol = { path = "../sonic-protocol" }
 sonic-sandbox = { path = "../sonic-sandbox" }
 sonic-agent = { path = "../sonic-agent" }
 sonic-ext = { path = "../sonic-ext" }
+sonic-lsp = { path = "../sonic-lsp" }
+sonic-checkers = { path = "../sonic-checkers" }
 
 axum = { version = "0.8", features = ["json", "query"] }
 tower-http = { version = "0.6", features = ["cors"] }
