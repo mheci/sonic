@@ -1,0 +1,61 @@
+id = "phosphor-amber"
+name = "Phosphor Amber"
+author = "Sonic Team"
+variant = "high_contrast"
+version = "1.0.0"
+
+[palette]
+bg = "#090703"
+surface = "#120E06"
+surface_elevated = "#1D160A"
+border = "#4A3610"
+text = "#FFC952"
+text_muted = "#B88728"
+accent = "#FFB000"
+accent_secondary = "#FF7B00"
+success = "#9AE630"
+warning = "#FFD000"
+danger = "#FF4929"
+code_bg = "#0D0A04"
+diff_add = "#23300A"
+diff_del = "#3A120A"
+
+[typography]
+font_sans = "JetBrains Mono"
+font_mono = "JetBrains Mono"
+xs = 11.0
+sm = 12.0
+base = 13.5
+md = 15.0
+lg = 17.0
+xl = 21.0
+xxl = 26.0
+display = 34.0
+line_height = 1.4
+mono_line_height = 1.38
+
+[radii]
+none = 0.0
+sm = 2.0
+md = 4.0
+lg = 6.0
+xl = 8.0
+pill = 999.0
+
+[spacing]
+xxs = 2.0
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+xxl = 32.0
+
+[effects]
+glass_opacity = 0.94
+backdrop_blur_px = 4.0
+glow_radius_px = 22.0
+glow_intensity = 0.42
+shadow_elevation = 10.0
+scanline_opacity = 0.14
+animation_speed = 1.15
