@@ -1126,6 +1126,11 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         SettingsSection::Appearance => render_settings_appearance(s, t),
     };
 
+    let save_label = match &s.config_saved_at {
+        Some(ts) => format!("Saved ({ts})"),
+        None => "Save settings".to_owned(),
+    };
+
     let top_bar = view_header(
         t,
         "Settings",
@@ -1146,7 +1151,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(icon_pill_button(
                     t,
                     "settings-save-config",
-                    "Save settings",
+                    save_label,
                     &icons::CHECK,
                     false,
                     true,
@@ -1155,32 +1160,90 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         ),
     );
 
-    col()
+    let mut root_col = col()
         .key("view-settings")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
         .padding(24.0)
-        .gap(18.0)
-        .child(top_bar)
-        .child(
+        .gap(16.0)
+        .child(top_bar);
+
+    if let Some(ref notice) = s.last_notice {
+        let is_err = notice.to_ascii_lowercase().contains("failed")
+            || notice.to_ascii_lowercase().contains("could not");
+        root_col = root_col.child(
             row()
+                .key("settings-notice-banner")
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(20.0)
-                .child(nav_col)
+                .px(12.0)
+                .py(8.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(if is_err {
+                    t.danger_subtle
+                } else {
+                    t.success_subtle
+                })
+                .border(
+                    t.hairline_width,
+                    if is_err {
+                        t.danger.alpha(0.4)
+                    } else {
+                        t.success.alpha(0.4)
+                    },
+                )
+                .justify_between()
+                .center_y()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec::default())
-                        .child(col().w_full().max_w(780.0).gap(16.0).child(detail)),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(svg_icon(
+                            if is_err {
+                                &icons::WARNING
+                            } else {
+                                &icons::CIRCLE_CHECK
+                            },
+                            14.0,
+                            if is_err { t.danger } else { t.success },
+                        ))
+                        .child(text(notice.clone()).font(t.text_xs()).color(t.text)),
+                )
+                .child(
+                    row()
+                        .key("settings-dismiss-notice")
+                        .role("button")
+                        .label("Dismiss notice")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .padding(4.0)
+                        .radius(5.0)
+                        .hover(t.hover)
+                        .on_press(|app: &mut SonicLinuxApp| app.last_notice = None)
+                        .child(svg_icon(&icons::CLOSE, 12.0, t.text_muted)),
                 ),
-        )
+        );
+    }
+
+    root_col.child(
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(20.0)
+            .child(nav_col)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(col().w_full().max_w(780.0).gap(16.0).child(detail)),
+            ),
+    )
 }
 
 fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {

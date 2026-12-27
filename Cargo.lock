@@ -3176,6 +3176,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "futures",
  "reqwest",
  "rune",
  "rune-kit",
@@ -3190,6 +3191,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "uuid",
 ]
 

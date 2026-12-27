@@ -10,6 +10,7 @@ pub mod config;
 pub mod daemon_client;
 pub mod harness;
 pub mod inbox;
+pub mod sandbox_tools;
 pub mod state;
 pub mod theme;
 pub mod views;

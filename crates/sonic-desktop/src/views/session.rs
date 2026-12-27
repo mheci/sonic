@@ -10,7 +10,7 @@
 
 use rune::{Color, Cursor, El, Icon, ScrollSpec, col, edit_access, el, row, text, text_input};
 
-use crate::daemon_client::EngineLoadPhase;
+use crate::daemon_client::{EngineLoadPhase, GenerationPhase};
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
 use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
@@ -95,6 +95,75 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 inserted_swarm_summary = true;
                 stream = stream.child(render_inline_swarm_row(s, t, &running_roles));
             }
+        }
+
+        if s.live_gen.active && s.live_gen.thread_id == thread_id {
+            let lg = &s.live_gen;
+            let phase_tone = match lg.phase {
+                GenerationPhase::Thinking => Tone::Info,
+                GenerationPhase::Writing => Tone::Accent,
+                GenerationPhase::CallingTool => Tone::Warning,
+                GenerationPhase::Idle => Tone::Neutral,
+            };
+            let ratio = if lg.max_tokens > 0 {
+                (lg.tokens_generated as f32 / lg.max_tokens as f32).clamp(0.06, 0.98)
+            } else {
+                0.25
+            };
+            let secs = lg.elapsed_ms as f64 / 1000.0;
+            let speed_str = if lg.tok_per_sec > 0.1 {
+                format!("{:.1} tok/s", lg.tok_per_sec)
+            } else {
+                "warming...".to_owned()
+            };
+
+            let mut gen_card = col()
+                .key("live-generation-card")
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(12.0)
+                .continuous_corners()
+                .fill(t.panel_subtle)
+                .border(1.0, t.tone_fg(phase_tone).alpha(0.4))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .gap(7.0)
+                                .center_y()
+                                .child(status_dot(t, phase_tone, 7.0))
+                                .child(
+                                    text(format!("{}...", lg.phase.label()))
+                                        .font(t.text_xs_bold())
+                                        .color(t.text)
+                                        .nowrap(),
+                                )
+                                .child(micro_badge(t, speed_str, Tone::Accent))
+                                .child(
+                                    text(format!("{} tok · {:.1}s", lg.tokens_generated, secs))
+                                        .font(t.mono_xs())
+                                        .color(t.text_faint)
+                                        .nowrap(),
+                                ),
+                        )
+                        .child(progress_meter(t, ratio, phase_tone)),
+                );
+
+            if !lg.partial_text.is_empty() {
+                gen_card = gen_card.child(
+                    text(lg.partial_text.clone())
+                        .font(t.text_body())
+                        .color(t.text)
+                        .wrap(),
+                );
+            }
+
+            stream = stream.child(gen_card);
         }
 
         if thr.status == ThreadStatus::Running && !running_roles.is_empty() {

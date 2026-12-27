@@ -18,13 +18,15 @@ use crate::config::{
 };
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
-    EngineLoadPhase, EngineLoadProgress, LoadEngineModelSpec, LocalRuntimeStatus,
+    EngineLoadPhase, EngineLoadProgress, LiveGenerationState, LoadEngineModelSpec,
+    LocalRuntimeStatus, PendingChatTurn,
 };
 use crate::harness::{EffectiveCapabilities, HarnessState};
 use crate::inbox::{
     InboxFilter, InboxState, SandboxProfile, SnoozePreset, ThreadDirectoryRule,
     ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry, TimelineEntryKind,
 };
+use crate::sandbox_tools::build_thread_chat_messages;
 use crate::theme::{Locale, SonicTokens, ThemeMode};
 
 /// Center workspace view mode (accessible from the bottom harness nav bar or `Ctrl+K`).
@@ -311,6 +313,8 @@ pub struct SonicLinuxApp {
     pub harness: HarnessState,
     pub runtime: LocalRuntimeStatus,
     pub engine_load: EngineLoadProgress,
+    pub live_gen: LiveGenerationState,
+    pub config_saved_at: Option<String>,
     pub last_notice: Option<String>,
     bridge: Option<DaemonBridge>,
 }
@@ -372,6 +376,8 @@ impl SonicLinuxApp {
             harness,
             runtime: LocalRuntimeStatus::default(),
             engine_load: EngineLoadProgress::default(),
+            live_gen: LiveGenerationState::default(),
+            config_saved_at: None,
             last_notice: None,
             bridge: None,
         }
@@ -386,17 +392,34 @@ impl SonicLinuxApp {
         let ws = detect_workspace_root();
         let mut app = Self::new_headless(ws.clone());
         app.config = SonicConfig::load_or_seeded(&ws);
-        // On a fresh config with no persisted file yet, keep only the actual workspace directory.
         if !SonicConfig::default_path().exists() {
             app.config
                 .projects
                 .retain(|p| p.path == ws.display().to_string());
         }
+        if let Some(ref tid) = app.config.theme_id {
+            for mode in ThemeMode::ALL {
+                if mode.id() == tid {
+                    app.set_theme(mode);
+                    break;
+                }
+            }
+        }
+        if let Some(ref loc) = app.config.locale_code
+            && loc.eq_ignore_ascii_case("ar")
+        {
+            app.locale = Locale::Ar;
+        }
         app.inbox = InboxState::empty(&ws, Utc::now());
         app.harness = HarnessState::initialize_live(&ws);
         app.runtime = LocalRuntimeStatus::offline();
         app.engine_load = EngineLoadProgress::default();
-        app.default_thread_policy = ThreadSandboxPolicy::for_workspace(&ws);
+        app.live_gen = LiveGenerationState::default();
+        app.default_thread_policy = app
+            .config
+            .default_thread_policy
+            .clone()
+            .unwrap_or_else(|| ThreadSandboxPolicy::for_workspace(&ws));
         app.speed_mode = app.config.engine.speculative_mtp_tree;
         app.tokens.font_scale = (f32::from(app.config.font_scale_pct) / 100.0).clamp(0.85, 1.25);
         app.home_landing = true;
@@ -458,13 +481,20 @@ impl SonicLinuxApp {
                     thread_id,
                     reply,
                     tokens_est,
+                    tok_per_sec,
                 } => {
+                    if self.live_gen.thread_id == thread_id {
+                        self.live_gen.active = false;
+                        self.live_gen.partial_text.clear();
+                    }
+                    if let Some(tps) = tok_per_sec {
+                        self.runtime.decode_tok_per_sec = tps;
+                    }
                     if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
                         thr.tokens_used = thr.tokens_used.saturating_add(tokens_est);
                         thr.status = ThreadStatus::Completed;
                         thr.updated_at = Utc::now();
                         thr.next_action = "Review response".to_owned();
-                        // Remove any resolved EngineAction card for this turn
                         thr.timeline
                             .retain(|e| !matches!(e.kind, TimelineEntryKind::EngineAction { .. }));
                         let next_id = format!("tl-{}", thr.timeline.len() + 1);
@@ -477,12 +507,63 @@ impl SonicLinuxApp {
                         });
                     }
                 }
+                DaemonEvent::ChatStreamProgress { state } => {
+                    if state.tok_per_sec > 0.1 {
+                        self.runtime.decode_tok_per_sec = state.tok_per_sec;
+                    }
+                    self.live_gen = *state;
+                }
+                DaemonEvent::ThreadTitleGenerated { thread_id, title } => {
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id)
+                        && !title.trim().is_empty()
+                    {
+                        thr.title = title;
+                    }
+                }
+                DaemonEvent::ToolExecuted {
+                    thread_id,
+                    tool_name,
+                    target,
+                    allowed,
+                    exit_ok,
+                    output,
+                    duration_ms,
+                } => {
+                    let decision = if !allowed {
+                        "DENY (sandbox)"
+                    } else if exit_ok {
+                        "ALLOW"
+                    } else {
+                        "ALLOW (err)"
+                    };
+                    self.harness
+                        .audit_log
+                        .append(&format!("tool.{tool_name}"), &target, decision);
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        let next_id = format!("tl-{}", thr.timeline.len() + 1);
+                        thr.timeline.push(TimelineEntry {
+                            id: next_id,
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            kind: TimelineEntryKind::ToolCall {
+                                tool_name,
+                                target,
+                                exit_ok: allowed && exit_ok,
+                                duration_ms,
+                            },
+                            body: output,
+                            collapsed: false,
+                        });
+                    }
+                }
                 DaemonEvent::ChatEngineOffline {
                     thread_id,
                     model_name,
                     prompt,
                 } => {
                     self.runtime.server_online = false;
+                    if self.live_gen.thread_id == thread_id {
+                        self.live_gen.active = false;
+                    }
                     if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
                         thr.status = ThreadStatus::NeedsMe;
                         thr.next_action = "Load model to answer".to_owned();
@@ -1368,52 +1449,60 @@ impl SonicLinuxApp {
             );
         }
         self.home_landing = false;
-        let Some(thr) = self.inbox.selected_mut() else {
-            return;
-        };
-        if thr.timeline.is_empty() && thr.title.starts_with("New session") {
-            let mut chars = prompt.chars();
-            let clipped: String = chars.by_ref().take(54).collect();
-            thr.title = if chars.next().is_some() {
-                format!("{clipped}...")
-            } else {
-                clipped
+        let (thread_id, messages, policy, generate_title) = {
+            let Some(thr) = self.inbox.selected_mut() else {
+                return;
             };
-        }
-        let thread_id = thr.id.clone();
-        let ts = now.format("%H:%M").to_string();
-        let next_id = format!("tl-{}", thr.timeline.len() + 1);
-        thr.timeline.push(TimelineEntry {
-            id: next_id,
-            timestamp: ts,
-            kind: TimelineEntryKind::UserPrompt,
-            body: prompt.clone(),
-            collapsed: false,
-        });
-        thr.status = ThreadStatus::Running;
-        thr.updated_at = now;
-        thr.next_action = "Running local inference".to_owned();
-        let prompt_tokens = ((prompt.len() / 4) as u64).max(8);
-        thr.tokens_used = thr.tokens_used.saturating_add(prompt_tokens);
-
-        if has_real_model && !server_online {
-            // Engine is not loaded yet — present an interactive inline "Load model & answer"
-            // stage right in the chat timeline instead of a passive dead-end text message.
-            thr.status = ThreadStatus::NeedsMe;
-            thr.next_action = "Load model to answer".to_owned();
-            let action_id = format!("tl-{}", thr.timeline.len() + 1);
+            let is_first_user_turn = !thr
+                .timeline
+                .iter()
+                .any(|e| matches!(e.kind, TimelineEntryKind::UserPrompt));
+            if thr.timeline.is_empty() && thr.title.starts_with("New session") {
+                let mut chars = prompt.chars();
+                let clipped: String = chars.by_ref().take(54).collect();
+                thr.title = if chars.next().is_some() {
+                    format!("{clipped}...")
+                } else {
+                    clipped
+                };
+            }
+            let thread_id = thr.id.clone();
+            let ts = now.format("%H:%M").to_string();
+            let next_id = format!("tl-{}", thr.timeline.len() + 1);
             thr.timeline.push(TimelineEntry {
-                id: action_id,
-                timestamp: now.format("%H:%M").to_string(),
-                kind: TimelineEntryKind::EngineAction {
-                    model_name: model,
-                    pending_prompt: prompt,
-                },
-                body: String::new(),
+                id: next_id,
+                timestamp: ts,
+                kind: TimelineEntryKind::UserPrompt,
+                body: prompt.clone(),
                 collapsed: false,
             });
-            return;
-        }
+            thr.status = ThreadStatus::Running;
+            thr.updated_at = now;
+            thr.next_action = "Running local inference".to_owned();
+            let prompt_tokens = ((prompt.len() / 4) as u64).max(8);
+            thr.tokens_used = thr.tokens_used.saturating_add(prompt_tokens);
+
+            if has_real_model && !server_online {
+                thr.status = ThreadStatus::NeedsMe;
+                thr.next_action = "Load model to answer".to_owned();
+                let action_id = format!("tl-{}", thr.timeline.len() + 1);
+                thr.timeline.push(TimelineEntry {
+                    id: action_id,
+                    timestamp: now.format("%H:%M").to_string(),
+                    kind: TimelineEntryKind::EngineAction {
+                        model_name: model,
+                        pending_prompt: prompt,
+                    },
+                    body: String::new(),
+                    collapsed: false,
+                });
+                return;
+            }
+
+            let policy = thr.policy.clone();
+            let messages = build_thread_chat_messages(&thr.timeline, &policy, &self.workspace_root);
+            (thread_id, messages, policy, is_first_user_turn)
+        };
 
         if let Some(ref bridge) = self.bridge {
             if !has_real_model {
@@ -1423,10 +1512,14 @@ impl SonicLinuxApp {
             bridge.send(DaemonCommand::SendChat {
                 thread_id,
                 model,
+                messages,
                 prompt,
+                policy,
+                workspace_root: self.workspace_root.clone(),
                 speed_mode: speed,
+                generate_title,
             });
-        } else {
+        } else if let Some(thr) = self.inbox.selected_mut() {
             // Deterministic immediate response in headless test mode
             let reply_id = format!("tl-{}", thr.timeline.len() + 1);
             thr.timeline.push(TimelineEntry {
@@ -1480,6 +1573,36 @@ impl SonicLinuxApp {
             .append("engine.load", &entry.name, "ALLOW");
 
         if let Some(ref bridge) = self.bridge {
+            let pending_turn = pending_chat.map(|(tid, prompt)| {
+                let (messages, policy) = self
+                    .inbox
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| {
+                        (
+                            build_thread_chat_messages(
+                                &t.timeline,
+                                &t.policy,
+                                &self.workspace_root,
+                            ),
+                            t.policy.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        let p = self.default_thread_policy.clone();
+                        let m = build_thread_chat_messages(&[], &p, &self.workspace_root);
+                        (m, p)
+                    });
+                Box::new(PendingChatTurn {
+                    thread_id: tid,
+                    messages,
+                    prompt,
+                    policy,
+                    speed_mode: speed,
+                    generate_title: true,
+                })
+            });
             let spec = LoadEngineModelSpec {
                 model_name: entry.name,
                 model_path: entry.path,
@@ -1489,7 +1612,7 @@ impl SonicLinuxApp {
                 tier_arg,
                 ctx_tokens,
                 workspace_root: self.workspace_root.clone(),
-                pending_chat: pending_chat.map(|(tid, prompt)| (tid, prompt, speed)),
+                pending_chat: pending_turn,
             };
             bridge.send(DaemonCommand::LoadModelInEngine {
                 spec: Box::new(spec),
@@ -1651,15 +1774,21 @@ impl SonicLinuxApp {
     pub fn save_config_to_disk(&mut self) {
         self.config.engine.speculative_mtp_tree = self.speed_mode;
         self.config.engine.default_model = self.active_model().to_owned();
+        self.config.theme_id = Some(self.theme_mode.id().to_owned());
+        self.config.locale_code = Some(self.locale.code().to_owned());
+        self.config.default_thread_policy = Some(self.default_thread_policy.clone());
         match self.config.save_to_disk() {
             Ok(path) => {
+                let ts = Utc::now().format("%H:%M:%S").to_string();
+                self.config_saved_at = Some(ts.clone());
                 self.harness
                     .audit_log
                     .append("config.save", &path.display().to_string(), "ALLOW");
-                self.last_notice = Some(format!("Saved configuration to {}", path.display()));
+                self.last_notice = Some(format!("Saved settings to {} at {ts}", path.display()));
             }
             Err(err) => {
-                self.last_notice = Some(format!("Config save failed: {err}"));
+                self.config_saved_at = None;
+                self.last_notice = Some(format!("Could not save settings: {err}"));
             }
         }
     }

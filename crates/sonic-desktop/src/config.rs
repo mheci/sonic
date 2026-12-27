@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::inbox::SandboxProfile;
+use crate::inbox::{SandboxProfile, ThreadSandboxPolicy};
 
 /// KV-cache quantization format for extreme local LLM throughput & VRAM efficiency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -361,6 +361,12 @@ pub struct SonicConfig {
     pub local_model_dirs: Vec<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub theme_id: Option<String>,
+    #[serde(default)]
+    pub locale_code: Option<String>,
+    #[serde(default)]
+    pub default_thread_policy: Option<ThreadSandboxPolicy>,
 }
 
 impl SonicConfig {
@@ -407,6 +413,9 @@ impl SonicConfig {
             local_models: Vec::new(),
             local_model_dirs: Vec::new(),
             onboarding_completed: false,
+            theme_id: None,
+            locale_code: None,
+            default_thread_policy: None,
         }
     }
 
