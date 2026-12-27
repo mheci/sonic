@@ -45,6 +45,10 @@ public:
     int32_t eot_id() const { return eot_id_; }
     int32_t image_token_id() const { return image_id_; }
     int32_t audio_token_id() const { return audio_id_; }
+    int32_t boi_token_id() const { return boi_id_; }
+    int32_t eoi_token_id() const { return eoi_id_; }
+    int32_t boa_token_id() const { return boa_id_; }
+    int32_t eoa_token_id() const { return eoa_id_; }
     bool add_bos_default() const { return add_bos_; }
     ChatTemplateKind template_kind() const { return template_kind_; }
 
@@ -100,6 +104,10 @@ private:
     int32_t eot_id_ = -1;
     int32_t image_id_ = -1;
     int32_t audio_id_ = -1;
+    int32_t boi_id_ = -1;
+    int32_t eoi_id_ = -1;
+    int32_t boa_id_ = -1;
+    int32_t eoa_id_ = -1;
     bool add_bos_ = true;
     bool add_space_prefix_ = false;
     bool use_sp_space_ = true; // Use U+2581 '▁' for space

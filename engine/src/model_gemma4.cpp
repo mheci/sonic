@@ -2013,9 +2013,44 @@ Status Gemma4Model::forward(const ForwardRequest& req,
         acc_ms += ms;
     };
 
+    // Safe sliced F32 matmul that handles BOTH repacked (SuperTileQ4K/SuperTileQ6K)
+    // and raw weights for arbitrary M (never misinterprets repacked bytes as raw Q4_K/Q6_K!).
+    auto dispatch_matmul_f32_safe = [&](const ManagedTensor* t, const void* w_ptr,
+                                        const float* x_f32, float* y_f32,
+                                        int m_rows, int N, int K, float softcap = 0.0f) {
+        if (t->repacked && t->meta.dtype == DType::Q4_K) {
+            auto* q8_buf = d_q8_x_.as<kernels::BlockQ8_1>();
+            for (int off = 0; off < m_rows; off += 64) {
+                const int bs = std::min(64, m_rows - off);
+                kernels::quantize_f32_to_q8_1(x_f32 + static_cast<size_t>(off) * K, q8_buf, bs, K, stream);
+                kernels::matmul_repacked_q4_k_q8_1(w_ptr, q8_buf,
+                                                   y_f32 + static_cast<size_t>(off) * N,
+                                                   false, bs, N, K, stream);
+            }
+            if (softcap > 0.0f) kernels::softcap_f32(y_f32, softcap, static_cast<int64_t>(m_rows) * N, stream);
+            return;
+        }
+        if (t->repacked && t->meta.dtype == DType::Q6_K) {
+            const int max_bs = std::max(1, static_cast<int>(d_f16_x_scratch_.size() / (static_cast<size_t>(K) * 2)));
+            const int step = std::min(64, max_bs);
+            for (int off = 0; off < m_rows; off += step) {
+                const int bs = std::min(step, m_rows - off);
+                kernels::cast_f32_to_f16(x_f32 + static_cast<size_t>(off) * K,
+                                         d_f16_x_scratch_.data(), static_cast<int64_t>(bs) * K, stream);
+                kernels::matmul_repacked_q6_k_f16(w_ptr, d_f16_x_scratch_.data(),
+                                                  y_f32 + static_cast<size_t>(off) * N,
+                                                  false, bs, N, K, softcap, stream);
+            }
+            return;
+        }
+        kernels::matmul(w_ptr, t->meta.dtype, x_f32, y_f32, m_rows, N, K, ws, stream);
+        if (softcap > 0.0f) kernels::softcap_f32(y_f32, softcap, static_cast<int64_t>(m_rows) * N, stream);
+    };
+
     // Prefill CUDA Graph Capture for M=32..1024 (eliminates ~300-450 Windows WDDM kernel launch bubbles!)
     // Captures on 2nd call to a given (model, kv, M, start_pos, prune, skip) after call #1 tunes cublasLt plans.
     const bool can_prefill_graph = (all_compute_on_vram_ && !profile_e2e &&
+                                    req.d_raw_embeddings == nullptr &&
                                     M >= 32 && M <= 1024 &&
                                     (prune_shared || skip_shared_layers) &&
                                     (d_ple == 0 || !w_ple_tok_embd_ || ple_pruned_layout));
@@ -2228,7 +2263,9 @@ Status Gemma4Model::forward(const ForwardRequest& req,
         auto* q8 = d_q8_x_.as<kernels::BlockQ8_1>();
         auto* q8k = d_q8k_x_.as<kernels::BlockQ8_K>();
         const int cur_pad = (cur_rows + 15) & ~15;
-        const float* wq_row_sc = lw.wq->repacked ? kernels::lookup_int8_row_scales(lw.wq->gpu_ptr) : nullptr;
+        const float* wq_row_sc = (lw.wq->repacked && lw.wq->tier == TensorTier::VRAM && lw.wq->gpu_ptr)
+                                     ? kernels::lookup_int8_row_scales(lw.wq->gpu_ptr)
+                                     : nullptr;
         const bool use_int8_prefill = (cur_rows >= 128 && cur_pad <= 1024 && fp8_lt_ws_bytes >= 8ULL * 1024 * 1024 &&
                                        lw.wq->repacked && wq_row_sc != nullptr);
         const bool use_small_m_sliced = (!use_int8_prefill && cur_rows >= 17 && cur_rows < 32 &&
@@ -2568,8 +2605,8 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                 kernels::matmul_repacked_q4_k_q8_k(mem_->get_gpu_ptr(lw.wq, stream), q8k, d_q_.data(), false,
                                                    cur_rows, q_dim, cfg_.n_embd, stream);
             } else {
-                kernels::matmul(mem_->get_gpu_ptr(lw.wq, stream), lw.wq->meta.dtype,
-                                d_norm_.as<float>(), d_q_.as<float>(), cur_rows, q_dim, cfg_.n_embd, ws, stream);
+                dispatch_matmul_f32_safe(lw.wq, mem_->get_gpu_ptr(lw.wq, stream),
+                                         d_norm_.as<float>(), d_q_.as<float>(), cur_rows, q_dim, cfg_.n_embd);
             }
             kernels::rms_norm(d_q_.as<float>(),
                               static_cast<const float*>(mem_->get_gpu_ptr(lw.attn_q_norm, stream)),
@@ -2582,21 +2619,16 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                     kernels::matmul_repacked_q4_k_q8_k(mem_->get_gpu_ptr(lw.wk, stream), q8k, d_k_.data(), false,
                                                        cur_rows, kv_dim, cfg_.n_embd, stream);
                 } else {
-                    kernels::matmul(mem_->get_gpu_ptr(lw.wk, stream), lw.wk->meta.dtype,
-                                    d_norm_.as<float>(), d_k_.as<float>(), cur_rows, kv_dim, cfg_.n_embd, ws, stream);
+                    dispatch_matmul_f32_safe(lw.wk, mem_->get_gpu_ptr(lw.wk, stream),
+                                             d_norm_.as<float>(), d_k_.as<float>(), cur_rows, kv_dim, cfg_.n_embd);
                 }
                 if (lw.wv) {
                     if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q4_K) {
                         kernels::matmul_repacked_q4_k_q8_k(mem_->get_gpu_ptr(lw.wv, stream), q8k, d_v_.data(), false,
                                                            cur_rows, kv_dim, cfg_.n_embd, stream);
-                    } else if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q6_K) {
-                        kernels::cast_f32_to_f16(d_norm_.as<float>(), d_f16_x_scratch_.data(),
-                                                 static_cast<int64_t>(cur_rows) * cfg_.n_embd, stream);
-                        kernels::matmul_repacked_q6_k_f16(mem_->get_gpu_ptr(lw.wv, stream), d_f16_x_scratch_.data(),
-                                                          d_v_.data(), false, cur_rows, kv_dim, cfg_.n_embd, 0.0f, stream);
                     } else {
-                        kernels::matmul(mem_->get_gpu_ptr(lw.wv, stream), lw.wv->meta.dtype,
-                                        d_norm_.as<float>(), d_v_.as<float>(), cur_rows, kv_dim, cfg_.n_embd, ws, stream);
+                        dispatch_matmul_f32_safe(lw.wv, mem_->get_gpu_ptr(lw.wv, stream),
+                                                 d_norm_.as<float>(), d_v_.as<float>(), cur_rows, kv_dim, cfg_.n_embd);
                     }
                 } else {
                     SONIC_CUDA_CHECK(cudaMemcpyAsync(d_v_.data(), d_k_.data(),
@@ -2623,7 +2655,7 @@ Status Gemma4Model::forward(const ForwardRequest& req,
 
         mark0();
         bool wo_wrote_f16 = false;
-        const float* wo_row_sc = (use_int8_prefill && lw.wo->repacked)
+        const float* wo_row_sc = (use_int8_prefill && lw.wo->repacked && lw.wo->tier == TensorTier::VRAM && lw.wo->gpu_ptr)
                                      ? kernels::lookup_int8_row_scales(lw.wo->gpu_ptr)
                                      : nullptr;
         if (cur_rows <= 16) {
@@ -2707,9 +2739,9 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                                            d_hidden_.as<float>(), nullptr,
                                            cur_rows, cfg_.n_embd, cfg_.rms_eps, stream);
         } else {
-            kernels::matmul(mem_->get_gpu_ptr(lw.wo, stream), lw.wo->meta.dtype,
-                            d_attn_out_.as<float>(), d_proj_out_.as<float>(),
-                            cur_rows, cfg_.n_embd, q_dim, ws, stream);
+            dispatch_matmul_f32_safe(lw.wo, mem_->get_gpu_ptr(lw.wo, stream),
+                                     d_attn_out_.as<float>(), d_proj_out_.as<float>(),
+                                     cur_rows, cfg_.n_embd, q_dim);
             kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
                                            static_cast<const float*>(mem_->get_gpu_ptr(lw.post_attn_norm, stream)),
                                            d_hidden_.as<float>(), nullptr,
@@ -2724,11 +2756,11 @@ Status Gemma4Model::forward(const ForwardRequest& req,
         bool ffn_norm_done = false;
         const float* post_ffw_scale = (d_ple > 0 && lw.ple_inp_gate) ? nullptr :
             (lw.layer_out_scale ? static_cast<const float*>(mem_->get_gpu_ptr(lw.layer_out_scale, stream)) : nullptr);
-        const float* ffn_g_sc = (use_int8_prefill && lw.ffn_gate->repacked)
+        const float* ffn_g_sc = (use_int8_prefill && lw.ffn_gate->repacked && lw.ffn_gate->tier == TensorTier::VRAM && lw.ffn_gate->gpu_ptr)
                                     ? kernels::lookup_int8_row_scales(lw.ffn_gate->gpu_ptr) : nullptr;
-        const float* ffn_u_sc = (use_int8_prefill && lw.ffn_up->repacked)
+        const float* ffn_u_sc = (use_int8_prefill && lw.ffn_up->repacked && lw.ffn_up->tier == TensorTier::VRAM && lw.ffn_up->gpu_ptr)
                                     ? kernels::lookup_int8_row_scales(lw.ffn_up->gpu_ptr) : nullptr;
-        const float* ffn_d_sc = (use_int8_prefill && lw.ffn_down->repacked)
+        const float* ffn_d_sc = (use_int8_prefill && lw.ffn_down->repacked && lw.ffn_down->tier == TensorTier::VRAM && lw.ffn_down->gpu_ptr)
                                     ? kernels::lookup_int8_row_scales(lw.ffn_down->gpu_ptr) : nullptr;
         if (cur_rows <= 16) {
             kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
@@ -2877,17 +2909,17 @@ Status Gemma4Model::forward(const ForwardRequest& req,
             kernels::rms_norm(d_hidden_.as<float>(),
                               static_cast<const float*>(mem_->get_gpu_ptr(lw.ffn_norm, stream)),
                               d_norm_.as<float>(), cur_rows, cfg_.n_embd, cfg_.rms_eps, 1.0f, stream);
-            kernels::matmul(mem_->get_gpu_ptr(lw.ffn_gate, stream), lw.ffn_gate->meta.dtype,
-                            d_norm_.as<float>(), d_ffn_gate_.as<float>(),
-                            cur_rows, cfg_.n_ff, cfg_.n_embd, ws, stream);
-            kernels::matmul(mem_->get_gpu_ptr(lw.ffn_up, stream), lw.ffn_up->meta.dtype,
-                            d_norm_.as<float>(), d_ffn_up_.as<float>(),
-                            cur_rows, cfg_.n_ff, cfg_.n_embd, ws, stream);
+            dispatch_matmul_f32_safe(lw.ffn_gate, mem_->get_gpu_ptr(lw.ffn_gate, stream),
+                                     d_norm_.as<float>(), d_ffn_gate_.as<float>(),
+                                     cur_rows, cfg_.n_ff, cfg_.n_embd);
+            dispatch_matmul_f32_safe(lw.ffn_up, mem_->get_gpu_ptr(lw.ffn_up, stream),
+                                     d_norm_.as<float>(), d_ffn_up_.as<float>(),
+                                     cur_rows, cfg_.n_ff, cfg_.n_embd);
             kernels::geglu_f32(d_ffn_gate_.as<float>(), d_ffn_up_.as<float>(),
                                d_ffn_gate_.as<float>(), static_cast<int64_t>(cur_rows) * cfg_.n_ff, stream);
-            kernels::matmul(mem_->get_gpu_ptr(lw.ffn_down, stream), lw.ffn_down->meta.dtype,
-                            d_ffn_gate_.as<float>(), d_proj_out_.as<float>(),
-                            cur_rows, cfg_.n_embd, cfg_.n_ff, ws, stream);
+            dispatch_matmul_f32_safe(lw.ffn_down, mem_->get_gpu_ptr(lw.ffn_down, stream),
+                                     d_ffn_gate_.as<float>(), d_proj_out_.as<float>(),
+                                     cur_rows, cfg_.n_embd, cfg_.n_ff);
         }
         if (!ffn_norm_done) {
             if (ffn_wrote_f16) {
@@ -2911,9 +2943,9 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                                       ? (d_ple_tok_.as<float>() + static_cast<size_t>(il - n_kv_from_start) * d_ple)
                                       : (d_ple_all_.as<float>() + (static_cast<size_t>(il) * M + ple_tok_offset) * d_ple);
             const float* out_sc = lw.layer_out_scale ? static_cast<const float*>(mem_->get_gpu_ptr(lw.layer_out_scale, stream)) : nullptr;
-            const float* ple_g_sc = (use_int8_prefill && lw.ple_inp_gate->repacked)
+            const float* ple_g_sc = (use_int8_prefill && lw.ple_inp_gate->repacked && lw.ple_inp_gate->tier == TensorTier::VRAM && lw.ple_inp_gate->gpu_ptr)
                                         ? kernels::lookup_int8_row_scales(lw.ple_inp_gate->gpu_ptr) : nullptr;
-            const float* ple_p_sc = (use_int8_prefill && lw.ple_proj->repacked)
+            const float* ple_p_sc = (use_int8_prefill && lw.ple_proj->repacked && lw.ple_proj->tier == TensorTier::VRAM && lw.ple_proj->gpu_ptr)
                                         ? kernels::lookup_int8_row_scales(lw.ple_proj->gpu_ptr) : nullptr;
             bool ple_wrote_f16 = false;
             bool ple_norm_done = false;
@@ -3000,9 +3032,9 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                     kernels::matmul_repacked_q4_k_q8k_v3(mem_->get_gpu_ptr(lw.ple_inp_gate, stream), q8k,
                                                          d_ple_gate_.data(), false, cur_rows, d_ple, cfg_.n_embd, stream);
                 } else {
-                    kernels::matmul(mem_->get_gpu_ptr(lw.ple_inp_gate, stream), lw.ple_inp_gate->meta.dtype,
-                                    d_hidden_.as<float>(), d_ple_gate_.as<float>(),
-                                    cur_rows, d_ple, cfg_.n_embd, ws, stream);
+                    dispatch_matmul_f32_safe(lw.ple_inp_gate, mem_->get_gpu_ptr(lw.ple_inp_gate, stream),
+                                             d_hidden_.as<float>(), d_ple_gate_.as<float>(),
+                                             cur_rows, d_ple, cfg_.n_embd);
                 }
                 kernels::gelu_mul_f32(d_ple_gate_.as<float>(), ple_il,
                                       static_cast<int64_t>(cur_rows) * d_ple, stream);
@@ -3014,15 +3046,16 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                     kernels::quantize_f32_to_q8_k(d_ple_gate_.as<float>(), q8k, cur_rows, d_ple, stream);
                     kernels::matmul_repacked_q4_k_q8k_v3(mem_->get_gpu_ptr(lw.ple_proj, stream), q8k,
                                                          d_proj_out_.data(), false, cur_rows, cfg_.n_embd, d_ple, stream);
-                } else if (lw.ple_proj->repacked && lw.ple_proj->meta.dtype == DType::Q6_K) {
+                } else if (lw.ple_proj->repacked && lw.ple_proj->meta.dtype == DType::Q6_K &&
+                           d_f16_x_scratch_.size() >= static_cast<size_t>(cur_rows) * d_ple * 2) {
                     kernels::cast_f32_to_f16(d_ple_gate_.as<float>(), d_f16_x_scratch_.data(),
                                              static_cast<int64_t>(cur_rows) * d_ple, stream);
                     kernels::matmul_repacked_q6_k_tc_v3(mem_->get_gpu_ptr(lw.ple_proj, stream), d_f16_x_scratch_.data(),
                                                         d_proj_out_.as<float>(), cur_rows, cfg_.n_embd, d_ple, 0.0f, stream);
                 } else {
-                    kernels::matmul(mem_->get_gpu_ptr(lw.ple_proj, stream), lw.ple_proj->meta.dtype,
-                                    d_ple_gate_.as<float>(), d_proj_out_.as<float>(),
-                                    cur_rows, cfg_.n_embd, d_ple, ws, stream);
+                    dispatch_matmul_f32_safe(lw.ple_proj, mem_->get_gpu_ptr(lw.ple_proj, stream),
+                                             d_ple_gate_.as<float>(), d_proj_out_.as<float>(),
+                                             cur_rows, cfg_.n_embd, d_ple);
                 }
             }
             if (!ple_norm_done) {
@@ -3077,20 +3110,17 @@ Status Gemma4Model::forward(const ForwardRequest& req,
                                       d_h_nextn_.as<float>(), q8, d_f16_x_scratch_.data(),
                                       d_logits_.as<float>(), out_rows, cfg_.n_vocab, cfg_.n_embd,
                                       ws, stream, cfg_.final_logit_softcapping);
-        } else if (w_output_->repacked && w_output_->meta.dtype == DType::Q6_K) {
+        } else if (w_output_->repacked && w_output_->meta.dtype == DType::Q6_K &&
+                   d_f16_x_scratch_.size() >= static_cast<size_t>(out_rows) * cfg_.n_embd * 2) {
             kernels::cast_f32_to_f16(d_h_nextn_.as<float>(), d_f16_x_scratch_.data(),
                                      static_cast<int64_t>(out_rows) * cfg_.n_embd, stream);
             kernels::matmul_repacked_q6_k_f16(mem_->get_gpu_ptr(w_output_, stream), d_f16_x_scratch_.data(),
                                               d_logits_.data(), false, out_rows, cfg_.n_vocab, cfg_.n_embd,
                                               cfg_.final_logit_softcapping, stream);
         } else {
-            kernels::matmul(mem_->get_gpu_ptr(w_output_, stream), w_output_->meta.dtype,
-                            d_h_nextn_.as<float>(), d_logits_.as<float>(),
-                            out_rows, cfg_.n_vocab, cfg_.n_embd, ws, stream);
-            if (cfg_.final_logit_softcapping > 0.0f) {
-                kernels::softcap_f32(d_logits_.as<float>(), cfg_.final_logit_softcapping,
-                                     static_cast<int64_t>(out_rows) * cfg_.n_vocab, stream);
-            }
+            dispatch_matmul_f32_safe(w_output_, mem_->get_gpu_ptr(w_output_, stream),
+                                     d_h_nextn_.as<float>(), d_logits_.as<float>(),
+                                     out_rows, cfg_.n_vocab, cfg_.n_embd, cfg_.final_logit_softcapping);
         }
         mark1(t_lm);
     }

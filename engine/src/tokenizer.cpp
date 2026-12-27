@@ -517,9 +517,14 @@ void Tokenizer::build_indices() {
     }
 
     image_id_ = find_id("<|image|>");
-    if (image_id_ < 0) image_id_ = find_id("<|image>");
+    boi_id_   = find_id("<|image>");
+    eoi_id_   = find_id("<image|>");
+    if (image_id_ < 0) image_id_ = boi_id_;
+
     audio_id_ = find_id("<|audio|>");
-    if (audio_id_ < 0) audio_id_ = find_id("<|audio>");
+    boa_id_   = find_id("<|audio>");
+    eoa_id_   = find_id("<audio|>");
+    if (audio_id_ < 0) audio_id_ = boa_id_;
 }
 
 bool Tokenizer::is_eos(int32_t id) const {

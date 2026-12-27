@@ -505,11 +505,16 @@ Status SonicEngine::prefill_prompt_with_multimodal(
     }
 
     // Multimodal sequence assembly: replace <|image|> / <|audio|> marker tokens with
-    // projected 2560-d GPU embeddings while keeping text tokens scaled by sqrt(n_embd)!
+    // Gemma 4 BOI/EOI (<|image> ... <image|>) / BOA/EOA (<|audio> ... <audio|>) framing
+    // around projected 2560-d GPU embeddings while keeping text tokens scaled by sqrt(n_embd)!
     kv_.clear();
     const int d = model_->config().n_embd;
     const int32_t img_tok = tokenizer_.image_token_id();
     const int32_t aud_tok = tokenizer_.audio_token_id();
+    const int32_t boi_tok = tokenizer_.boi_token_id();
+    const int32_t eoi_tok = tokenizer_.eoi_token_id();
+    const int32_t boa_tok = tokenizer_.boa_token_id();
+    const int32_t eoa_tok = tokenizer_.eoa_token_id();
 
     std::vector<int32_t> expanded_tokens;
     std::vector<uint8_t> is_raw_mask;
@@ -520,66 +525,85 @@ Status SonicEngine::prefill_prompt_with_multimodal(
     };
     std::vector<SliceCopy> copies;
 
+    auto append_mm_slice = [&](const MultimodalEmbeddings& emb, int32_t open_tok, int32_t close_tok, int32_t marker_tok) {
+        const bool emit_open = (open_tok >= 0 && open_tok != marker_tok &&
+                                (expanded_tokens.empty() || expanded_tokens.back() != open_tok));
+        if (emit_open) {
+            expanded_tokens.push_back(open_tok);
+            is_raw_mask.push_back(0);
+        }
+        copies.push_back({static_cast<int>(expanded_tokens.size()), emb.d_embeddings.as<float>(), emb.n_tokens});
+        for (int r = 0; r < emb.n_tokens; ++r) {
+            expanded_tokens.push_back(0);
+            is_raw_mask.push_back(1);
+        }
+        if (close_tok >= 0 && close_tok != marker_tok) {
+            expanded_tokens.push_back(close_tok);
+            is_raw_mask.push_back(0);
+        }
+    };
+
     size_t img_idx = 0;
     size_t aud_idx = 0;
     for (int32_t tok : prompt_tokens) {
         if (img_tok >= 0 && tok == img_tok && img_idx < images.size()) {
-            const auto& emb = images[img_idx++];
-            copies.push_back({static_cast<int>(expanded_tokens.size()), emb.d_embeddings.as<float>(), emb.n_tokens});
-            for (int r = 0; r < emb.n_tokens; ++r) {
-                expanded_tokens.push_back(0);
-                is_raw_mask.push_back(1);
-            }
+            append_mm_slice(images[img_idx++], boi_tok, eoi_tok, img_tok);
         } else if (aud_tok >= 0 && tok == aud_tok && aud_idx < audios.size()) {
-            const auto& emb = audios[aud_idx++];
-            copies.push_back({static_cast<int>(expanded_tokens.size()), emb.d_embeddings.as<float>(), emb.n_tokens});
-            for (int r = 0; r < emb.n_tokens; ++r) {
-                expanded_tokens.push_back(0);
-                is_raw_mask.push_back(1);
-            }
+            append_mm_slice(audios[aud_idx++], boa_tok, eoa_tok, aud_tok);
         } else {
             expanded_tokens.push_back(tok);
             is_raw_mask.push_back(0);
         }
     }
 
-    // If user passed images/audios without explicit markers, prepend them after BOS
+    // If user passed images/audios without explicit markers, append them cleanly framed
     while (img_idx < images.size()) {
-        const auto& emb = images[img_idx++];
-        copies.push_back({static_cast<int>(expanded_tokens.size()), emb.d_embeddings.as<float>(), emb.n_tokens});
-        for (int r = 0; r < emb.n_tokens; ++r) {
-            expanded_tokens.push_back(0);
-            is_raw_mask.push_back(1);
-        }
+        append_mm_slice(images[img_idx++], boi_tok, eoi_tok, img_tok);
     }
     while (aud_idx < audios.size()) {
-        const auto& emb = audios[aud_idx++];
-        copies.push_back({static_cast<int>(expanded_tokens.size()), emb.d_embeddings.as<float>(), emb.n_tokens});
-        for (int r = 0; r < emb.n_tokens; ++r) {
-            expanded_tokens.push_back(0);
-            is_raw_mask.push_back(1);
-        }
+        append_mm_slice(audios[aud_idx++], boa_tok, eoa_tok, aud_tok);
     }
 
+    // Chunk multimodal prefill into CHUNK=1024 slices (matching text-only prefill!)
+    // so scratch buffers never explode on 4K-128K multimodal contexts and every chunk
+    // stays on the verified 121 TOPS INT8 TC / repacked fast paths.
     const int total = static_cast<int>(expanded_tokens.size());
-    d_mm_mixed_.allocate(static_cast<size_t>(total) * d * sizeof(float));
-    for (const auto& c : copies) {
-        SONIC_CUDA_CHECK(cudaMemcpyAsync(
-            d_mm_mixed_.as<float>() + static_cast<size_t>(c.dst_row) * d,
-            c.src_gpu,
-            static_cast<size_t>(c.n_rows) * d * sizeof(float),
-            cudaMemcpyDeviceToDevice, compute_stream_.get()));
-    }
+    constexpr int CHUNK = 1024;
+    const int chunk_cap = std::min(total, CHUNK);
+    d_mm_mixed_.allocate(static_cast<size_t>(chunk_cap) * d * sizeof(float));
 
-    ForwardRequest req;
-    req.tokens = expanded_tokens.data();
-    req.d_raw_embeddings = d_mm_mixed_.as<float>();
-    req.is_raw_embd_mask = is_raw_mask.data();
-    req.n_tokens = total;
-    req.start_pos = 0;
-    req.return_all_logits = false;
-    Status st = model_->forward(req, kv_, compute_stream_.get(), out_fwd);
-    if (!st) return st;
+    for (int off = 0; off < total; off += CHUNK) {
+        const int n = std::min(CHUNK, total - off);
+        bool chunk_has_mm = false;
+        for (const auto& c : copies) {
+            const int c_start = c.dst_row;
+            const int c_end   = c.dst_row + c.n_rows;
+            const int ov_start = std::max(off, c_start);
+            const int ov_end   = std::min(off + n, c_end);
+            if (ov_start < ov_end) {
+                chunk_has_mm = true;
+                const int copy_rows = ov_end - ov_start;
+                const int dst_local = ov_start - off;
+                const int src_local = ov_start - c_start;
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(
+                    d_mm_mixed_.as<float>() + static_cast<size_t>(dst_local) * d,
+                    c.src_gpu + static_cast<size_t>(src_local) * d,
+                    static_cast<size_t>(copy_rows) * d * sizeof(float),
+                    cudaMemcpyDeviceToDevice, compute_stream_.get()));
+            }
+        }
+
+        ForwardRequest req;
+        req.tokens = expanded_tokens.data() + off;
+        req.d_raw_embeddings = chunk_has_mm ? d_mm_mixed_.as<float>() : nullptr;
+        req.is_raw_embd_mask = chunk_has_mm ? (is_raw_mask.data() + off) : nullptr;
+        req.n_tokens = n;
+        req.start_pos = off;
+        req.return_all_logits = false;
+        req.skip_logits = (off + n < total);
+        Status st = model_->forward(req, kv_, compute_stream_.get(), out_fwd);
+        if (!st) return st;
+    }
     last_prompt_tokens_ = expanded_tokens;
     return Status::Ok();
 }
@@ -637,6 +661,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
     const auto t_pp1 = std::chrono::steady_clock::now();
 
     out.prefix_cached_tokens = cached;
+    out.prompt_tokens = static_cast<int>(last_prompt_tokens_.size());
     out.prefill_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
     const int computed_pp = std::max(1, static_cast<int>(last_prompt_tokens_.size()) - cached);
     out.prefill_tok_per_sec = (out.prefill_ms > 0.0) ? (computed_pp * 1000.0 / out.prefill_ms) : 0.0;
