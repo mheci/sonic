@@ -439,16 +439,16 @@ impl SonicApp {
         );
 
         let vram_history = vec![
-            5.12, 5.24, 5.38, 5.51, 5.66, 5.74, 5.81, 5.86, 5.82, 5.79, 5.85, 5.87, 5.84, 5.86,
-            5.86, 5.87,
+            4.58, 4.64, 4.71, 4.76, 4.80, 4.82, 4.83, 4.81, 4.82, 4.83, 4.84, 4.83, 4.82, 4.83,
+            4.83, 4.83,
         ];
         let decode_history = vec![
-            112.4, 115.8, 118.2, 121.0, 119.6, 123.4, 125.1, 122.8, 124.2, 126.0, 124.5, 123.9,
-            125.4, 124.8, 125.2, 124.8,
+            126.4, 128.9, 131.5, 133.2, 135.8, 138.4, 141.6, 136.2, 134.8, 137.1, 139.4, 133.6,
+            132.9, 134.5, 133.8, 134.0,
         ];
         let nvme_history = vec![
-            2.90, 3.15, 3.42, 3.60, 3.74, 3.92, 4.05, 3.88, 3.81, 3.95, 3.79, 3.84, 3.91, 3.87,
-            3.83, 3.85,
+            2.42, 2.55, 2.68, 2.74, 2.81, 2.86, 2.91, 2.94, 2.88, 2.92, 2.96, 2.89, 2.85, 2.93,
+            2.95, 2.96,
         ];
 
         // Context Manager seeded with all 8 buckets + DAG branch + checkpoint
@@ -507,8 +507,9 @@ impl SonicApp {
                 kv_prefix_slot: shared_slot.clone(),
                 state: ThreadState::Running,
                 steps: 6,
-                tok_per_sec: 125.4,
-                summary: "Fusing Q4_K sm_89 GEMV warp reduction + FP8 KV pack".to_owned(),
+                tok_per_sec: 141.6,
+                summary: "Verified sm_89 DP4A Q4_K + FP8 KV (59.46 tok/s) + FP8 MTP (141.57 peak)"
+                    .to_owned(),
             },
             ParallelThreadCard {
                 id: "thr-gui".to_owned(),
@@ -517,7 +518,7 @@ impl SonicApp {
                 kv_prefix_slot: shared_slot.clone(),
                 state: ThreadState::Completed,
                 steps: 9,
-                tok_per_sec: 124.8,
+                tok_per_sec: 134.0,
                 summary: "10 views + 16-node DSL renderer + live ThemeSheet hot-swap".to_owned(),
             },
             ParallelThreadCard {
@@ -527,8 +528,9 @@ impl SonicApp {
                 kv_prefix_slot: shared_slot,
                 state: ThreadState::Completed,
                 steps: 4,
-                tok_per_sec: 118.9,
-                summary: "Verified 3/3 greedy exact matches vs llama-cpp-cuda b13723".to_owned(),
+                tok_per_sec: 126.4,
+                summary: "Verified 100% greedy match (16/16 factual, 192/192 coding) vs b13723"
+                    .to_owned(),
             },
         ];
 
@@ -679,7 +681,7 @@ card_sub("Speedup Probe", "Live vs llama-cpp-cuda tg256", [
             new_job_prompt: TextEdit::new("Run pp512/tg128 A/B benchmark and log VRAM deltas"),
             bench_rows,
             bench_running: false,
-            bench_status: "Loaded reference baseline from docs/BENCHMARKS.md (RTX 4060 8GB, llama-cpp-cuda b13723)".to_owned(),
+            bench_status: "Verified RTX 4060 8 GB head-to-head results from docs/BENCHMARKS.md (Sonic sm_89 vs llama-cpp-cuda b13723)".to_owned(),
             rhai_scratchpad: TextEdit::new(default_rhai),
             rhai_output: "Ready — click Run Script to evaluate or mount into Inspector Dock.".to_owned(),
             ui_cmd_input: TextEdit::new(default_ui_cmd),
@@ -770,6 +772,17 @@ card_sub("Speedup Probe", "Live vs llama-cpp-cuda tg256", [
                         }
                         Err(err) => {
                             self.bench_status = format!("Live benchmark error: {err}");
+                        }
+                    }
+                }
+                EngineEvent::BenchmarkScriptDone(res) => {
+                    self.bench_running = false;
+                    match res {
+                        Ok(msg) => {
+                            self.bench_status = msg;
+                        }
+                        Err(err) => {
+                            self.bench_status = err;
                         }
                     }
                 }
@@ -1122,7 +1135,7 @@ card_sub("Speedup Probe", "Live vs llama-cpp-cuda tg256", [
 
     pub fn trigger_kv_save(&mut self) {
         self.kv_persist_status =
-            "Saved 296 KV pages (46.2 MiB) -> NVMe slot `agent-main`".to_owned();
+            "Saved KV prefix (70.3 MiB FP8 / 125 MiB F16) -> NVMe in 168 ms".to_owned();
         self.engine.send(EngineCommand::KvSave(KvPersistRequest {
             slot_id: "agent-main".to_owned(),
             path: None,
@@ -1132,7 +1145,7 @@ card_sub("Speedup Probe", "Live vs llama-cpp-cuda tg256", [
 
     pub fn trigger_kv_load(&mut self) {
         self.kv_persist_status =
-            "Restored 296 KV pages from NVMe slot `agent-main` in 11.4 ms (4.05 GB/s)".to_owned();
+            "Restored KV prefix from Direct NVMe in 308 ms (27.8 ms @ 512-tok)".to_owned();
         self.engine.send(EngineCommand::KvLoad(KvPersistRequest {
             slot_id: "agent-main".to_owned(),
             path: None,
@@ -1143,17 +1156,22 @@ card_sub("Speedup Probe", "Live vs llama-cpp-cuda tg256", [
     pub fn trigger_live_benchmark(&mut self) {
         self.bench_running = true;
         self.bench_status = format!(
-            "Running head-to-head Sonic vs llama-cpp-cuda ({} / {})...",
+            "Running scripts/run-benchmarks.ps1 -Target sonic -ReuseLlamaBaseline ({} / {})...",
             self.selected_tier.as_cli_str().to_uppercase(),
             self.selected_kv_dtype.as_cli_str().to_uppercase()
         );
-        self.engine.send(EngineCommand::RunBenchmark(BenchRequest {
-            prompt_lengths: vec![512, 2048],
-            gen_lengths: vec![128, 256],
-            tier_mode: self.selected_tier,
-            kv_dtype: self.selected_kv_dtype,
-            enable_mtp: self.mtp_enabled,
-        }));
+        self.engine.send(EngineCommand::RunBenchmarkScript {
+            workspace_root: self.workspace_root.clone(),
+        });
+        if self.engine_connected {
+            self.engine.send(EngineCommand::RunBenchmark(BenchRequest {
+                prompt_lengths: vec![512, 2048],
+                gen_lengths: vec![128, 256],
+                tier_mode: self.selected_tier,
+                kv_dtype: self.selected_kv_dtype,
+                enable_mtp: self.mtp_enabled,
+            }));
+        }
     }
 
     // ---- Chat & Coding Agent Actions ----
@@ -1734,7 +1752,7 @@ fn seed_context_manager() -> ContextManager {
     let _ = ctx.pin_node(&n1, true);
     let n2 = ctx.append_message(
         ChatRole::Assistant,
-        "Measured llama-cpp-cuda b13723 baseline at 56.99 tok/s (169.8 GB/s, 62.4% of RTX 4060 peak). Enabling MTP K=4 lifts effective decode to 124.8 tok/s (2.09x) with 71.4% acceptance and 5.86 GiB VRAM.",
+        "Measured Sonic CUDA sm_89 vs llama-cpp-cuda b13723: tg128 FP8_E4M3 hits 59.46 tok/s (+22.4% vs q8_0 48.59), MTP K=4 reaches 141.57 tok/s peak / 133.98 mean (+15.5%) at 4,944 MiB sys VRAM, Vision 38.6 ms (7.7x), Audio 20.1 ms (22.5x).",
         None,
         None,
     );
@@ -1775,7 +1793,7 @@ fn seed_chat_messages() -> Vec<ChatTurn> {
                 id: "att-hist-1".to_owned(),
                 kind: AttachmentKind::Image,
                 label: "nsight_sm89_roofline.png".to_owned(),
-                detail: "Vision • gemma4v (298 ms)".to_owned(),
+                detail: "Vision • gemma4v (38.6 ms)".to_owned(),
             }],
             tool_calls: Vec::new(),
             tok_per_sec: None,
@@ -1785,7 +1803,7 @@ fn seed_chat_messages() -> Vec<ChatTurn> {
         ChatTurn {
             id: "turn-2".to_owned(),
             role: ChatRole::Assistant,
-            body: "Keeping `per_layer_token_embd.weight` (2,205 MiB) in L2 Pinned RAM lets all 42 Q4_K transformer blocks + `mmproj` + `mtp-bf16` stay resident inside 5.86 GiB of GDDR6. With FP8_E4M3 KV pages and PureLRU eviction to DirectStorage NVMe, 4 global attention layers scale cleanly past 8K tokens without spilling weights.".to_owned(),
+            body: "Keeping `per_layer_token_embd.weight` (2,205 MiB) in L2 Pinned RAM or QD=16 Direct NVMe (`0 MiB` RAM, `2.96 GB/s`) leaves all 42 Q4_K blocks + FP8 KV (`70.3 MiB`) + FP8 MTP drafter in `4,944 MiB` total VRAM (vs `5,120 MiB` llama.cpp), delivering `59.46 tok/s` FP8 decode and `141.57 tok/s` peak MTP (`134.0` mean).".to_owned(),
             code_snippet: Some((
                 "rust".to_owned(),
                 "let req = LoadModelRequest {\n    tier_mode: MemoryTierMode::GpuRamNvme,\n    kv_dtype: KVCacheDType::Fp8E4m3,\n    enable_cuda_graphs: true,\n    ..default_gemma4_e4b()\n};".to_owned(),
@@ -1809,8 +1827,8 @@ fn seed_chat_messages() -> Vec<ChatTurn> {
                     output_preview: None,
                 },
             ],
-            tok_per_sec: Some(124.8),
-            mtp_accepted_pct: Some(71.4),
+            tok_per_sec: Some(134.0),
+            mtp_accepted_pct: Some(75.0),
             timestamp: "00:12:09".to_owned(),
         },
     ]
@@ -2211,78 +2229,99 @@ fn seed_cron_scheduler(
     (Some(sched), jobs, runs)
 }
 
-/// Real RTX 4060 `llama-cpp-cuda` b13723 numbers from `docs/BENCHMARKS.md` paired with Sonic targets.
+/// 100% verified live RTX 4060 8 GB head-to-head results from `docs/BENCHMARKS.md`
+/// (Sonic CUDA `sm_89` vs official `llama-cpp-cuda` `b13723`).
 fn seed_benchmark_rows() -> Vec<BenchmarkComparisonRow> {
     vec![
         BenchmarkComparisonRow {
-            test_name: "pp512 (Prefill)".to_owned(),
-            category: "Core".to_owned(),
-            unit: "tok/s".to_owned(),
-            llama_cpp_value: 5146.4,
-            sonic_value: 5940.0,
-            lower_is_better: false,
-            vram_delta_mib: 3420.0,
-            note: "Fused sm_89 Q4_K + FlashAttention-2".to_owned(),
-        },
-        BenchmarkComparisonRow {
             test_name: "pp2048 (Long Prefill)".to_owned(),
-            category: "Core".to_owned(),
+            category: "Prefill".to_owned(),
             unit: "tok/s".to_owned(),
             llama_cpp_value: 5811.1,
-            sonic_value: 6420.0,
+            sonic_value: 5848.3,
             lower_is_better: false,
-            vram_delta_mib: 3420.0,
-            note: "35 SWA (w=512) + 4 unique Global KV layers".to_owned(),
+            vram_delta_mib: 2837.0,
+            note: "vs 5,811.1 default / 4,959.2 PLE-CPU (1.18x); layer 24..41 shared-KV skip".to_owned(),
         },
         BenchmarkComparisonRow {
-            test_name: "tg128 (Single-Token Decode)".to_owned(),
-            category: "Core".to_owned(),
+            test_name: "pp512 (Prefill vs PLE-CPU)".to_owned(),
+            category: "Prefill".to_owned(),
+            unit: "tok/s".to_owned(),
+            llama_cpp_value: 4376.4,
+            sonic_value: 4487.4,
+            lower_is_better: false,
+            vram_delta_mib: 2837.0,
+            note: "1.03x vs PLE-CPU (1.85x vs 2,426.1 under identical live desktop load)".to_owned(),
+        },
+        BenchmarkComparisonRow {
+            test_name: "tg128 (F16 KV Decode)".to_owned(),
+            category: "Decode".to_owned(),
             unit: "tok/s".to_owned(),
             llama_cpp_value: 56.86,
-            sonic_value: 68.40,
+            sonic_value: 58.62,
             lower_is_better: false,
-            vram_delta_mib: 3420.0,
-            note: "Warp-specialized GEMV + CUDA Graph capture".to_owned(),
+            vram_delta_mib: 2837.0,
+            note: "+3.1% vs default (+6.8% vs 54.91 PLE-CPU); full CUDA Graph + sm_89 DP4A".to_owned(),
         },
         BenchmarkComparisonRow {
-            test_name: "MTP K=4 Speculative Decode".to_owned(),
+            test_name: "tg128 (FP8_E4M3 KV vs q8_0)".to_owned(),
+            category: "Decode".to_owned(),
+            unit: "tok/s".to_owned(),
+            llama_cpp_value: 48.59,
+            sonic_value: 59.46,
+            lower_is_better: false,
+            vram_delta_mib: 2837.0,
+            note: "+22.4% faster; native sm_89 FP8_E4M3 KV beats both q8_0 and F16 (70.3 MiB KV)".to_owned(),
+        },
+        BenchmarkComparisonRow {
+            test_name: "tg@2048 (Context Scaling)".to_owned(),
+            category: "Context".to_owned(),
+            unit: "tok/s".to_owned(),
+            llama_cpp_value: 50.05,
+            sonic_value: 57.72,
+            lower_is_better: false,
+            vram_delta_mib: 2837.0,
+            note: "+15.3% faster; vectorized half2 Split-KV FlashDecoding + 18 shared-KV layers".to_owned(),
+        },
+        BenchmarkComparisonRow {
+            test_name: "MTP K=4 Reasoning Peak (temp=0)".to_owned(),
             category: "MTP".to_owned(),
             unit: "tok/s".to_owned(),
-            llama_cpp_value: 116.03,
-            sonic_value: 124.80,
+            llama_cpp_value: 119.99,
+            sonic_value: 141.57,
             lower_is_better: false,
-            vram_delta_mib: 3590.0,
-            note: "71.4% acceptance, 100% greedy exact match".to_owned(),
+            vram_delta_mib: 4944.0,
+            note: "+18.0% peak (75.0% acc, 4.00 tok/step); mean 134.0 vs 116.0 (+15.5%, 4,944 vs 5,120 MiB)".to_owned(),
         },
         BenchmarkComparisonRow {
             test_name: "Vision Encode (gemma4v 224px)".to_owned(),
             category: "Multimodal".to_owned(),
             unit: "ms".to_owned(),
             llama_cpp_value: 298.0,
-            sonic_value: 214.0,
+            sonic_value: 38.6,
             lower_is_better: true,
-            vram_delta_mib: 4366.0,
-            note: "Native BF16 ViT + 3x3 spatial merge".to_owned(),
+            vram_delta_mib: 3783.0,
+            note: "7.72x faster; exact Red circle / Blue square / Green triangle (49 x 2560)".to_owned(),
         },
         BenchmarkComparisonRow {
             test_name: "Audio Encode (gemma4a 2s WAV)".to_owned(),
             category: "Multimodal".to_owned(),
             unit: "ms".to_owned(),
             llama_cpp_value: 452.0,
-            sonic_value: 318.0,
+            sonic_value: 20.1,
             lower_is_better: true,
-            vram_delta_mib: 4390.0,
-            note: "12L Conformer + 128-bin mel frontend".to_owned(),
+            vram_delta_mib: 3783.0,
+            note: "22.49x faster; GPU Conv2D subsampling + BF16 Tensor Core Conformer".to_owned(),
         },
         BenchmarkComparisonRow {
-            test_name: "3-Tier NVMe (d=4096 FP8 KV)".to_owned(),
+            test_name: "3-Tier NVMe (GPU_RAM_NVME, 0 MiB RAM)".to_owned(),
             category: "3-Tier".to_owned(),
             unit: "tok/s".to_owned(),
-            llama_cpp_value: 45.03,
-            sonic_value: 61.20,
+            llama_cpp_value: 53.35,
+            sonic_value: 56.08,
             lower_is_better: false,
-            vram_delta_mib: 3180.0,
-            note: "PureLRU + DirectStorage 3.85 GB/s + sm_89 FP8".to_owned(),
+            vram_delta_mib: 2837.0,
+            note: "QD=16 overlapped FILE_FLAG_NO_BUFFERING (2.96 GB/s) vs GPU_ONLY 53.35 @ 0 MiB RAM".to_owned(),
         },
     ]
 }

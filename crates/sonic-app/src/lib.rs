@@ -92,16 +92,16 @@ pub fn scene_malleable_alabaster(s: &mut SonicApp) {
                     },
                     {
                         "kind": "metric",
-                        "label": "MTP Effective Decode",
-                        "value": "124.8",
+                        "label": "MTP K=4 Peak / Mean",
+                        "value": "141.6",
                         "unit": "tok/s",
-                        "delta": "+119% vs llama-cpp tg128",
+                        "delta": "134.0 mean (+15.5% vs b13723)",
                         "tone": "success"
                     },
                     {
                         "kind": "progress_bar",
-                        "label": "GDDR6 Budget (RTX 4060)",
-                        "value": 5.86,
+                        "label": "GDDR6 Budget (4,944 MiB / 8.0 GiB)",
+                        "value": 4.83,
                         "max": 8.0,
                         "tone": "accent"
                     }
