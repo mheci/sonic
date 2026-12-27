@@ -53,6 +53,10 @@
               pkgs.pkg-config
             ];
 
+            nativeCheckInputs = [
+              pkgs.git
+            ];
+
             buildInputs = [
               pkgs.zstd
               pkgs.sqlite
@@ -102,6 +106,10 @@
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.makeWrapper
+            ];
+
+            nativeCheckInputs = [
+              pkgs.git
             ];
 
             buildInputs = desktopRuntimeLibs;
