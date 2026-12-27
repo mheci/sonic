@@ -1,0 +1,32 @@
+# Default repository owners
+* @mheci
+
+# Brand, design tokens, architecture docs, roadmap & governance
+/BRANDING.md @mheci
+/design/ @mheci
+/assets/ @mheci
+/docs/ @mheci
+/skills.md @mheci
+/.github/ @mheci
+
+# Shared Rust core crates
+/crates/sonic-protocol/ @mheci
+/crates/sonic-agent/ @mheci
+/crates/sonic-agentd/ @mheci
+/crates/sonic-cli/ @mheci
+/crates/sonic-lsp/ @mheci
+/crates/sonic-checkers/ @mheci
+/crates/sonic-sandbox/ @mheci
+/crates/sonic-ext/ @mheci
+
+# Native desktop shells
+/gui/SonicStudio.WinUI/ @mheci
+/crates/sonic-linux/ @mheci
+
+# CUDA C++20/23 local inference engine
+/engine/ @mheci
+
+# Desktop packaging, Nix flake & CI workflows
+/packaging/ @mheci
+/flake.nix @mheci
+/.github/workflows/ @mheci
