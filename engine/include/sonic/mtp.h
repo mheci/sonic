@@ -13,7 +13,7 @@
 namespace sonic {
 
 // Gemma 4 Assistant Multi-Token Prediction (MTP) Speculative Drafter
-// 4 tiny layers (d=256, ffn=2048, heads=4, [SWA, SWA, SWA, Global]) sharing target KV cache!
+// 4 tiny layers (d=256, ffn=2048, heads=4, [SWA, SWA, SWA, Global]) + L2-pinned Shortlist LM Head!
 class Gemma4MtpDrafter {
 public:
     Gemma4MtpDrafter() = default;
@@ -24,6 +24,11 @@ public:
 
     bool is_loaded() const { return loaded_; }
     size_t vram_bytes() const { return vram_bytes_; }
+    int shortlist_size() const { return use_shortlist_ ? v_short_ : n_vocab_; }
+
+    // Dynamically overlays up to 256 out-of-shortlist prompt tokens into the L2 shortlist tail
+    // (zero CUDA Graph recapture!) or switches to full 262k vocab on CJK/Arabic prompts.
+    void prepare_for_prompt(const std::vector<int32_t>& prompt_tokens, cudaStream_t stream);
 
     // Draft `n_draft` candidate tokens starting from `(seed_token, d_h_nextn_target)` at `pos`.
     // Reads shared KV from target's `kv_cache` (layer 22 for SWA, layer 23 for Global).
@@ -36,7 +41,7 @@ public:
                         cudaStream_t stream,
                         std::vector<int32_t>& out_draft_tokens);
 
-    // Same single-graph draft pass, ALSO returning top-2 sibling token IDs & logit margins for Tree Speculation!
+    // Single-graph draft pass returning top-1, top-2 sibling token IDs, & logit margins!
     Status draft_tokens_top2(const ManagedTensor* target_tok_embd,
                              int32_t seed_token,
                              const float* d_h_nextn_target,
@@ -48,8 +53,23 @@ public:
                              std::vector<int32_t>& out_top2,
                              std::vector<float>& out_margins);
 
-    // Batched B-wide (B <= 8) multi-step continuation off saved spine hidden states for 2-level EAGLE-2 trees!
-    // Reads the L2-pinned 10.9 MiB FP8 layers + 37.7 MiB Q4_G32 LM head ONCE per step for ALL B branches!
+    // Single-graph draft pass returning top-1, top-2 sibling token IDs, AND calibrated log-probabilities
+    // (log P(top1), log P(top2)) for true EAGLE-2 cumulative-probability tree construction!
+    Status draft_tokens_top2_lse(const ManagedTensor* target_tok_embd,
+                                 int32_t seed_token,
+                                 const float* d_h_nextn_target,
+                                 const PagedKVCache& target_kv,
+                                 int start_pos,
+                                 int n_draft,
+                                 cudaStream_t stream,
+                                 std::vector<int32_t>& out_top1,
+                                 std::vector<int32_t>& out_top2,
+                                 std::vector<float>& out_logp1,
+                                 std::vector<float>& out_logp2,
+                                 std::vector<float>* out_raw_margins = nullptr);
+
+    // Batched B-wide (B <= 8) multi-step continuation off saved spine hidden states for Depth-2/3 EAGLE-2 trees!
+    // Reads the 100% L2-resident 4-layer + shortlist LM head pool ONCE per step for ALL B branches!
     // out_tokens has layout [step * B + b] for step in [0..n_steps-1], b in [0..B-1].
     Status draft_branches_batched(const ManagedTensor* target_tok_embd,
                                   const int32_t* branch_seed_toks,
@@ -101,6 +121,8 @@ private:
         Fp8Slice down_fp8;
     };
 
+    void build_active_shortlist(const GGUFFile& gguf, int target_v_short);
+
     bool loaded_ = false;
     size_t vram_bytes_ = 0;
 
@@ -115,17 +137,37 @@ private:
     float eps_ = 1e-6f;
     float freq_base_swa_ = 10000.0f;
     float freq_base_global_ = 1000000.0f;
+    float logit_softcap_ = 30.0f;
     std::vector<bool> is_swa_;
     int target_swa_kv_layer_ = 22;
     int target_global_kv_layer_ = 23;
 
-    // Contiguous ~11 MiB FP8 pool for ALL 4 assistant layers + pre/post projections (pinned in Ada 24 MB L2!)
+    // Unified contiguous <20 MiB L2 pool: ALL 4 Q8_G32/FP8 assistant layers + pre/post + Shortlist LM Head!
     CudaBuffer w_fp8_pool_;
     CudaBuffer w_fp8_scales_pool_;
     bool use_fp8_layers_ = false;
+    bool use_q8_layers_ = false;
+    bool use_megakernel_ = true;
+    bool enable_l2_persist_ = true;
     Fp8Slice w_pre_proj_fp8_;
     Fp8Slice w_post_proj_fp8_;
 
+    // Active-Vocab L2-Resident Shortlist LM Head (resides inside w_fp8_pool_!)
+    static constexpr int kDynamicOverlaySlots = 256;
+    bool use_shortlist_ = false;
+    bool prompt_force_full_vocab_ = false;
+    int shortlist_lm_mode_ = 1; // 0 = Q4_G32, 1 = Q8_G32 (8-bit group-32 DP4A), 2 = FP8_ROW
+    int v_short_ = 0;
+    int v_static_ = 0;
+    int active_overlay_count_ = 0;
+    void* short_lm_data_ = nullptr;         // Points inside w_fp8_pool_
+    void* short_lm_scales_ = nullptr;       // Points inside w_fp8_pool_
+    int32_t* d_shortlist_ids_ = nullptr;    // Points inside w_fp8_pool_ [v_short_]
+    std::vector<uint8_t> in_static_shortlist_; // [n_vocab_] fast O(1) membership lookup
+    std::vector<int32_t> default_overlay_ids_; // [kDynamicOverlaySlots]
+    std::vector<int32_t> last_overlay_ids_;
+
+    // Full 262k vocab LM head fallback (used for dynamic prompt overlay & non-Latin scripts)
     CudaBuffer w_tok_embd_;
     DType w_tok_embd_dt_ = DType::BF16;
     CudaBuffer w_tok_q4_qs_;
@@ -134,6 +176,7 @@ private:
     CudaBuffer w_tok_embd_fp8_;
     CudaBuffer w_tok_embd_fp8_scales_;
     bool use_fp8_lm_head_ = false;
+
     CudaBuffer w_output_norm_;
     CudaBuffer w_rope_freqs_;
     CudaBuffer w_pre_proj_;
@@ -143,30 +186,27 @@ private:
     std::vector<LayerWeights> layers_;
 
     // Scratch buffers for zero-sync CUDA Graph recurrent drafting
-    CudaBuffer d_tok_id_;
-    CudaBuffer d_pos_;
-    CudaBuffer d_kv_pos_;
-    CudaBuffer d_draft_pack_; // [48 * 4 B]: [0..15] top1, [16..31] top2, [32..47] margins (1 pinned D2H copy!)
-    int32_t* h_draft_pinned_ = nullptr; // Pinned host staging [48 * 4 B] for zero-bounce-buffer D2H!
+    CudaBuffer d_draft_in_;     // [24 * int32_t]: [0]=tok_id, [1]=pos0, [2]=kv_pos, [8..15]=br_toks, [16..23]=br_pos
+    CudaBuffer d_draft_pack_;   // [64 * 4 B]: [0..15] top1, [16..31] top2, [32..47] logp1, [48..63] logp2
+    int32_t* h_draft_pinned_ = nullptr;    // Pinned host staging [64 * 4 B] D2H + [32 * 4 B] H2D!
     cudaStream_t l2_pinned_stream_ = nullptr;
-    CudaBuffer d_x_target_;   // [2560]
-    CudaBuffer d_h_state_;    // [2560]
-    CudaBuffer d_xh_;         // [5120]
-    CudaBuffer d_hidden_;     // [256]
-    CudaBuffer d_norm_;       // [256]
-    CudaBuffer d_q_;          // [2048]
-    CudaBuffer d_attn_out_;   // [2048]
-    CudaBuffer d_proj_;       // [256]
-    CudaBuffer d_ffn_gate_;   // [2048]
-    CudaBuffer d_ffn_up_;     // [2048]
-    CudaBuffer d_logits_;     // [262144] (only allocated if Q4 fused LM head unused)
-    CudaBuffer d_split_kv_;   // [n_heads * 8 * (max_hd + 2)]
-    CudaBuffer d_argmax_scratch_; // 32 KB (holds up to 8 x 240 (val, idx) pairs for batched LM head)
+    CudaBuffer d_x_target_;     // [2560]
+    CudaBuffer d_h_state_;      // [2560]
+    CudaBuffer d_xh_;           // [5120]
+    CudaBuffer d_hidden_;       // [256]
+    CudaBuffer d_norm_;         // [256]
+    CudaBuffer d_q_;            // [2048]
+    CudaBuffer d_attn_out_;     // [2048]
+    CudaBuffer d_proj_;         // [256]
+    CudaBuffer d_ffn_gate_;     // [2048]
+    CudaBuffer d_ffn_up_;       // [2048]
+    CudaBuffer d_logits_;       // [262144] (only allocated if Q4/FP8 LM head unused)
+    CudaBuffer d_split_kv_;     // [8 * 4 * 12 * (512 + 2)]
+    CudaBuffer d_attn_sem_;     // [16 * uint32_t] zero-reset completion counters for 1-launch GQA attention
+    CudaBuffer d_argmax_scratch_; // 64 KB
 
-    // Saved spine hidden states + batched B-wide (B <= 8) branch expansion scratch (~500 KB)
+    // Saved spine hidden states + batched B-wide (B <= 8) branch expansion scratch
     CudaBuffer d_h_spine_;      // [16, d_backbone] saved post_proj states from spine steps
-    CudaBuffer d_br_tok_ids_;   // [8]
-    CudaBuffer d_br_pos_;       // [8]
     CudaBuffer d_br_out_;       // [32] (up to 4 steps x 8 branches)
     CudaBuffer d_br_x_target_;  // [8, d_backbone]
     CudaBuffer d_br_h_state_;   // [8, d_backbone]
@@ -182,11 +222,13 @@ private:
     void run_draft_steps_body(const ManagedTensor* target_tok_embd,
                               const PagedKVCache& target_kv,
                               int n_draft,
+                              bool force_full_vocab,
                               cudaStream_t stream);
     void run_branch_steps_body(const ManagedTensor* target_tok_embd,
                                const PagedKVCache& target_kv,
                                int B,
                                int n_steps,
+                               bool force_full_vocab,
                                cudaStream_t stream);
 
     cudaGraph_t draft_graph_ = nullptr;
@@ -195,6 +237,8 @@ private:
     cudaGraphExec_t branch_graph_exec_ = nullptr;
     int graph_br_b_ = 0;
     int graph_br_steps_ = 0;
+    bool graph_full_vocab_ = false;
+    bool graph_br_full_vocab_ = false;
     const PagedKVCache* graph_kv_ptr_ = nullptr;
     const void* graph_target_embd_ptr_ = nullptr;
     int graph_n_draft_ = 0;
