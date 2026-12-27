@@ -248,6 +248,66 @@ fn scene_onboarding_download(app: &mut SonicLinuxApp) {
     ];
 }
 
+fn scene_long_model_home(app: &mut SonicLinuxApp) {
+    app.inbox = crate::inbox::InboxState::empty(&app.workspace_root, Utc::now());
+    app.home_landing = true;
+    app.drawer_open = false;
+    app.config
+        .local_models
+        .push(crate::config::ConfiguredLocalModel {
+            name: "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned(),
+            path: "D:/models/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
+                .to_owned(),
+            format: "gguf".to_owned(),
+            quant: Some("Q4_K".to_owned()),
+            size_bytes: 4_920_000_000,
+            vision_path: Some("D:/models/mmproj-bf16.gguf".to_owned()),
+            mtp_path: Some("D:/models/mtp-bf16.gguf".to_owned()),
+            lora_paths: Vec::new(),
+        });
+    app.available_models =
+        vec!["Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned()];
+    app.active_model_idx = 0;
+    app.model_loaded = true;
+    app.capabilities_popover_open = true;
+}
+
+fn scene_engine_loading(app: &mut SonicLinuxApp) {
+    app.inbox = crate::inbox::InboxState::empty(&app.workspace_root, Utc::now());
+    app.harness = crate::harness::HarnessState::initialize_live(&app.workspace_root);
+    app.runtime = crate::daemon_client::LocalRuntimeStatus::offline();
+    app.drawer_open = false;
+    app.config
+        .local_models
+        .push(crate::config::ConfiguredLocalModel {
+            name: "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned(),
+            path: "D:/models/Huihui-gemma-4-E4B-it-qat.gguf".to_owned(),
+            format: "gguf".to_owned(),
+            quant: Some("Q4_K".to_owned()),
+            size_bytes: 4_920_000_000,
+            vision_path: Some("D:/models/mmproj-bf16.gguf".to_owned()),
+            mtp_path: Some("D:/models/mtp-bf16.gguf".to_owned()),
+            lora_paths: Vec::new(),
+        });
+    app.available_models =
+        vec!["Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned()];
+    app.active_model_idx = 0;
+    app.model_loaded = true;
+    app.composer.text = "Analyze how Sonic's 3-tier memory streams weights to GPU".to_owned();
+    app.submit_composer();
+    app.engine_load = crate::daemon_client::EngineLoadProgress {
+        phase: crate::daemon_client::EngineLoadPhase::LoadingCompanions,
+        progress_pct: 62.0,
+        model_name: "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned(),
+        detail: "[sonic-server] Loading mmproj-bf16.gguf + mtp-bf16.gguf into GPU VRAM..."
+            .to_owned(),
+        elapsed_ms: 2_840,
+        vram_used_mib: Some(4_915.0),
+        vram_total_mib: Some(8_188.0),
+        error: None,
+    };
+}
+
 type SceneInit = fn(&mut SonicLinuxApp);
 
 const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
@@ -265,6 +325,8 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("light", scene_light),
     ("onboarding-local", scene_onboarding_local),
     ("onboarding-download", scene_onboarding_download),
+    ("long-model-home", scene_long_model_home),
+    ("engine-loading", scene_engine_loading),
 ];
 
 /// Launches the interactive GPU-rendered Sonic Desktop GUI window.
@@ -283,7 +345,9 @@ pub fn launch_desktop_gui() {
         }
     }
 
-    rune::run(build_app_spec());
+    rune::App::new(build_app_spec())
+        .titlebar(rune::Titlebar::new(44.0).own_frame(true))
+        .run();
 }
 
 /// Builds the live interactive `AppSpec<SonicLinuxApp>` for `sonic-desktop`.
@@ -906,5 +970,166 @@ mod tests {
         assert!(rt.presented("onboarding-modal").is_some());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn long_model_name_never_overflows_composer_and_per_thread_sandbox_is_granular() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        app.inbox = InboxState::empty(&app.workspace_root, Utc::now());
+        assert!(app.inbox.threads.is_empty());
+
+        // Create two independent sessions and configure different folders & internet per thread
+        app.new_session();
+        app.add_thread_allowed_dir("/tmp/alpha-only", false);
+        app.set_thread_network_policy(crate::inbox::ThreadNetworkPolicy::FullInternet);
+        let first_id = app.inbox.selected_id.clone();
+
+        app.new_session();
+        app.set_thread_network_policy(crate::inbox::ThreadNetworkPolicy::AllowedDomains);
+        app.sandbox_domain_input.text = "https://docs.rs/rune".to_owned();
+        app.add_thread_allowed_domain_from_input();
+        assert_eq!(
+            app.active_thread_policy().network,
+            crate::inbox::ThreadNetworkPolicy::AllowedDomains
+        );
+        assert_eq!(app.active_thread_policy().allowed_domains, vec!["docs.rs"]);
+
+        // Switch back to first thread and confirm its policy stayed completely isolated
+        app.select_thread(&first_id);
+        assert_eq!(
+            app.active_thread_policy().network,
+            crate::inbox::ThreadNetworkPolicy::FullInternet
+        );
+        assert!(
+            app.active_thread_policy()
+                .allowed_dirs
+                .iter()
+                .any(|d| d.path.contains("alpha-only") && !d.writable)
+        );
+
+        // Load an extremely long model name + Vision + MTP and verify Send button stays inside composer
+        app.config
+            .local_models
+            .push(crate::config::ConfiguredLocalModel {
+                name: "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned(),
+                path: "/tmp/long.gguf".to_owned(),
+                format: "gguf".to_owned(),
+                quant: Some("Q4_K".to_owned()),
+                size_bytes: 4_920_000_000,
+                vision_path: Some("/tmp/mmproj.gguf".to_owned()),
+                mtp_path: Some("/tmp/mtp.gguf".to_owned()),
+                lora_paths: Vec::new(),
+            });
+        app.available_models =
+            vec!["Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K".to_owned()];
+        app.active_model_idx = 0;
+        app.model_loaded = true;
+
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(app, workbench_view, (1080.0, 680.0), env);
+        rt.frame(0.0);
+
+        let (dock, _) = rt
+            .presented("sonic-composer-dock")
+            .expect("composer dock geometry");
+        let (send, _) = rt
+            .presented("composer-send-btn")
+            .expect("send button geometry");
+        assert!(
+            send[0] + send[2] <= dock[0] + dock[2] + 0.5,
+            "send button overflowed composer right edge: send={send:?}, dock={dock:?}"
+        );
+    }
+
+    #[test]
+    fn diagnose_enterprise_gui_contract() {
+        let app = SonicLinuxApp::new_live();
+
+        // 1. Live startup must have ZERO fake placeholder threads, fake running swarm jobs,
+        //    fake diagnostics, or fake VRAM/throughput numbers while sonic-server is offline.
+        assert!(
+            app.inbox.threads.is_empty(),
+            "live startup had placeholder inbox threads"
+        );
+        if !app.runtime.server_online {
+            assert_eq!(
+                app.runtime.decode_tok_per_sec, 0.0,
+                "offline engine showed fake decode_tok_per_sec={}",
+                app.runtime.decode_tok_per_sec
+            );
+            assert_eq!(
+                app.runtime.vram_used_gib, 0.0,
+                "offline engine showed fake vram_used_gib={}",
+                app.runtime.vram_used_gib
+            );
+        }
+        let fake_running = app
+            .harness
+            .swarm
+            .iter()
+            .filter(|r| r.status == crate::harness::AgentRoleStatus::Running)
+            .count();
+        assert_eq!(
+            fake_running, 0,
+            "live startup had {fake_running} fake running swarm roles"
+        );
+        assert_eq!(
+            app.harness.open_diagnostic_count(),
+            0,
+            "live startup had fake placeholder diagnostics"
+        );
+        let fake_dirty: usize = app.harness.worktrees.iter().map(|w| w.dirty_files).sum();
+        assert_eq!(
+            fake_dirty, 0,
+            "live startup had {fake_dirty} fake dirty files across placeholder worktrees"
+        );
+
+        // 2. Sending a prompt when a model is configured but sonic-server is offline must present
+        //    an interactive inline Engine/Load card (NOT a passive dead-end text message).
+        let mut live = SonicLinuxApp::new_live();
+        live.onboarding.open = false;
+        live.config
+            .local_models
+            .push(crate::config::ConfiguredLocalModel {
+                name: "gemma-4-E4B-it-Q4_K_M".to_owned(),
+                path: "D:/models/gemma-4.gguf".to_owned(),
+                format: "gguf".to_owned(),
+                quant: Some("Q4_K_M".to_owned()),
+                size_bytes: 4_800_000_000,
+                vision_path: None,
+                mtp_path: None,
+                lora_paths: Vec::new(),
+            });
+        live.available_models = vec!["gemma-4-E4B-it-Q4_K_M".to_owned()];
+        live.active_model_idx = 0;
+        live.model_loaded = true;
+        live.runtime.server_online = false;
+
+        live.composer.text = "Explain memory tiers in Sonic".to_owned();
+        live.submit_composer();
+
+        let env = Env::new(true, 1.0);
+        let mut rt = Runtime::new(live, workbench_view, (1280.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.presented("inline-load-model-btn").is_some(),
+            "sending chat while engine is offline must show an inline 'Load model' action button"
+        );
+
+        // 3. Multi-viewport layout bounds audit (1080x680, 1440x900, 1920x1080)
+        for (w, h) in [(1080.0, 680.0), (1440.0, 900.0), (1920.0, 1080.0)] {
+            let mut app_vp = SonicLinuxApp::new_live();
+            app_vp.onboarding.open = false;
+            let mut vp_rt = Runtime::new(app_vp, workbench_view, (w, h), Env::new(true, 1.0));
+            vp_rt.frame(0.0);
+            let (dock, _) = vp_rt
+                .presented("sonic-composer-dock")
+                .expect("composer dock");
+            let (send, _) = vp_rt.presented("composer-send-btn").expect("send button");
+            assert!(
+                send[0] + send[2] <= dock[0] + dock[2] + 0.5,
+                "composer overflow at {w}x{h}: send={send:?} dock={dock:?}"
+            );
+        }
     }
 }

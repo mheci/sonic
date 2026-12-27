@@ -13,15 +13,17 @@ use sonic_agentd::{
     inspect_local_model_path, scan_local_models,
 };
 
-use crate::config::{ConfiguredLocalModel, SettingsSection, SonicConfig};
+use crate::config::{
+    ConfiguredLocalModel, GpuOffloadTier, KvQuantMode, SettingsSection, SonicConfig,
+};
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
-    LocalRuntimeStatus,
+    EngineLoadPhase, EngineLoadProgress, LoadEngineModelSpec, LocalRuntimeStatus,
 };
 use crate::harness::{EffectiveCapabilities, HarnessState};
 use crate::inbox::{
-    InboxFilter, InboxState, SandboxProfile, SnoozePreset, ThreadStatus, TimelineEntry,
-    TimelineEntryKind,
+    InboxFilter, InboxState, SandboxProfile, SnoozePreset, ThreadDirectoryRule,
+    ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry, TimelineEntryKind,
 };
 use crate::theme::{Locale, SonicTokens, ThemeMode};
 
@@ -295,6 +297,9 @@ pub struct SonicLinuxApp {
     pub terminal_input: TextEdit,
     pub project_dir_input: TextEdit,
     pub model_install_input: TextEdit,
+    pub sandbox_dir_input: TextEdit,
+    pub sandbox_domain_input: TextEdit,
+    pub default_thread_policy: ThreadSandboxPolicy,
     pub model_loaded: bool,
     pub hardware: HardwareProfile,
     pub onboarding: OnboardingState,
@@ -305,6 +310,7 @@ pub struct SonicLinuxApp {
     pub inbox: InboxState,
     pub harness: HarnessState,
     pub runtime: LocalRuntimeStatus,
+    pub engine_load: EngineLoadProgress,
     pub last_notice: Option<String>,
     bridge: Option<DaemonBridge>,
 }
@@ -321,6 +327,7 @@ impl SonicLinuxApp {
         let inbox = InboxState::seeded(now);
         let harness = HarnessState::initialize(&workspace_root);
         let config = SonicConfig::seeded(&workspace_root);
+        let default_thread_policy = ThreadSandboxPolicy::for_workspace(&workspace_root);
 
         Self {
             workspace_root,
@@ -351,6 +358,9 @@ impl SonicLinuxApp {
             terminal_input: TextEdit::new(""),
             project_dir_input: TextEdit::new(""),
             model_install_input: TextEdit::new(""),
+            sandbox_dir_input: TextEdit::new(""),
+            sandbox_domain_input: TextEdit::new(""),
+            default_thread_policy,
             model_loaded: false,
             hardware: HardwareProfile::default(),
             onboarding: OnboardingState::default(),
@@ -361,23 +371,36 @@ impl SonicLinuxApp {
             inbox,
             harness,
             runtime: LocalRuntimeStatus::default(),
+            engine_load: EngineLoadProgress::default(),
             last_notice: None,
             bridge: None,
         }
     }
 
     /// Creates the live desktop instance bound to the detected workspace root,
-    /// loading persisted `~/.sonic/config.toml`, discovering real local models on disk,
-    /// and launching first-run onboarding when zero real models are configured yet.
+    /// loading persisted `~/.sonic/config.toml`, starting with a clean empty inbox (zero
+    /// placeholder threads, zero fake swarm/diagnostics/telemetry), discovering real local models
+    /// on disk, and launching first-run onboarding when zero real models are configured yet.
     #[must_use]
     pub fn new_live() -> Self {
         let ws = detect_workspace_root();
         let mut app = Self::new_headless(ws.clone());
         app.config = SonicConfig::load_or_seeded(&ws);
+        // On a fresh config with no persisted file yet, keep only the actual workspace directory.
+        if !SonicConfig::default_path().exists() {
+            app.config
+                .projects
+                .retain(|p| p.path == ws.display().to_string());
+        }
+        app.inbox = InboxState::empty(&ws, Utc::now());
+        app.harness = HarnessState::initialize_live(&ws);
+        app.runtime = LocalRuntimeStatus::offline();
+        app.engine_load = EngineLoadProgress::default();
+        app.default_thread_policy = ThreadSandboxPolicy::for_workspace(&ws);
         app.speed_mode = app.config.engine.speculative_mtp_tree;
         app.tokens.font_scale = (f32::from(app.config.font_scale_pct) / 100.0).clamp(0.85, 1.25);
-        app.home_landing = false;
-        app.drawer_open = true;
+        app.home_landing = true;
+        app.drawer_open = false;
         app.drawer_tab = DrawerTab::Swarm;
         app.sync_real_local_models();
         if app.config.local_models.is_empty() && !app.config.onboarding_completed {
@@ -441,6 +464,9 @@ impl SonicLinuxApp {
                         thr.status = ThreadStatus::Completed;
                         thr.updated_at = Utc::now();
                         thr.next_action = "Review response".to_owned();
+                        // Remove any resolved EngineAction card for this turn
+                        thr.timeline
+                            .retain(|e| !matches!(e.kind, TimelineEntryKind::EngineAction { .. }));
                         let next_id = format!("tl-{}", thr.timeline.len() + 1);
                         thr.timeline.push(TimelineEntry {
                             id: next_id,
@@ -450,6 +476,47 @@ impl SonicLinuxApp {
                             collapsed: false,
                         });
                     }
+                }
+                DaemonEvent::ChatEngineOffline {
+                    thread_id,
+                    model_name,
+                    prompt,
+                } => {
+                    self.runtime.server_online = false;
+                    if let Some(thr) = self.inbox.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.status = ThreadStatus::NeedsMe;
+                        thr.next_action = "Load model to answer".to_owned();
+                        if !thr
+                            .timeline
+                            .iter()
+                            .any(|e| matches!(e.kind, TimelineEntryKind::EngineAction { .. }))
+                        {
+                            let next_id = format!("tl-{}", thr.timeline.len() + 1);
+                            thr.timeline.push(TimelineEntry {
+                                id: next_id,
+                                timestamp: Utc::now().format("%H:%M").to_string(),
+                                kind: TimelineEntryKind::EngineAction {
+                                    model_name,
+                                    pending_prompt: prompt,
+                                },
+                                body: String::new(),
+                                collapsed: false,
+                            });
+                        }
+                    }
+                }
+                DaemonEvent::EngineLoadUpdated { progress } => {
+                    if let Some(used_mib) = progress.vram_used_mib {
+                        self.runtime.vram_used_gib = used_mib / 1024.0;
+                    }
+                    if let Some(total_mib) = progress.vram_total_mib {
+                        self.runtime.vram_total_gib = total_mib / 1024.0;
+                    }
+                    if progress.phase == EngineLoadPhase::Ready {
+                        self.runtime.server_online = true;
+                        self.runtime.active_model = progress.model_name.clone();
+                    }
+                    self.engine_load = *progress;
                 }
                 DaemonEvent::TerminalOutput { lines } => {
                     self.harness.terminal_lines.extend(lines);
@@ -896,6 +963,149 @@ impl SonicLinuxApp {
         EffectiveCapabilities::for_profile(self.active_sandbox_profile())
     }
 
+    /// Returns the granular folder & network policy for the active thread (or default for new threads).
+    #[must_use]
+    pub fn active_thread_policy(&self) -> &ThreadSandboxPolicy {
+        if self.home_landing {
+            return &self.default_thread_policy;
+        }
+        self.inbox
+            .selected()
+            .map(|t| &t.policy)
+            .unwrap_or(&self.default_thread_policy)
+    }
+
+    pub fn active_thread_policy_mut(&mut self) -> &mut ThreadSandboxPolicy {
+        if self.home_landing || self.inbox.threads.is_empty() {
+            return &mut self.default_thread_policy;
+        }
+        let sel = self.inbox.selected_id.clone();
+        if let Some(pos) = self.inbox.threads.iter().position(|t| t.id == sel) {
+            &mut self.inbox.threads[pos].policy
+        } else {
+            &mut self.default_thread_policy
+        }
+    }
+
+    pub fn add_thread_allowed_dir(&mut self, raw_path: &str, writable: bool) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path_str = expand_tilde_path(trimmed).display().to_string();
+        let policy = self.active_thread_policy_mut();
+        if !policy.allowed_dirs.iter().any(|d| d.path == path_str) {
+            policy.allowed_dirs.push(ThreadDirectoryRule {
+                path: path_str.clone(),
+                writable,
+            });
+        }
+        let mode = if writable { "RW" } else { "RO" };
+        self.harness
+            .audit_log
+            .append("sandbox.dir.allow", &path_str, mode);
+    }
+
+    pub fn add_thread_allowed_dir_from_input(&mut self) {
+        let raw = self.sandbox_dir_input.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        self.sandbox_dir_input.text.clear();
+        self.sandbox_dir_input.focus = 0;
+        self.sandbox_dir_input.anchor = 0;
+        self.add_thread_allowed_dir(&raw, true);
+    }
+
+    pub fn toggle_thread_dir_writable(&mut self, idx: usize) {
+        let updated = {
+            let policy = self.active_thread_policy_mut();
+            policy.allowed_dirs.get_mut(idx).map(|rule| {
+                rule.writable = !rule.writable;
+                (rule.path.clone(), rule.writable)
+            })
+        };
+        if let Some((path, rw)) = updated {
+            self.harness
+                .audit_log
+                .append("sandbox.dir.mode", &path, if rw { "RW" } else { "RO" });
+        }
+    }
+
+    pub fn remove_thread_allowed_dir(&mut self, idx: usize) {
+        let removed = {
+            let policy = self.active_thread_policy_mut();
+            if idx < policy.allowed_dirs.len() {
+                Some(policy.allowed_dirs.remove(idx).path)
+            } else {
+                None
+            }
+        };
+        if let Some(path) = removed {
+            self.harness
+                .audit_log
+                .append("sandbox.dir.revoke", &path, "DENY");
+        }
+    }
+
+    pub fn set_thread_network_policy(&mut self, net: ThreadNetworkPolicy) {
+        self.active_thread_policy_mut().network = net;
+        self.harness
+            .audit_log
+            .append("sandbox.network", net.label(), "ALLOW");
+    }
+
+    pub fn add_thread_allowed_domain_from_input(&mut self) {
+        let raw = self.sandbox_domain_input.text.trim().to_ascii_lowercase();
+        if raw.is_empty() {
+            return;
+        }
+        let clean = raw
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(&raw)
+            .to_owned();
+        self.sandbox_domain_input.text.clear();
+        self.sandbox_domain_input.focus = 0;
+        self.sandbox_domain_input.anchor = 0;
+        if clean.is_empty() {
+            return;
+        }
+        let policy = self.active_thread_policy_mut();
+        policy.network = ThreadNetworkPolicy::AllowedDomains;
+        if !policy.allowed_domains.iter().any(|d| d == &clean) {
+            policy.allowed_domains.push(clean.clone());
+        }
+        self.harness
+            .audit_log
+            .append("sandbox.domain.allow", &clean, "ALLOW");
+    }
+
+    pub fn remove_thread_allowed_domain(&mut self, idx: usize) {
+        let policy = self.active_thread_policy_mut();
+        if idx < policy.allowed_domains.len() {
+            let removed = policy.allowed_domains.remove(idx);
+            self.harness
+                .audit_log
+                .append("sandbox.domain.revoke", &removed, "DENY");
+        }
+    }
+
+    pub fn toggle_thread_block_secrets(&mut self) {
+        let next = {
+            let policy = self.active_thread_policy_mut();
+            policy.block_secrets = !policy.block_secrets;
+            policy.block_secrets
+        };
+        self.harness.audit_log.append(
+            "sandbox.secrets",
+            if next { "hidden" } else { "visible" },
+            "ALLOW",
+        );
+    }
+
     pub fn set_theme(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
         self.tokens = SonicTokens::for_mode(mode);
@@ -1011,13 +1221,21 @@ impl SonicLinuxApp {
 
     pub fn new_session(&mut self) {
         let model = self.active_model().to_owned();
-        let proj = self.inbox.active_project.clone();
-        let id = self.inbox.create_new_session(Some(&proj), &model);
+        let proj = self
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_owned();
+        let policy = self.default_thread_policy.clone();
+        let id = self
+            .inbox
+            .create_new_session_with_policy(Some(&proj), &model, None, policy);
         self.center_view = CenterView::Session;
-        self.home_landing = true;
+        self.home_landing = false;
         self.harness
             .audit_log
-            .append("session.create", &id, "ALLOW (bwrap:strict)");
+            .append("session.create", &id, "ALLOW (custom-sandbox)");
     }
 
     pub fn cycle_model(&mut self) {
@@ -1129,13 +1347,39 @@ impl SonicLinuxApp {
             _ => {}
         }
 
-        self.home_landing = false;
         let model = self.active_model().to_owned();
+        let has_real_model = self.active_model_entry().is_some();
+        let server_online = self.runtime.server_online;
         let speed = self.speed_mode;
         let now = Utc::now();
+        if self.inbox.selected_mut().is_none() {
+            let proj = self
+                .workspace_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace")
+                .to_owned();
+            let policy = self.default_thread_policy.clone();
+            let _ = self.inbox.create_new_session_with_policy(
+                Some(&proj),
+                &model,
+                Some(&prompt),
+                policy,
+            );
+        }
+        self.home_landing = false;
         let Some(thr) = self.inbox.selected_mut() else {
             return;
         };
+        if thr.timeline.is_empty() && thr.title.starts_with("New session") {
+            let mut chars = prompt.chars();
+            let clipped: String = chars.by_ref().take(54).collect();
+            thr.title = if chars.next().is_some() {
+                format!("{clipped}...")
+            } else {
+                clipped
+            };
+        }
         let thread_id = thr.id.clone();
         let ts = now.format("%H:%M").to_string();
         let next_id = format!("tl-{}", thr.timeline.len() + 1);
@@ -1152,7 +1396,30 @@ impl SonicLinuxApp {
         let prompt_tokens = ((prompt.len() / 4) as u64).max(8);
         thr.tokens_used = thr.tokens_used.saturating_add(prompt_tokens);
 
+        if has_real_model && !server_online {
+            // Engine is not loaded yet — present an interactive inline "Load model & answer"
+            // stage right in the chat timeline instead of a passive dead-end text message.
+            thr.status = ThreadStatus::NeedsMe;
+            thr.next_action = "Load model to answer".to_owned();
+            let action_id = format!("tl-{}", thr.timeline.len() + 1);
+            thr.timeline.push(TimelineEntry {
+                id: action_id,
+                timestamp: now.format("%H:%M").to_string(),
+                kind: TimelineEntryKind::EngineAction {
+                    model_name: model,
+                    pending_prompt: prompt,
+                },
+                body: String::new(),
+                collapsed: false,
+            });
+            return;
+        }
+
         if let Some(ref bridge) = self.bridge {
+            if !has_real_model {
+                self.open_onboarding(OnboardingTab::Download);
+                return;
+            }
             bridge.send(DaemonCommand::SendChat {
                 thread_id,
                 model,
@@ -1173,6 +1440,71 @@ impl SonicLinuxApp {
             });
             thr.status = ThreadStatus::Completed;
             thr.next_action = "Review response".to_owned();
+        }
+    }
+
+    /// Launches `sonic-server` with the currently selected local model (+ detected Vision/MTP
+    /// companions) and streams real-time loading progress; optionally auto-answers `pending_chat`.
+    pub fn start_loading_active_model(&mut self, pending_chat: Option<(String, String)>) {
+        let Some(entry) = self.active_model_entry().cloned() else {
+            self.open_onboarding(OnboardingTab::LocalPath);
+            return;
+        };
+        let kv_dtype_arg = match self.config.engine.kv_quant {
+            KvQuantMode::Fp16 => "f16",
+            KvQuantMode::Fp8E4m3 => "fp8",
+            KvQuantMode::Q8_0 | KvQuantMode::Q4_0 => "q8",
+        }
+        .to_owned();
+        let tier_arg = match self.config.engine.gpu_offload {
+            GpuOffloadTier::FullVram => "gpu_only",
+            GpuOffloadTier::Hybrid3Tier => "gpu_ram",
+            GpuOffloadTier::AutoFit => "auto",
+        }
+        .to_owned();
+        let ctx_tokens = self.config.engine.context_window_k.clamp(4, 128) * 1024;
+        let speed = self.speed_mode;
+
+        self.engine_load = EngineLoadProgress {
+            phase: EngineLoadPhase::Spawning,
+            progress_pct: 6.0,
+            model_name: entry.name.clone(),
+            detail: format!("Starting local CUDA engine for {}...", entry.name),
+            elapsed_ms: 0,
+            vram_used_mib: None,
+            vram_total_mib: None,
+            error: None,
+        };
+        self.harness
+            .audit_log
+            .append("engine.load", &entry.name, "ALLOW");
+
+        if let Some(ref bridge) = self.bridge {
+            let spec = LoadEngineModelSpec {
+                model_name: entry.name,
+                model_path: entry.path,
+                vision_path: entry.vision_path,
+                mtp_path: entry.mtp_path,
+                kv_dtype_arg,
+                tier_arg,
+                ctx_tokens,
+                workspace_root: self.workspace_root.clone(),
+                pending_chat: pending_chat.map(|(tid, prompt)| (tid, prompt, speed)),
+            };
+            bridge.send(DaemonCommand::LoadModelInEngine {
+                spec: Box::new(spec),
+            });
+        }
+    }
+
+    /// Stops the managed local `sonic-server` process and frees VRAM.
+    pub fn stop_local_engine(&mut self) {
+        self.runtime.server_online = false;
+        self.runtime.decode_tok_per_sec = 0.0;
+        self.runtime.vram_used_gib = 0.0;
+        self.engine_load = EngineLoadProgress::default();
+        if let Some(ref bridge) = self.bridge {
+            bridge.send(DaemonCommand::StopEngine);
         }
     }
 
@@ -1447,6 +1779,7 @@ impl SonicLinuxApp {
         self.model_loaded = false;
         self.config.engine.default_model.clear();
         self.runtime.active_model.clear();
+        self.stop_local_engine();
         let _ = self.config.save_to_disk();
         self.harness
             .audit_log

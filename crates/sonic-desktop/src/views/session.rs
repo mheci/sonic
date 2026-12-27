@@ -10,12 +10,13 @@
 
 use rune::{Color, Cursor, El, Icon, ScrollSpec, col, edit_access, el, row, text, text_input};
 
+use crate::daemon_client::EngineLoadPhase;
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
 use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
-    SonicTokens, Tone, apply_composer_elevation, ghost_icon_button, icons, pill_button,
-    render_markdown, status_dot, svg_icon,
+    SonicTokens, Tone, apply_composer_elevation, ghost_icon_button, icons, micro_badge,
+    pill_button, progress_meter, render_markdown, status_dot, svg_icon,
 };
 
 #[must_use]
@@ -80,9 +81,10 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .collect();
 
     if let Some(thr) = s.inbox.selected() {
+        let thread_id = thr.id.clone();
         let mut inserted_swarm_summary = false;
         for entry in &thr.timeline {
-            stream = stream.child(render_timeline_entry(t, entry, &thr.model));
+            stream = stream.child(render_timeline_entry(s, t, &thread_id, entry, &thr.model));
             // Right after the first UserPrompt on an active Running thread, show the clean
             // T3 Code inline subagent coordination summary matching the reference layout
             if !inserted_swarm_summary
@@ -308,14 +310,14 @@ fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(
                     row().w_full().center().child(
                         text(format!(
-                            "Local CUDA · {} · {} · Sandbox {}",
+                            "Local CUDA · {} · {} · {}",
                             s.config.engine.kv_quant.label(),
                             if s.speed_mode {
-                                "MTP-Tree ON"
+                                "Fast Mode ON"
                             } else {
                                 "Standard decode"
                             },
-                            s.active_sandbox_profile().label()
+                            s.active_thread_policy().summary_badge()
                         ))
                         .font(t.mono_xs())
                         .color(t.text_faint)
@@ -402,33 +404,56 @@ fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             )
     };
 
+    let model_summary = if let Some(m) = s.active_model_entry() {
+        if s.runtime.server_online {
+            format!("{} · running locally", m.name)
+        } else {
+            format!("{} · ready to load", m.name)
+        }
+    } else {
+        "Download or pick a local GGUF / Safetensors model".to_owned()
+    };
+    let folder_summary = s.active_thread_policy().summary_badge();
+
     let starter_row = row()
         .w_full()
         .pt(14.0)
         .gap(8.0)
         .child(starter_chip(
             "home-quick-diff",
-            &icons::REVIEW,
-            "Review worktree diffs".to_owned(),
-            format!("{dirty_files} modified files across worktrees"),
-            |app| app.set_center_view(CenterView::Worktrees),
+            &icons::MODELS,
+            if s.active_model_entry().is_some() && !s.runtime.server_online {
+                "Load local model now".to_owned()
+            } else {
+                "Manage local models".to_owned()
+            },
+            model_summary,
+            |app| {
+                if app.active_model_entry().is_some() && !app.runtime.server_online {
+                    app.start_loading_active_model(None);
+                } else {
+                    app.open_onboarding(OnboardingTab::Download);
+                }
+            },
         ))
         .child(starter_chip(
             "home-quick-diag",
-            &icons::CHECKLIST,
-            "Run diagnostics & fix".to_owned(),
-            if open_diags > 0 {
-                format!("{open_diags} autofixable warnings open")
-            } else {
-                "All 18 LSPs & 32 checkers clean".to_owned()
+            &icons::SHIELD,
+            "Thread folders & internet".to_owned(),
+            format!("Current session: {folder_summary}"),
+            |app| {
+                app.capabilities_popover_open = true;
             },
-            |app| app.set_center_view(CenterView::Diagnostics),
         ))
         .child(starter_chip(
             "home-quick-settings",
             &icons::SETTINGS_GEAR,
-            "Configure local LLM & sandbox".to_owned(),
-            "KV quant, MTP-Tree, runtime limits".to_owned(),
+            "Speed & memory settings".to_owned(),
+            if open_diags > 0 {
+                format!("{open_diags} open checks · {dirty_files} changed files")
+            } else {
+                "GPU offloading, Fast Mode, and project folders".to_owned()
+            },
             |app| app.set_center_view(CenterView::Settings),
         ));
 
@@ -460,19 +485,28 @@ fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) -> El {
     let has_any_model = !s.config.local_models.is_empty();
     let active_entry = s.active_model_entry();
-    let model_label = if let Some(entry) = active_entry {
+    let (model_name_label, model_mods_badge) = if let Some(entry) = active_entry {
+        let clean = entry
+            .name
+            .strip_suffix(".gguf")
+            .or_else(|| entry.name.strip_suffix(".safetensors"))
+            .unwrap_or(&entry.name)
+            .to_owned();
         let mods = entry.module_summary();
-        if mods.is_empty() {
-            entry.name.clone()
+        let badge = if mods.is_empty() {
+            None
         } else {
-            format!("{} · {}", entry.name, mods.join("+"))
-        }
+            Some(mods.join("+"))
+        };
+        (clean, badge)
     } else if has_any_model {
-        "Choose local model".to_owned()
+        ("Choose model".to_owned(), None)
     } else {
-        "Add a model".to_owned()
+        ("Add a model".to_owned(), None)
     };
-    let profile = s.active_sandbox_profile();
+    let policy = s.active_thread_policy();
+    let policy_summary = policy.summary_badge();
+    let policy_tone = policy.tone();
 
     let mut box_col = col()
         .key("sonic-composer-dock")
@@ -530,6 +564,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
 
     let left_controls = row()
         .gap(5.0)
+        .shrink_by(0.0)
         .center_y()
         .child(
             row()
@@ -575,7 +610,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
             row()
                 .key("composer-sandbox-pill")
                 .role("button")
-                .label("Cycle per-session sandbox profile")
+                .label("Configure folders and internet for this thread")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(7.0)
@@ -585,10 +620,13 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .continuous_corners()
                 .hover(t.hover)
                 .center_y()
-                .on_press(|app: &mut SonicLinuxApp| app.cycle_sandbox_profile())
-                .child(svg_icon(&icons::SHIELD, 12.0, t.tone_fg(profile.tone())))
+                .on_press(|app: &mut SonicLinuxApp| {
+                    app.capabilities_popover_open = !app.capabilities_popover_open;
+                    app.model_picker_open = false;
+                })
+                .child(svg_icon(&icons::SHIELD, 12.0, t.tone_fg(policy_tone)))
                 .child(
-                    text(profile.label())
+                    text(policy_summary)
                         .font(t.text_xs())
                         .color(t.text_muted)
                         .nowrap(),
@@ -596,62 +634,86 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         );
 
     let has_text = !s.composer.text.trim().is_empty();
+    let mut model_pill = row()
+        .key("picker-model")
+        .role("button")
+        .label(if has_any_model {
+            "Switch local AI model"
+        } else {
+            "Set up a local AI model"
+        })
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .max_w(260.0)
+        .min_w(0.0)
+        .shrink()
+        .px(8.0)
+        .py(4.0)
+        .gap(5.0)
+        .radius(6.0)
+        .continuous_corners()
+        .fill(if !has_any_model {
+            t.accent_subtle
+        } else if s.model_picker_open {
+            t.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.hover)
+        .center_y()
+        .on_press(|app: &mut SonicLinuxApp| {
+            if app.config.local_models.is_empty() {
+                app.open_onboarding(OnboardingTab::Download);
+            } else {
+                app.model_picker_open = !app.model_picker_open;
+                app.capabilities_popover_open = false;
+            }
+        })
+        .child(row().shrink_by(0.0).child(svg_icon(
+            if has_any_model {
+                &icons::SONIC_MARK_ICON
+            } else {
+                &icons::PLUS
+            },
+            13.0,
+            t.accent,
+        )))
+        .child(
+            text(model_name_label)
+                .font(t.text_xs_bold())
+                .color(if has_any_model { t.text } else { t.accent })
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+
+    if let Some(mods) = model_mods_badge {
+        model_pill = model_pill.child(
+            row()
+                .shrink_by(0.0)
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.accent_subtle)
+                .child(text(mods).font(t.text_2xs()).color(t.accent).nowrap()),
+        );
+    }
+
+    if has_any_model {
+        model_pill = model_pill.child(row().shrink_by(0.0).child(svg_icon(
+            &icons::CHEVRON_DOWN,
+            11.0,
+            t.text_faint,
+        )));
+    }
+
     let right_controls = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .justify_end()
         .gap(6.0)
         .center_y()
-        .child(
-            row()
-                .key("picker-model")
-                .role("button")
-                .label(if has_any_model {
-                    "Switch local AI model"
-                } else {
-                    "Set up a local AI model"
-                })
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(4.0)
-                .gap(5.0)
-                .radius(6.0)
-                .continuous_corners()
-                .fill(if !has_any_model {
-                    t.accent_subtle
-                } else if s.model_picker_open {
-                    t.surface_active
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.hover)
-                .center_y()
-                .on_press(|app: &mut SonicLinuxApp| {
-                    if app.config.local_models.is_empty() {
-                        app.open_onboarding(OnboardingTab::Download);
-                    } else {
-                        app.model_picker_open = !app.model_picker_open;
-                    }
-                })
-                .child(svg_icon(
-                    if has_any_model {
-                        &icons::SONIC_MARK_ICON
-                    } else {
-                        &icons::PLUS
-                    },
-                    13.0,
-                    t.accent,
-                ))
-                .child(
-                    text(model_label)
-                        .font(t.text_xs_bold())
-                        .color(if has_any_model { t.text } else { t.accent })
-                        .nowrap(),
-                )
-                .child(if has_any_model {
-                    svg_icon(&icons::CHEVRON_DOWN, 11.0, t.text_faint)
-                } else {
-                    el()
-                }),
-        )
+        .child(model_pill)
         .child(
             row()
                 .key("picker-effort")
@@ -659,6 +721,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .label("Cycle reasoning effort")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
+                .shrink_by(0.0)
                 .px(6.0)
                 .py(4.0)
                 .radius(6.0)
@@ -679,6 +742,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
                 .label("Send message")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
+                .shrink_by(0.0)
                 .size(30.0, 30.0)
                 .radius(999.0)
                 .fill(if has_text { t.accent } else { t.surface_active })
@@ -699,6 +763,8 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
 
     let toolbar = row()
         .w_full()
+        .min_w(0.0)
+        .gap(8.0)
         .justify_between()
         .center_y()
         .child(left_controls)
@@ -811,7 +877,13 @@ fn render_inline_approval_dock(t: &SonicTokens, req: &PendingApproval) -> El {
     )
 }
 
-fn render_timeline_entry(t: &SonicTokens, entry: &TimelineEntry, model: &str) -> El {
+fn render_timeline_entry(
+    s: &SonicLinuxApp,
+    t: &SonicTokens,
+    thread_id: &str,
+    entry: &TimelineEntry,
+    model: &str,
+) -> El {
     let eid = entry.id.clone();
 
     match &entry.kind {
@@ -1140,6 +1212,173 @@ fn render_timeline_entry(t: &SonicTokens, entry: &TimelineEntry, model: &str) ->
                     Tone::Neutral,
                     |app: &mut SonicLinuxApp| app.open_drawer_tab(DrawerTab::Diagnostics),
                 ))
+        }
+
+        TimelineEntryKind::EngineAction {
+            model_name,
+            pending_prompt,
+        } => {
+            let load = &s.engine_load;
+            let is_loading = load.phase.is_loading();
+            let is_ready = load.phase == EngineLoadPhase::Ready && s.runtime.server_online;
+            let is_failed = load.phase == EngineLoadPhase::Failed;
+            let tid = thread_id.to_owned();
+            let prompt_clone = pending_prompt.clone();
+            let display_model = if model_name.is_empty() {
+                "local model"
+            } else {
+                model_name.as_str()
+            };
+
+            let (tone, badge_label) = if is_loading {
+                (Tone::Accent, load.phase.label())
+            } else if is_ready {
+                (Tone::Success, "Loaded & running")
+            } else if is_failed {
+                (Tone::Danger, "Failed to load")
+            } else {
+                (Tone::Warning, "Engine standby")
+            };
+
+            let headline = if is_loading {
+                format!("Loading {display_model} into local CUDA engine...")
+            } else if is_ready {
+                format!("{display_model} is loaded — generating response...")
+            } else if is_failed {
+                format!("Could not load {display_model}")
+            } else {
+                format!("{display_model} isn't loaded into memory yet")
+            };
+
+            let subtitle = if is_loading {
+                let secs = load.elapsed_ms as f64 / 1000.0;
+                format!("{:.1}s · {}", secs, load.detail)
+            } else if is_ready {
+                format!(
+                    "Loaded in {:.1}s · VRAM {:.2} / {:.1} GB",
+                    load.elapsed_ms as f64 / 1000.0,
+                    s.runtime.vram_used_gib,
+                    s.runtime.vram_total_gib
+                )
+            } else if let Some(ref err) = load.error {
+                err.clone()
+            } else {
+                "Click below to start your local CUDA engine, load this model with real-time progress, and automatically answer your message.".to_owned()
+            };
+
+            let mut card = col()
+                .key("engine-load-progress-card")
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .radius(12.0)
+                .continuous_corners()
+                .fill(t.panel_subtle)
+                .border(
+                    1.0,
+                    if is_loading {
+                        t.accent.alpha(0.45)
+                    } else if is_failed {
+                        t.danger.alpha(0.45)
+                    } else {
+                        t.border_strong
+                    },
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(svg_icon(&icons::SONIC_MARK_ICON, 15.0, t.tone_fg(tone)))
+                                .child(
+                                    text(headline)
+                                        .font(t.text_sm_bold())
+                                        .color(t.text)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(micro_badge(t, badge_label, tone)),
+                )
+                .child(
+                    text(subtitle)
+                        .font(t.text_xs())
+                        .color(if is_failed { t.danger } else { t.text_muted })
+                        .wrap(),
+                );
+
+            if is_loading {
+                let ratio = (load.progress_pct / 100.0).clamp(0.0, 1.0);
+                card = card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(10.0)
+                        .child(progress_meter(t, ratio, Tone::Accent))
+                        .child(pill_button(
+                            t,
+                            "inline-stop-engine-btn",
+                            "Stop",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| app.stop_local_engine(),
+                        )),
+                );
+            } else if !is_ready {
+                card = card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text("Runs 100% locally on 127.0.0.1:11435")
+                                .font(t.mono_xs())
+                                .color(t.text_faint),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(pill_button(
+                                    t,
+                                    "inline-switch-model-btn",
+                                    "Choose model",
+                                    false,
+                                    false,
+                                    |app: &mut SonicLinuxApp| {
+                                        app.open_onboarding(OnboardingTab::LocalPath);
+                                    },
+                                ))
+                                .child(pill_button(
+                                    t,
+                                    "inline-load-model-btn",
+                                    if is_failed {
+                                        "Retry load"
+                                    } else {
+                                        "Load model & answer"
+                                    },
+                                    false,
+                                    true,
+                                    move |app: &mut SonicLinuxApp| {
+                                        app.start_loading_active_model(Some((
+                                            tid.clone(),
+                                            prompt_clone.clone(),
+                                        )));
+                                    },
+                                )),
+                        ),
+                );
+            }
+
+            card
         }
     }
 }

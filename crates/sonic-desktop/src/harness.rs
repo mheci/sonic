@@ -932,6 +932,49 @@ impl HarnessState {
         }
     }
 
+    /// Clean live workstation state with zero fake running swarm tasks, zero fake diagnostics,
+    /// and zero fake dirty diffs.
+    #[must_use]
+    pub fn initialize_live(workspace_root: &Path) -> Self {
+        let mut swarm = default_swarm_roster();
+        for role in &mut swarm {
+            role.status = AgentRoleStatus::Idle;
+            role.tokens_used = 0;
+            role.active_task = "Standing by".to_owned();
+            role.model = "local".to_owned();
+        }
+        let mut lsp_servers = default_lsp_servers();
+        for lsp in &mut lsp_servers {
+            lsp.diagnostics = 0;
+        }
+        let mut checkers = default_checkers();
+        for chk in &mut checkers {
+            chk.issues = 0;
+        }
+        let mut audit_log = HashChainedAuditLog {
+            entries: Vec::new(),
+        };
+        audit_log.append(
+            "session.init",
+            &workspace_root.display().to_string(),
+            "ALLOW (loopback-only)",
+        );
+        Self {
+            swarm,
+            lsp_servers,
+            checkers,
+            diagnostics: Vec::new(),
+            skills: load_skills_catalog(workspace_root),
+            selected_skill_idx: 0,
+            audit_log,
+            worktrees: Vec::new(),
+            selected_worktree_idx: 0,
+            terminal_lines: vec![
+                "Sonic local sandbox terminal ready. Type a command below.".to_owned(),
+            ],
+        }
+    }
+
     /// Runs automated Fix-All on every fixable open diagnostic and records it in the audit log.
     pub fn fix_all_diagnostics(&mut self) -> usize {
         let mut fixed = 0;

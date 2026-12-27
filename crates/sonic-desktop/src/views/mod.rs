@@ -13,21 +13,28 @@ pub mod session;
 pub mod sidebar;
 
 use rune::{
-    Align, Color, Cursor, Cx, El, ScrollSpec, Side, col, edit_access, memo, row, text, text_input,
+    Align, Color, Cursor, Cx, El, FileDialogOptions, ScrollSpec, Side, Tx, col, edit_access, memo,
+    row, text, text_input,
 };
 
 use crate::config::SettingsSection;
-use crate::inbox::SandboxProfile;
+use crate::daemon_client::EngineLoadPhase;
+use crate::inbox::ThreadNetworkPolicy;
 use crate::state::{CenterView, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     SonicTokens, Tone, apply_floating_elevation, hairline_h, hairline_v, icon_btn, icons, keycap,
     micro_badge, pill_button, project_badge, svg_icon,
 };
 
-/// Root Rune view rendering the pitch-obsidian edge-to-edge T3 Code workstation shell.
-pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
+/// Root Rune view rendering the pitch-obsidian edge-to-edge T3 Code workstation shell
+/// with integrated native window titlebar drag & caption controls.
+pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
     let t = &s.tokens;
     let is_rtl = s.locale.is_rtl();
+    cx.caption_color(t.text_muted);
+    let chrome = cx.chrome_insets();
+    let leading_inset = chrome.leading;
+    let trailing_inset = chrome.trailing;
 
     let left_rail = if s.sidebar_open {
         let sidebar_ver = (
@@ -51,15 +58,25 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
                 s.speed_mode,
                 s.config.projects.len(),
             ),
-            (s.model_loaded, s.active_model_idx, s.available_models.len()),
+            (
+                s.model_loaded,
+                s.active_model_idx,
+                s.available_models.len(),
+                leading_inset.to_bits(),
+            ),
         );
         Some(memo("sonic-left-sidebar", sidebar_ver, || {
-            sidebar::render_left_rail(s, t)
+            sidebar::render_left_rail(s, t, leading_inset)
         }))
     } else {
         None
     };
-    let center_stage = render_center_stage(s, t);
+    let center_stage = render_center_stage(
+        s,
+        t,
+        if s.sidebar_open { 0.0 } else { leading_inset },
+        trailing_inset,
+    );
 
     let mut panes = row().key("sonic-panes").w_full().grow(1.0).min_h(0.0);
 
@@ -105,8 +122,13 @@ pub fn workbench_view(s: &SonicLinuxApp, _cx: &mut Cx<SonicLinuxApp>) -> El {
     root
 }
 
-fn render_center_stage(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let header = render_top_breadcrumb_header(s, t);
+fn render_center_stage(
+    s: &SonicLinuxApp,
+    t: &SonicTokens,
+    leading_inset: f32,
+    trailing_inset: f32,
+) -> El {
+    let header = render_top_breadcrumb_header(s, t, leading_inset, trailing_inset);
 
     let main_body = match s.center_view {
         CenterView::Session => session::render_session_view(s, t),
@@ -128,7 +150,7 @@ fn render_center_stage(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 s.config.font_scale_pct,
                 s.drawer_tab,
                 s.inbox.selected_id.as_str(),
-                s.active_sandbox_profile(),
+                s.active_thread_policy().summary_badge(),
             ),
             (
                 s.harness.selected_worktree_idx,
@@ -174,36 +196,46 @@ fn render_center_stage(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(stage_row)
 }
 
-fn render_top_breadcrumb_header(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let profile = s.active_sandbox_profile();
+fn render_top_breadcrumb_header(
+    s: &SonicLinuxApp,
+    t: &SonicTokens,
+    leading_inset: f32,
+    trailing_inset: f32,
+) -> El {
+    let policy = s.active_thread_policy();
+    let policy_summary = policy.summary_badge();
+    let policy_tone = policy.tone();
     let mut left = row().gap(8.0).center_y().grow(1.0).min_w(0.0);
 
     if !s.sidebar_open {
-        left = left.child(icon_btn(
-            t,
-            "hdr-toggle-sidebar",
-            "Show sidebar",
-            &icons::LAYOUT_LEFT,
-            false,
-            |app: &mut SonicLinuxApp| app.toggle_sidebar(),
-        ));
+        left = left.child(
+            icon_btn(
+                t,
+                "hdr-toggle-sidebar",
+                "Show sidebar",
+                &icons::LAYOUT_LEFT,
+                false,
+                |app: &mut SonicLinuxApp| app.toggle_sidebar(),
+            )
+            .no_window_drag(),
+        );
     }
 
     match s.center_view {
         CenterView::Session => {
             let (proj, title) = if s.home_landing {
                 (
-                    s.config
-                        .projects
-                        .first()
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "sonic".to_owned()),
-                    "New thread".to_owned(),
+                    s.workspace_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("sonic")
+                        .to_owned(),
+                    "New session".to_owned(),
                 )
             } else if let Some(thr) = s.inbox.selected() {
                 (thr.project.clone(), thr.title.clone())
             } else {
-                ("sonic".to_owned(), "New thread".to_owned())
+                ("sonic".to_owned(), "New session".to_owned())
             };
 
             left = left
@@ -214,6 +246,7 @@ fn render_top_breadcrumb_header(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         .label("Open project & directory controls")
                         .focusable(true)
                         .cursor(Cursor::Pointer)
+                        .no_window_drag()
                         .gap(6.0)
                         .px(5.0)
                         .py(3.0)
@@ -244,13 +277,14 @@ fn render_top_breadcrumb_header(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         }
     }
 
-    // Compact right utility buttons matching reference screenshot + sandbox quick-switcher pill
+    // Granular per-thread Folders & Internet controls pill + compact right utility icons
     let cap_btn = row()
         .key("hdr-capabilities-pill")
         .role("button")
-        .label("Per-session sandbox capabilities")
+        .label("Per-thread folders and internet access")
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .no_window_drag()
         .px(8.0)
         .py(4.0)
         .gap(5.5)
@@ -273,68 +307,173 @@ fn render_top_breadcrumb_header(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .center_y()
         .on_press(|app: &mut SonicLinuxApp| {
             app.capabilities_popover_open = !app.capabilities_popover_open;
+            app.model_picker_open = false;
         })
-        .child(svg_icon(&icons::SHIELD, 12.5, t.tone_fg(profile.tone())))
+        .child(svg_icon(&icons::SHIELD, 12.5, t.tone_fg(policy_tone)))
         .child(
-            text(profile.label())
+            text(policy_summary)
                 .font(t.text_xs_bold())
                 .color(t.text_muted)
                 .nowrap(),
         );
 
+    // Live local engine status / one-click loader pill in the header
+    let engine_pill = if s.engine_load.phase.is_loading() {
+        let pct = s.engine_load.progress_pct.round() as u32;
+        row()
+            .key("hdr-engine-pill")
+            .role("button")
+            .label("Local model loading progress")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .no_window_drag()
+            .px(8.0)
+            .py(4.0)
+            .gap(5.5)
+            .radius(6.0)
+            .fill(t.accent_subtle)
+            .border(t.hairline_width, t.accent.alpha(0.45))
+            .center_y()
+            .on_press(|app: &mut SonicLinuxApp| {
+                app.settings_section = SettingsSection::LocalLlm;
+                app.set_center_view(CenterView::Settings);
+            })
+            .child(svg_icon(&icons::SONIC_MARK_ICON, 12.0, t.accent))
+            .child(
+                text(format!("{} {pct}%", s.engine_load.phase.label()))
+                    .font(t.text_xs_bold())
+                    .color(t.accent)
+                    .nowrap(),
+            )
+    } else if s.runtime.server_online {
+        let lbl = if s.runtime.decode_tok_per_sec > 0.1 {
+            format!("Live · {:.0} tok/s", s.runtime.decode_tok_per_sec)
+        } else {
+            "Engine live".to_owned()
+        };
+        row()
+            .key("hdr-engine-pill")
+            .role("button")
+            .label("Local engine running")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .no_window_drag()
+            .px(8.0)
+            .py(4.0)
+            .gap(5.5)
+            .radius(6.0)
+            .border(t.hairline_width, t.border_subtle)
+            .hover(t.hover)
+            .center_y()
+            .on_press(|app: &mut SonicLinuxApp| {
+                app.settings_section = SettingsSection::LocalLlm;
+                app.set_center_view(CenterView::Settings);
+            })
+            .child(crate::theme::status_dot(t, Tone::Success, 6.5))
+            .child(
+                text(lbl)
+                    .font(t.text_xs_bold())
+                    .color(t.text_muted)
+                    .nowrap(),
+            )
+    } else if s.active_model_entry().is_some() {
+        row()
+            .key("hdr-engine-pill")
+            .role("button")
+            .label("Load active local model")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .no_window_drag()
+            .px(8.0)
+            .py(4.0)
+            .gap(5.5)
+            .radius(6.0)
+            .fill(t.panel_subtle)
+            .border(t.hairline_width, t.border_strong)
+            .hover(t.hover)
+            .center_y()
+            .on_press(|app: &mut SonicLinuxApp| app.start_loading_active_model(None))
+            .child(svg_icon(&icons::SONIC_MARK_ICON, 12.0, t.accent))
+            .child(
+                text(if s.engine_load.phase == EngineLoadPhase::Failed {
+                    "Retry load"
+                } else {
+                    "Load model"
+                })
+                .font(t.text_xs_bold())
+                .color(t.text)
+                .nowrap(),
+            )
+    } else {
+        rune::el()
+    };
+
     let right = row()
         .gap(3.0)
+        .shrink_by(0.0)
         .center_y()
+        .child(engine_pill)
         .child(cap_btn)
-        .child(icon_btn(
-            t,
-            "hdr-open-pty",
-            "Toggle sandbox terminal",
-            &icons::TERMINAL,
-            s.drawer_open && s.drawer_tab == DrawerTab::Terminal,
-            |app: &mut SonicLinuxApp| {
-                if app.drawer_open && app.drawer_tab == DrawerTab::Terminal {
-                    app.drawer_open = false;
+        .child(
+            icon_btn(
+                t,
+                "hdr-open-pty",
+                "Toggle sandbox terminal",
+                &icons::TERMINAL,
+                s.drawer_open && s.drawer_tab == DrawerTab::Terminal,
+                |app: &mut SonicLinuxApp| {
+                    if app.drawer_open && app.drawer_tab == DrawerTab::Terminal {
+                        app.drawer_open = false;
+                    } else {
+                        app.open_drawer_tab(DrawerTab::Terminal);
+                    }
+                },
+            )
+            .no_window_drag(),
+        )
+        .child(
+            icon_btn(
+                t,
+                "hdr-open-diff",
+                "Toggle diff review",
+                &icons::SPLIT,
+                s.drawer_open && s.drawer_tab == DrawerTab::Diff,
+                |app: &mut SonicLinuxApp| {
+                    if app.drawer_open && app.drawer_tab == DrawerTab::Diff {
+                        app.drawer_open = false;
+                    } else {
+                        app.open_drawer_tab(DrawerTab::Diff);
+                    }
+                },
+            )
+            .no_window_drag(),
+        )
+        .child(
+            icon_btn(
+                t,
+                "hdr-toggle-drawer",
+                "Toggle workspace inspector card",
+                if s.drawer_open {
+                    &icons::LAYOUT_RIGHT_FULL
                 } else {
-                    app.open_drawer_tab(DrawerTab::Terminal);
-                }
-            },
-        ))
-        .child(icon_btn(
-            t,
-            "hdr-open-diff",
-            "Toggle diff review",
-            &icons::SPLIT,
-            s.drawer_open && s.drawer_tab == DrawerTab::Diff,
-            |app: &mut SonicLinuxApp| {
-                if app.drawer_open && app.drawer_tab == DrawerTab::Diff {
-                    app.drawer_open = false;
-                } else {
-                    app.open_drawer_tab(DrawerTab::Diff);
-                }
-            },
-        ))
-        .child(icon_btn(
-            t,
-            "hdr-toggle-drawer",
-            "Toggle workspace inspector card",
-            if s.drawer_open {
-                &icons::LAYOUT_RIGHT_FULL
-            } else {
-                &icons::LAYOUT_RIGHT
-            },
-            s.drawer_open,
-            |app: &mut SonicLinuxApp| app.toggle_drawer(),
-        ));
+                    &icons::LAYOUT_RIGHT
+                },
+                s.drawer_open,
+                |app: &mut SonicLinuxApp| app.toggle_drawer(),
+            )
+            .no_window_drag(),
+        );
 
     row()
         .key("sonic-top-header")
         .w_full()
         .h(44.0)
-        .px(16.0)
+        .pl(16.0 + leading_inset)
+        .pr(14.0 + trailing_inset)
         .gap(12.0)
         .justify_between()
         .center_y()
+        .window_drag()
         .child(left)
         .child(right)
 }
@@ -486,22 +625,179 @@ fn render_model_picker_popover(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(card)
 }
 
-/// Anchored floating per-session sandbox preferences popover.
+/// Anchored granular per-thread Sandbox Popover (allowed folders + read/write + internet policy).
 fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    let caps = s.active_capabilities();
+    let policy = s.active_thread_policy();
 
-    let mut preset_row = row().w_full().gap(4.0).center_y();
-    for prof in SandboxProfile::ALL {
-        let active = prof == caps.profile;
-        preset_row = preset_row.child(
+    // 1. Per-thread Allowed Folders list
+    let mut dirs_list = col()
+        .w_full()
+        .radius(8.0)
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_subtle);
+
+    if policy.allowed_dirs.is_empty() {
+        dirs_list = dirs_list.child(
+            row().w_full().px(10.0).py(9.0).child(
+                text("No folders allowed for this thread — add one below.")
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            ),
+        );
+    } else {
+        for (idx, rule) in policy.allowed_dirs.iter().enumerate() {
+            let is_last = idx + 1 == policy.allowed_dirs.len();
+            dirs_list = dirs_list.child(
+                row()
+                    .key(format!("cap-dir-row-{idx}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .justify_between()
+                    .center_y()
+                    .border_sides(
+                        [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
+                        t.border_subtle,
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(rule.short_name())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(rule.path.clone())
+                                    .font(t.mono_xs())
+                                    .color(t.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .child(pill_button(
+                                t,
+                                format!("cap-dir-mode-{idx}"),
+                                if rule.writable {
+                                    "Read & Write"
+                                } else {
+                                    "Read only"
+                                },
+                                rule.writable,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.toggle_thread_dir_writable(idx),
+                            ))
+                            .child(icon_btn(
+                                t,
+                                format!("cap-dir-rm-{idx}"),
+                                "Remove allowed folder",
+                                &icons::CLOSE,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.remove_thread_allowed_dir(idx),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    let add_folder_bar = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
             row()
-                .key(format!("cap-prof-{}", prof.label()))
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(t.panel)
+                .border(t.hairline_width, t.border_strong)
+                .child(
+                    text_input(&s.sandbox_dir_input, t.mono_xs())
+                        .key("cap-dir-input")
+                        .label("Add allowed folder path")
+                        .w_full()
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text)
+                        .placeholder("Paste folder path...", t.text_faint)
+                        .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                            &mut app.sandbox_dir_input
+                        }))
+                        .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                            app.add_thread_allowed_dir_from_input();
+                        }),
+                ),
+        )
+        .child(pill_button(
+            t,
+            "cap-dir-add-btn",
+            "Add",
+            false,
+            false,
+            |app: &mut SonicLinuxApp| app.add_thread_allowed_dir_from_input(),
+        ))
+        .child(
+            row()
+                .key("cap-dir-browse-btn")
                 .role("button")
-                .label(prof.label())
+                .label("Browse folder")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(5.0)
+                .gap(5.0)
+                .radius(7.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_strong)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Allow Folder for This Thread".into(),
+                        ..Default::default()
+                    };
+                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => {
+                            app.add_thread_allowed_dir(&path.display().to_string(), true);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.last_notice = Some(format!("Folder picker error: {err}"));
+                        }
+                    });
+                })
+                .child(svg_icon(&icons::FOLDER_ADD_LEFT, 12.5, t.accent))
+                .child(
+                    text("Browse...")
+                        .font(t.text_xs_bold())
+                        .color(t.text)
+                        .nowrap(),
+                ),
+        );
+
+    // 2. Per-thread Network / Internet Access selector
+    let mut net_row = row().w_full().gap(4.0).center_y();
+    for net in ThreadNetworkPolicy::ALL {
+        let active = policy.network == net;
+        net_row = net_row.child(
+            row()
+                .key(format!("cap-net-{}", net.short_label().to_lowercase()))
+                .role("button")
+                .label(net.label())
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .grow(1.0)
                 .py(5.0)
+                .px(4.0)
                 .radius(6.0)
                 .continuous_corners()
                 .fill(if active {
@@ -519,49 +815,106 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                 )
                 .hover(t.hover)
                 .center()
-                .on_press(move |app: &mut SonicLinuxApp| app.set_sandbox_profile(prof))
+                .on_press(move |app: &mut SonicLinuxApp| app.set_thread_network_policy(net))
                 .child(
-                    text(prof.label())
-                        .font(t.text_xs_bold())
+                    text(net.label())
+                        .font(t.text_2xs())
                         .color(if active { t.text } else { t.text_muted })
                         .nowrap(),
                 ),
         );
     }
 
-    let spec_row = |label: &str, value: &str| {
-        row()
+    let mut net_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Internet access for this thread")
+                .font(t.text_xs_bold())
+                .color(t.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .padding(3.0)
+                .radius(8.0)
+                .fill(t.panel)
+                .border(t.hairline_width, t.border_subtle)
+                .child(net_row),
+        )
+        .child(
+            text(policy.network.description())
+                .font(t.text_2xs())
+                .color(t.text_faint),
+        );
+
+    if policy.network == ThreadNetworkPolicy::AllowedDomains {
+        let mut dom_chips = row().w_full().gap(5.0).flex_wrap().center_y();
+        for (idx, dom) in policy.allowed_domains.iter().enumerate() {
+            dom_chips = dom_chips.child(pill_button(
+                t,
+                format!("cap-dom-rm-{idx}"),
+                format!("{dom} ×"),
+                true,
+                false,
+                move |app: &mut SonicLinuxApp| app.remove_thread_allowed_domain(idx),
+            ));
+        }
+        let dom_bar = row()
             .w_full()
-            .gap(10.0)
-            .py(5.0)
-            .border_sides([0.0, 0.0, t.hairline_width, 0.0], t.border_subtle)
+            .gap(6.0)
+            .center_y()
             .child(
-                text(label.to_owned())
-                    .font(t.text_xs())
-                    .color(t.text_faint)
-                    .w(78.0)
-                    .nowrap(),
-            )
-            .child(
-                text(value.to_owned())
-                    .font(t.mono_xs())
-                    .color(t.text)
+                row()
                     .grow(1.0)
-                    .wrap(),
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .fill(t.panel)
+                    .border(t.hairline_width, t.border_strong)
+                    .child(
+                        text_input(&s.sandbox_domain_input, t.mono_xs())
+                            .key("cap-domain-input")
+                            .label("Allow domain for this thread")
+                            .w_full()
+                            .fill(Color::TRANSPARENT)
+                            .color(t.text)
+                            .placeholder("e.g. docs.rs or api.github.com", t.text_faint)
+                            .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                                &mut app.sandbox_domain_input
+                            }))
+                            .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                                app.add_thread_allowed_domain_from_input();
+                            }),
+                    ),
             )
-    };
+            .child(pill_button(
+                t,
+                "cap-domain-add",
+                "Allow site",
+                false,
+                true,
+                |app: &mut SonicLinuxApp| app.add_thread_allowed_domain_from_input(),
+            ));
+        net_section = net_section.child(dom_bar);
+        if !policy.allowed_domains.is_empty() {
+            net_section = net_section.child(dom_chips);
+        }
+    }
 
     let card = apply_floating_elevation(
         t,
         col()
             .key("effective-capabilities-popover")
-            .w(430.0)
+            .w(490.0)
             .padding(14.0)
-            .gap(10.0)
+            .gap(12.0)
             .radius(12.0)
             .continuous_corners()
             .fill(t.composer_bg)
             .border(t.hairline_width, t.border_strong)
+            .on_press(|_app: &mut SonicLinuxApp| {})
             .child(
                 row()
                     .w_full()
@@ -571,13 +924,9 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                         row()
                             .gap(7.0)
                             .center_y()
-                            .child(svg_icon(
-                                &icons::SHIELD,
-                                15.0,
-                                t.tone_fg(caps.profile.tone()),
-                            ))
+                            .child(svg_icon(&icons::SHIELD, 15.0, t.tone_fg(policy.tone())))
                             .child(
-                                text("Per-session runtime sandbox")
+                                text("Folders & internet for this thread")
                                     .font(t.text_sm_bold())
                                     .color(t.text),
                             ),
@@ -585,53 +934,48 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                     .child(icon_btn(
                         t,
                         "cap-close-btn",
-                        "Close sandbox popover",
+                        "Close thread permissions",
                         &icons::CLOSE,
                         false,
                         |app: &mut SonicLinuxApp| app.capabilities_popover_open = false,
                     )),
             )
             .child(
-                row()
-                    .w_full()
-                    .padding(3.0)
-                    .radius(8.0)
-                    .fill(t.panel)
-                    .border(t.hairline_width, t.border_subtle)
-                    .child(preset_row),
-            )
-            .child(
                 col()
                     .w_full()
-                    .child(spec_row("Namespaces", &caps.namespaces))
-                    .child(spec_row("Seccomp", &caps.seccomp))
-                    .child(spec_row("Filesystem", &caps.filesystem))
-                    .child(spec_row("Network", &caps.network)),
+                    .gap(6.0)
+                    .child(
+                        text("Allowed folders")
+                            .font(t.text_xs_bold())
+                            .color(t.text_muted),
+                    )
+                    .child(dirs_list)
+                    .child(add_folder_bar),
             )
+            .child(hairline_h(t))
+            .child(net_section)
+            .child(hairline_h(t))
             .child(
                 row()
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .child(
-                        row()
-                            .gap(5.0)
-                            .center_y()
-                            .child(svg_icon(&icons::LOCK, 12.0, t.success))
-                            .child(
-                                text(format!(
-                                    "RAM {}GiB · CPU {}% · Loopback",
-                                    s.config.sandbox.memory_limit_gib,
-                                    s.config.sandbox.cpu_limit_pct
-                                ))
-                                .font(t.mono_xs())
-                                .color(t.text_muted),
-                            ),
-                    )
+                    .child(pill_button(
+                        t,
+                        "cap-toggle-secrets",
+                        if policy.block_secrets {
+                            "Hide .env & SSH keys: On"
+                        } else {
+                            "Hide .env & SSH keys: Off"
+                        },
+                        policy.block_secrets,
+                        false,
+                        |app: &mut SonicLinuxApp| app.toggle_thread_block_secrets(),
+                    ))
                     .child(pill_button(
                         t,
                         "cap-open-full-sandbox",
-                        "Configure rules",
+                        "All limits",
                         false,
                         false,
                         |app: &mut SonicLinuxApp| {
@@ -641,9 +985,16 @@ fn render_capabilities_popover_overlay(s: &SonicLinuxApp, t: &SonicTokens) -> El
                         },
                     )),
             ),
-    );
+    )
+    .anchored("hdr-capabilities-pill", Side::Bottom, Align::End, 8.0);
 
-    card.anchored("hdr-capabilities-pill", Side::Bottom, Align::End, 8.0)
+    col()
+        .key("capabilities-popover-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|app: &mut SonicLinuxApp| app.capabilities_popover_open = false)
+        .child(card)
 }
 
 /// Centered floating `Ctrl+K` Command Palette modal over dim scrim.

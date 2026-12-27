@@ -23,23 +23,28 @@ use crate::theme::{
 };
 
 #[must_use]
-pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
-    // 1. Minimal top brand bar (`[◧] [S] Sonic`)
+pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens, leading_inset: f32) -> El {
+    // 1. Integrated native titlebar top brand band (`[◧] [S] Sonic`, window-draggable)
     let top_brand = row()
         .key("sidebar-project-header")
         .w_full()
         .h(44.0)
-        .px(10.0)
+        .pl(10.0 + leading_inset)
+        .pr(10.0)
         .gap(6.0)
         .center_y()
-        .child(icon_btn(
-            t,
-            "hdr-toggle-sidebar",
-            "Toggle sidebar",
-            &icons::LAYOUT_LEFT,
-            false,
-            |app: &mut SonicLinuxApp| app.toggle_sidebar(),
-        ))
+        .window_drag()
+        .child(
+            icon_btn(
+                t,
+                "hdr-toggle-sidebar",
+                "Toggle sidebar",
+                &icons::LAYOUT_LEFT,
+                false,
+                |app: &mut SonicLinuxApp| app.toggle_sidebar(),
+            )
+            .no_window_drag(),
+        )
         .child(
             row()
                 .key("nav-session")
@@ -47,6 +52,7 @@ pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .label("Sonic Home")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
+                .no_window_drag()
                 .gap(7.0)
                 .px(4.0)
                 .py(3.0)
@@ -117,16 +123,43 @@ pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         app.settings_section = SettingsSection::Projects;
                         app.set_center_view(CenterView::Settings);
                     },
-                ))
-                .child(icon_btn(
-                    t,
-                    "sidebar-new-session",
-                    s.locale.label_new_session(),
-                    &icons::NEW_SESSION,
-                    false,
-                    |app: &mut SonicLinuxApp| app.new_session(),
                 )),
         );
+
+    // Pinned top "New session" button (icon + explicit label, directly below Search)
+    let new_session_bar = row().w_full().px(10.0).pb(8.0).child(
+        row()
+            .key("sidebar-new-session")
+            .role("button")
+            .label("New session")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(8.0)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(t.panel_subtle)
+            .border(t.hairline_width, t.border_strong)
+            .hover(t.hover)
+            .justify_between()
+            .center_y()
+            .on_press(|app: &mut SonicLinuxApp| app.new_session())
+            .child(
+                row()
+                    .gap(7.0)
+                    .center_y()
+                    .child(svg_icon(&icons::NEW_SESSION, 14.0, t.accent))
+                    .child(
+                        text("New session")
+                            .font(t.text_xs_bold())
+                            .color(t.text)
+                            .nowrap(),
+                    ),
+            )
+            .child(crate::theme::keycap(t, "N")),
+    );
 
     // Optional inline search input
     let inline_search = if s.search_bar_open || !s.search_input.text.is_empty() {
@@ -188,6 +221,27 @@ pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     }
 
     let mut feed = col().w_full().px(8.0).gap(4.0);
+    if main_inbox.is_empty() && working_threads.is_empty() && settled_threads.is_empty() {
+        feed = feed.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(28.0)
+                .gap(4.0)
+                .center()
+                .child(
+                    text("No sessions yet")
+                        .font(t.text_xs_bold())
+                        .color(t.text_muted),
+                )
+                .child(
+                    text("Start a new session above or type a prompt to begin.")
+                        .font(t.text_2xs())
+                        .color(t.text_faint)
+                        .wrap(),
+                ),
+        );
+    }
     for thr in main_inbox {
         let selected = !s.home_landing
             && s.center_view == CenterView::Session
@@ -284,6 +338,7 @@ pub fn render_left_rail(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     if let Some(search) = inline_search {
         rail = rail.child(search);
     }
+    rail = rail.child(new_session_bar);
     if let Some(drawer) = filter_drawer {
         rail = rail.child(drawer);
     }

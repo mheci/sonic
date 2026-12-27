@@ -29,7 +29,8 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .selected()
         .map(|thr| thr.branch.as_str())
         .unwrap_or("main");
-    let profile = s.active_sandbox_profile();
+    let policy = s.active_thread_policy();
+    let policy_summary = policy.summary_badge();
 
     let (added_total, removed_total) = s
         .harness
@@ -49,7 +50,7 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         })
         .unwrap_or((0, 0));
 
-    // Section 1: Workspace / Directory & Runtime Sandbox Controls (matching reference card top)
+    // Section 1: Workspace / Directory & Per-Thread Folder/Network Controls
     let workspace_section = col()
         .w_full()
         .py(6.0)
@@ -68,9 +69,11 @@ pub fn render_right_drawer(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             t,
             "card-sandbox-cycle",
             &icons::SHIELD,
-            &format!("Sandbox: {}", profile.label()),
+            &policy_summary,
             Some(svg_icon(&icons::CHEVRON_DOWN, 12.0, t.text_faint)),
-            |app: &mut SonicLinuxApp| app.cycle_sandbox_profile(),
+            |app: &mut SonicLinuxApp| {
+                app.capabilities_popover_open = true;
+            },
         ))
         .child(card_action_row(
             t,

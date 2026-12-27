@@ -827,9 +827,12 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         ..Default::default()
                     }
                     .filter("AI Models", &["gguf", "safetensors"]);
-                    tx.open_file(opts, |app: &mut SonicLinuxApp, res, _| {
-                        if let Ok(Some(path)) = res {
-                            app.inspect_local_path(&path);
+                    tx.open_file(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => app.inspect_local_path(&path),
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.onboarding.local_scan_error =
+                                Some(format!("Could not open file picker: {err}"));
                         }
                     });
                 })
@@ -861,9 +864,12 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         title: "Choose Local Model Folder".into(),
                         ..Default::default()
                     };
-                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| {
-                        if let Ok(Some(path)) = res {
-                            app.inspect_local_path(&path);
+                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => app.inspect_local_path(&path),
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.onboarding.local_scan_error =
+                                Some(format!("Could not open folder picker: {err}"));
                         }
                     });
                 })
@@ -1194,9 +1200,12 @@ fn render_companion_row(
                                 ..Default::default()
                             }
                             .filter("Model Modules", &["gguf", "safetensors"]);
-                            tx.open_file(opts, move |app: &mut SonicLinuxApp, res, _| {
-                                if let Ok(Some(path)) = res {
-                                    app.attach_manual_companion(kind, path);
+                            tx.open_file(opts, move |app: &mut SonicLinuxApp, res, _| match res {
+                                Ok(Some(path)) => app.attach_manual_companion(kind, path),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    app.onboarding.local_scan_error =
+                                        Some(format!("Could not open file picker: {err}"));
                                 }
                             });
                         })

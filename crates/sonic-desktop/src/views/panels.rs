@@ -10,7 +10,8 @@
 //!   registry with per-project policies, and Appearance/RTL/Keybindings with TOML persistence
 
 use rune::{
-    Align, Color, Cursor, El, Icon, ScrollSpec, col, edit_access, el, row, text, text_input,
+    Align, Color, Cursor, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, edit_access, el, row,
+    text, text_input,
 };
 use sonic_agent::DiffLineKind;
 
@@ -18,7 +19,7 @@ use crate::config::{
     FilesystemJailMode, GpuOffloadTier, KvQuantMode, NetworkIsolation, SettingsSection,
 };
 use crate::harness::AgentRoleStatus;
-use crate::inbox::SandboxProfile;
+use crate::inbox::{SandboxProfile, ThreadNetworkPolicy};
 use crate::state::{OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     Locale, SonicTokens, ThemeMode, Tone, code_block, icon_pill_button, icons, keycap, kv_pair,
@@ -1366,7 +1367,30 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                 row()
                                     .gap(6.0)
                                     .center_y()
-                                    .child(micro_badge(t, "Loaded", Tone::Accent))
+                                    .child(if s.runtime.server_online {
+                                        micro_badge(t, "Running", Tone::Success)
+                                    } else if s.engine_load.phase.is_loading() {
+                                        micro_badge(
+                                            t,
+                                            format!(
+                                                "{} {:.0}%",
+                                                s.engine_load.phase.label(),
+                                                s.engine_load.progress_pct
+                                            ),
+                                            Tone::Accent,
+                                        )
+                                    } else {
+                                        pill_button(
+                                            t,
+                                            format!("settings-model-start-{idx}"),
+                                            "Start engine",
+                                            false,
+                                            true,
+                                            |app: &mut SonicLinuxApp| {
+                                                app.start_loading_active_model(None);
+                                            },
+                                        )
+                                    })
                                     .child(pill_button(
                                         t,
                                         format!("settings-model-unload-{idx}"),
@@ -1382,7 +1406,10 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                                     if s.model_loaded { "Swap" } else { "Load" },
                                     false,
                                     false,
-                                    move |app: &mut SonicLinuxApp| app.load_or_swap_model(idx),
+                                    move |app: &mut SonicLinuxApp| {
+                                        app.load_or_swap_model(idx);
+                                        app.start_loading_active_model(None);
+                                    },
                                 )
                             })
                             .child(pill_button(
@@ -1625,39 +1652,179 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
 fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let sb = &s.config.sandbox;
-    let active_session_prof = s.active_sandbox_profile();
+    let policy = s.active_thread_policy();
 
-    // Global default & active session profile picker
-    let mut default_prof_row = row().gap(4.0).center_y();
-    for prof in SandboxProfile::ALL {
-        default_prof_row = default_prof_row.child(pill_button(
+    // Per-thread Allowed Folders list (granular, zero vague presets)
+    let mut allowed_dirs_card = col()
+        .w_full()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle);
+
+    if policy.allowed_dirs.is_empty() {
+        allowed_dirs_card = allowed_dirs_card.child(
+            row().w_full().px(14.0).py(12.0).child(
+                text("No folders allowed for this thread yet — click Browse folder below.")
+                    .font(t.text_xs())
+                    .color(t.text_faint),
+            ),
+        );
+    } else {
+        for (idx, rule) in policy.allowed_dirs.iter().enumerate() {
+            let is_last = idx + 1 == policy.allowed_dirs.len();
+            allowed_dirs_card = allowed_dirs_card.child(
+                row()
+                    .key(format!("cfg-sb-dir-{idx}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .justify_between()
+                    .center_y()
+                    .border_sides(
+                        [0.0, 0.0, if is_last { 0.0 } else { t.hairline_width }, 0.0],
+                        t.border_subtle,
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(rule.short_name())
+                                    .font(t.text_xs_bold())
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(rule.path.clone())
+                                    .font(t.mono_xs())
+                                    .color(t.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .child(pill_button(
+                                t,
+                                format!("cfg-sb-dir-rw-{idx}"),
+                                if rule.writable {
+                                    "Read & Write"
+                                } else {
+                                    "Read only"
+                                },
+                                rule.writable,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.toggle_thread_dir_writable(idx),
+                            ))
+                            .child(pill_button(
+                                t,
+                                format!("cfg-sb-dir-rm-{idx}"),
+                                "Remove",
+                                false,
+                                false,
+                                move |app: &mut SonicLinuxApp| app.remove_thread_allowed_dir(idx),
+                            )),
+                    ),
+            );
+        }
+    }
+
+    let add_dir_bar = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.composer_bg)
+        .border(t.hairline_width, t.border_strong)
+        .center_y()
+        .child(svg_icon(&icons::FOLDER_ADD_LEFT, 15.0, t.accent))
+        .child(
+            text_input(&s.sandbox_dir_input, t.mono_sm())
+                .key("cfg-sb-dir-input")
+                .label("Allow folder for this thread")
+                .grow(1.0)
+                .fill(Color::TRANSPARENT)
+                .color(t.text)
+                .placeholder(
+                    "Paste folder path to allow for this thread...",
+                    t.text_faint,
+                )
+                .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                    &mut app.sandbox_dir_input
+                }))
+                .on_submit(|app: &mut SonicLinuxApp, _tx| {
+                    app.add_thread_allowed_dir_from_input();
+                }),
+        )
+        .child(
+            row()
+                .key("cfg-sb-dir-browse")
+                .role("button")
+                .label("Browse folder")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(9.0)
+                .py(5.0)
+                .gap(5.0)
+                .radius(7.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_strong)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Choose Folder to Allow for This Thread".into(),
+                        ..Default::default()
+                    };
+                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => {
+                            app.add_thread_allowed_dir(&path.display().to_string(), true);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.last_notice = Some(format!("Folder picker error: {err}"));
+                        }
+                    });
+                })
+                .child(svg_icon(&icons::FOLDER, 12.5, t.accent))
+                .child(
+                    text("Browse folder...")
+                        .font(t.text_xs_bold())
+                        .color(t.text)
+                        .nowrap(),
+                ),
+        )
+        .child(pill_button(
             t,
-            format!("cfg-sb-default-{}", prof.label()),
-            prof.label(),
-            sb.default_profile == prof,
+            "cfg-sb-dir-add",
+            "Allow folder",
             false,
-            move |app: &mut SonicLinuxApp| {
-                app.config.sandbox.apply_profile_preset(prof);
-                app.set_sandbox_profile(prof);
-            },
+            true,
+            |app: &mut SonicLinuxApp| app.add_thread_allowed_dir_from_input(),
+        ));
+
+    let mut thread_net_row = row().gap(4.0).flex_wrap().center_y();
+    for net in ThreadNetworkPolicy::ALL {
+        thread_net_row = thread_net_row.child(pill_button(
+            t,
+            format!("cfg-sb-tnet-{}", net.short_label().to_lowercase()),
+            net.label(),
+            policy.network == net,
+            false,
+            move |app: &mut SonicLinuxApp| app.set_thread_network_policy(net),
         ));
     }
 
-    let mut session_prof_row = row().gap(4.0).center_y();
-    for prof in SandboxProfile::ALL {
-        session_prof_row = session_prof_row.child(pill_button(
-            t,
-            format!("cfg-sb-session-{}", prof.label()),
-            prof.label(),
-            active_session_prof == prof,
-            false,
-            move |app: &mut SonicLinuxApp| app.set_sandbox_profile(prof),
-        ));
-    }
-
-    let mut net_row = row().gap(4.0).flex_wrap().center_y();
+    let mut default_net_row = row().gap(4.0).flex_wrap().center_y();
     for net in NetworkIsolation::ALL {
-        net_row = net_row.child(pill_button(
+        default_net_row = default_net_row.child(pill_button(
             t,
             format!("cfg-sb-net-{}", net.label()),
             net.label(),
@@ -1693,29 +1860,22 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .border(t.hairline_width, t.border_subtle)
         .child(setting_row(
             t,
-            "Default safety level",
-            "Used for every new chat unless its project folder overrides it",
-            default_prof_row,
+            "This thread's internet access",
+            policy.network.description(),
+            thread_net_row,
             false,
         ))
         .child(setting_row(
             t,
-            "This chat's safety level (live)",
-            "Immediately changes permissions for the conversation you have open right now",
-            session_prof_row,
+            "Default internet for new threads",
+            "Starting network rule when you open a fresh session",
+            default_net_row,
             false,
         ))
         .child(setting_row(
             t,
-            "Internet access",
-            "Block all outside network traffic, allow package downloads, or ask first",
-            net_row,
-            false,
-        ))
-        .child(setting_row(
-            t,
-            "File access",
-            "Keep edits inside your project folder or mount read-only for safe review",
+            "Default file access for new threads",
+            "Keep edits inside the workspace folder or mount read-only",
             fs_row,
             false,
         ))
@@ -1848,7 +2008,19 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(
-                    text("Runtime & per-session sandbox policy")
+                    text("Allowed folders for this thread")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                )
+                .child(allowed_dirs_card)
+                .child(add_dir_bar),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text("Network & session safety rules")
                         .font(t.text_sm_bold())
                         .color(t.text),
                 )
@@ -1908,6 +2080,45 @@ fn render_settings_projects(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                     &mut app.project_dir_input
                 }))
                 .on_submit(|app: &mut SonicLinuxApp, _tx| app.add_project_from_input()),
+        )
+        .child(
+            row()
+                .key("cfg-project-browse-btn")
+                .role("button")
+                .label("Browse project folder")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(9.0)
+                .py(5.0)
+                .gap(5.0)
+                .radius(7.0)
+                .fill(t.panel_subtle)
+                .border(t.hairline_width, t.border_strong)
+                .hover(t.hover)
+                .center_y()
+                .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: "Choose Project Directory".into(),
+                        ..Default::default()
+                    };
+                    tx.open_folder(opts, |app: &mut SonicLinuxApp, res, _| match res {
+                        Ok(Some(path)) => {
+                            app.project_dir_input.text = path.display().to_string();
+                            app.add_project_from_input();
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app.last_notice = Some(format!("Folder picker error: {err}"));
+                        }
+                    });
+                })
+                .child(svg_icon(&icons::FOLDER, 12.5, t.accent))
+                .child(
+                    text("Browse folder...")
+                        .font(t.text_xs_bold())
+                        .color(t.text)
+                        .nowrap(),
+                ),
         )
         .child(pill_button(
             t,

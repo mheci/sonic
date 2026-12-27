@@ -2,6 +2,8 @@
 //! section, auto-settle after 3 days / PR merged, reversible unsettle, snooze presets, filters,
 //! fuzzy search / `Ctrl+K` palette, and `j`/`k`/`/`/`N`/`S`/`U` keyboard navigation).
 
+use std::path::Path;
+
 use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +163,145 @@ impl SnoozePreset {
     }
 }
 
+/// Granular directory access rule bound to a specific thread/session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ThreadDirectoryRule {
+    pub path: String,
+    pub writable: bool,
+}
+
+impl ThreadDirectoryRule {
+    #[must_use]
+    pub fn short_name(&self) -> String {
+        Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.path.clone())
+    }
+}
+
+/// Granular per-thread internet / network access control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ThreadNetworkPolicy {
+    #[default]
+    Blocked,
+    PackagesOnly,
+    AllowedDomains,
+    FullInternet,
+}
+
+impl ThreadNetworkPolicy {
+    pub const ALL: [Self; 4] = [
+        Self::Blocked,
+        Self::PackagesOnly,
+        Self::AllowedDomains,
+        Self::FullInternet,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "No internet",
+            Self::PackagesOnly => "Packages only",
+            Self::AllowedDomains => "Specific sites",
+            Self::FullInternet => "Full internet",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Blocked => "Offline",
+            Self::PackagesOnly => "Packages",
+            Self::AllowedDomains => "Filtered",
+            Self::FullInternet => "Online",
+        }
+    }
+
+    #[must_use]
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::Blocked => Tone::Success,
+            Self::PackagesOnly => Tone::Info,
+            Self::AllowedDomains => Tone::Accent,
+            Self::FullInternet => Tone::Warning,
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Blocked => "Only local 127.0.0.1 traffic is allowed for this thread",
+            Self::PackagesOnly => "Only package registries (crates.io, npm, PyPI, GitHub)",
+            Self::AllowedDomains => "Only the specific domains you list below are reachable",
+            Self::FullInternet => "Unrestricted outbound internet access for this thread",
+        }
+    }
+}
+
+/// Granular per-thread sandbox permissions: exact allowed folders + internet rule + secret guard.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ThreadSandboxPolicy {
+    pub allowed_dirs: Vec<ThreadDirectoryRule>,
+    pub network: ThreadNetworkPolicy,
+    pub allowed_domains: Vec<String>,
+    pub block_secrets: bool,
+}
+
+impl Default for ThreadSandboxPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_dirs: Vec::new(),
+            network: ThreadNetworkPolicy::Blocked,
+            allowed_domains: Vec::new(),
+            block_secrets: true,
+        }
+    }
+}
+
+impl ThreadSandboxPolicy {
+    #[must_use]
+    pub fn for_workspace(workspace_root: &Path) -> Self {
+        let mut allowed_dirs = Vec::new();
+        let path_str = workspace_root.display().to_string();
+        if !path_str.is_empty() && path_str != "." {
+            allowed_dirs.push(ThreadDirectoryRule {
+                path: path_str,
+                writable: true,
+            });
+        }
+        Self {
+            allowed_dirs,
+            network: ThreadNetworkPolicy::Blocked,
+            allowed_domains: Vec::new(),
+            block_secrets: true,
+        }
+    }
+
+    #[must_use]
+    pub fn summary_badge(&self) -> String {
+        let dir_part = match self.allowed_dirs.len() {
+            0 => "No folders".to_owned(),
+            1 => "1 folder".to_owned(),
+            n => format!("{n} folders"),
+        };
+        let net_part = match self.network {
+            ThreadNetworkPolicy::AllowedDomains if !self.allowed_domains.is_empty() => {
+                format!("{} sites", self.allowed_domains.len())
+            }
+            other => other.short_label().to_owned(),
+        };
+        format!("{dir_part} · {net_part}")
+    }
+
+    #[must_use]
+    pub const fn tone(&self) -> Tone {
+        self.network.tone()
+    }
+}
+
 /// Per-session sandbox preset pill displayed on cards and header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SandboxProfile {
@@ -285,6 +426,10 @@ pub enum TimelineEntryKind {
         errors: usize,
         warnings: usize,
     },
+    EngineAction {
+        model_name: String,
+        pending_prompt: String,
+    },
 }
 
 /// Single entry in the center chronological session timeline.
@@ -310,6 +455,8 @@ pub struct InboxThread {
     pub pre_settle_status: ThreadStatus,
     pub model: String,
     pub sandbox: SandboxProfile,
+    #[serde(default)]
+    pub policy: ThreadSandboxPolicy,
     pub tokens_used: u64,
     pub token_budget: u64,
     pub cost_usd: f64,
@@ -395,6 +542,30 @@ pub struct InboxState {
 }
 
 impl InboxState {
+    /// Creates a clean empty inbox for live startup (zero fake/placeholder threads).
+    #[must_use]
+    pub fn empty(workspace_root: &Path, now: DateTime<Utc>) -> Self {
+        let ws_name = workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_owned();
+        Self {
+            projects: vec!["All Projects".to_owned(), ws_name],
+            active_project: "All Projects".to_owned(),
+            selected_id: String::new(),
+            threads: Vec::new(),
+            filter: InboxFilter::All,
+            search_query: String::new(),
+            snoozed_expanded: false,
+            settled_expanded: false,
+            bulk_mode: false,
+            now,
+            next_seq: 1,
+        }
+    }
+
     /// Seeds a realistic local-first Sonic inbox demonstrating active cards, pinned work,
     /// inline approval attention items, PR badges, snoozed & auto-settled threads, and
     /// chronological OpenCode-style timelines.
@@ -419,6 +590,7 @@ impl InboxState {
                 pre_settle_status: ThreadStatus::Running,
                 model: "gemma-4-e4b-q4k · local".to_owned(),
                 sandbox: SandboxProfile::Standard,
+                policy: ThreadSandboxPolicy::default(),
                 tokens_used: 18_420,
                 token_budget: 128_000,
                 cost_usd: 0.0,
@@ -508,6 +680,7 @@ impl InboxState {
                 pre_settle_status: ThreadStatus::NeedsMe,
                 model: "gemma-4-26b-a4b · local".to_owned(),
                 sandbox: SandboxProfile::Strict,
+                policy: ThreadSandboxPolicy::default(),
                 tokens_used: 31_100,
                 token_budget: 128_000,
                 cost_usd: 0.0,
@@ -558,6 +731,7 @@ impl InboxState {
                 pre_settle_status: ThreadStatus::Failed,
                 model: "qwen3-coder-30b · local".to_owned(),
                 sandbox: SandboxProfile::Standard,
+                policy: ThreadSandboxPolicy::default(),
                 tokens_used: 64_900,
                 token_budget: 128_000,
                 cost_usd: 0.0,
@@ -601,6 +775,7 @@ impl InboxState {
                 pre_settle_status: ThreadStatus::Completed,
                 model: "gemma-4-e4b-q4k · local".to_owned(),
                 sandbox: SandboxProfile::Relaxed,
+                policy: ThreadSandboxPolicy::default(),
                 tokens_used: 12_300,
                 token_budget: 64_000,
                 cost_usd: 0.0,
@@ -634,6 +809,7 @@ impl InboxState {
                 pre_settle_status: ThreadStatus::Completed,
                 model: "gemma-4-e4b-q4k · local".to_owned(),
                 sandbox: SandboxProfile::Standard,
+                policy: ThreadSandboxPolicy::default(),
                 tokens_used: 42_100,
                 token_budget: 128_000,
                 cost_usd: 0.0,
@@ -667,6 +843,7 @@ impl InboxState {
                 pre_settle_status: ThreadStatus::Completed,
                 model: "gemma-4-e4b-q4k · local".to_owned(),
                 sandbox: SandboxProfile::Standard,
+                policy: ThreadSandboxPolicy::default(),
                 tokens_used: 9_800,
                 token_budget: 64_000,
                 cost_usd: 0.0,
@@ -1016,26 +1193,51 @@ impl InboxState {
 
     /// Creates a new active local session at the top of the inbox and selects it.
     pub fn create_new_session(&mut self, project: Option<&str>, model: &str) -> String {
+        self.create_new_session_with_policy(project, model, None, ThreadSandboxPolicy::default())
+    }
+
+    /// Creates a new active local session with explicit per-thread folder & network policy.
+    pub fn create_new_session_with_policy(
+        &mut self,
+        project: Option<&str>,
+        model: &str,
+        title_override: Option<&str>,
+        policy: ThreadSandboxPolicy,
+    ) -> String {
         let seq = self.next_seq;
         self.next_seq += 1;
         let id = format!("thr-local-{seq}");
         let proj = project
-            .filter(|p| *p != "All Projects")
-            .unwrap_or("sonic")
+            .filter(|p| *p != "All Projects" && !p.is_empty())
+            .unwrap_or("workspace")
             .to_owned();
         let now = Utc::now();
         self.now = now;
+        let title = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut chars = s.chars();
+                let clipped: String = chars.by_ref().take(54).collect();
+                if chars.next().is_some() {
+                    format!("{clipped}...")
+                } else {
+                    clipped
+                }
+            })
+            .unwrap_or_else(|| format!("New session #{seq}"));
         let thread = InboxThread {
             id: id.clone(),
             project: proj,
-            title: format!("New local session #{seq}"),
-            preview_snippet: "Ready inside isolated per-session sandbox".to_owned(),
-            branch: format!("sonic/session-{seq}"),
-            worktree_path: format!(".worktrees/session-{seq}"),
+            title,
+            preview_snippet: policy.summary_badge(),
+            branch: "main".to_owned(),
+            worktree_path: String::new(),
             status: ThreadStatus::NeedsMe,
             pre_settle_status: ThreadStatus::NeedsMe,
             model: model.to_owned(),
-            sandbox: SandboxProfile::Standard,
+            sandbox: SandboxProfile::Custom,
+            policy,
             tokens_used: 0,
             token_budget: 128_000,
             cost_usd: 0.0,
@@ -1050,13 +1252,7 @@ impl InboxState {
             settled_at: None,
             settled_reason: None,
             snoozed_until: None,
-            timeline: vec![TimelineEntry {
-                id: format!("tl-init-{seq}"),
-                timestamp: now.format("%H:%M").to_string(),
-                kind: TimelineEntryKind::AssistantReply,
-                body: "Local session initialized inside isolated per-session sandbox. Type a prompt below or use `/` commands and `@` file mentions.".to_owned(),
-                collapsed: false,
-            }],
+            timeline: Vec::new(),
         };
         self.threads.insert(0, thread);
         self.selected_id = id.clone();
