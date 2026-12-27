@@ -17,6 +17,15 @@ struct alignas(8) BlockQ8_1 {
 };
 static_assert(sizeof(BlockQ8_1) == 40, "BlockQ8_1 must be 40 bytes");
 
+// Super-block (256-elem) quantized activation for high-TFLOP/s sm_89 INT8 TC prefill (288 bytes, 16-byte aligned!)
+struct alignas(16) BlockQ8_K {
+    float   d;         // scale = absmax / 127.0f across all 256 elements
+    int16_t bsums[8];  // sum of qs[32*j .. 32*j+31] for each 32-elem sub-block
+    int16_t pad[6];    // align qs to 32-byte boundary (16B-aligned uint4 loads!)
+    int8_t  qs[256];   // 256 int8 activations
+};
+static_assert(sizeof(BlockQ8_K) == 288, "BlockQ8_K must be 288 bytes");
+
 // Workspace passed to GEMM/GEMV for prefill dequant + cuBLAS Tensor Core path + DP4A Q8_1 scratch
 struct MatmulWorkspace {
     cublasHandle_t cublas = nullptr;
@@ -98,6 +107,132 @@ void matmul_gate_up_geglu_q4_k_q8_1(const void* W_gate,
                                     int K,
                                     cudaStream_t stream);
 
+// ============================================================================
+// GPU-Native sm_89 Repacked Q4_K / Q6_K (Marlin / Tensor Core MMA Layout)
+// Zero global FP16 weight dequantization! Uses 242 TOPS INT8 TC (Q4_K) & 121 TFLOPS FP16 TC (Q6_K)!
+// Requires N % 16 == 0, K % 256 == 0 (satisfied by 100% of Gemma 4 matrices).
+// ============================================================================
+size_t repacked_q4_k_bytes(int N, int K);
+size_t repacked_q6_k_bytes(int N, int K);
+
+void repack_q4_k(const void* src_q4k, void* dst_repacked, int N, int K, cudaStream_t stream,
+                 float* d_fp8_scale_out = nullptr);
+void repack_q6_k(const void* src_q6k, void* dst_repacked, int N, int K, cudaStream_t stream,
+                 float* d_fp8_scale_out = nullptr);
+
+void get_rows_repacked_q6_k(const void* repacked_table,
+                            const int32_t* d_ids,
+                            float* out,
+                            int n_rows,
+                            int N,
+                            int K,
+                            float scale,
+                            cudaStream_t stream);
+
+void dequant_repacked_q6_k_to_f16(const void* W_repacked, void* dst_f16, int N, int K, cudaStream_t stream);
+
+// sm_89 Native FP8 E4M3 Tensor Core Prefill (123 TFLOPS dense via cublasLtMatmul + dynamic per-tensor scaling!)
+void dequant_repacked_q4_k_to_fp8(const void* W_repacked, void* dst_fp8, const float* d_w_scale,
+                                  int N, int K, cudaStream_t stream);
+void dequant_repacked_q6_k_to_fp8(const void* W_repacked, void* dst_fp8, const float* d_w_scale,
+                                  int N, int K, cudaStream_t stream);
+void quantize_bf16_to_fp8_tensor(const void* src_bf16, void* dst_fp8, float* d_scale_out,
+                                 int64_t n, cudaStream_t stream);
+void quantize_f32_to_fp8_tensor(const float* src_f32, void* dst_fp8, float* d_scale_out,
+                                int64_t n, cudaStream_t stream);
+void quantize_f16_to_fp8_tensor(const void* src_f16, void* dst_fp8, float* d_scale_out,
+                                int64_t n, cudaStream_t stream);
+void rms_norm_to_fp8_tensor(const float* x, const float* weight, void* dst_fp8,
+                            float* d_scale_out, void* f16_tmp,
+                            int M, int K, float eps, cudaStream_t stream);
+void geglu_f16_to_fp8_tensor(void* gate_f16, const void* up_f16, void* dst_fp8,
+                             float* d_scale_out, int64_t n, cudaStream_t stream);
+void gelu_mul_f32_to_fp8_tensor(float* x_inout, const float* mul_src, void* dst_fp8,
+                                float* d_scale_out, int64_t n, cudaStream_t stream);
+void matmul_fp8_cublaslt(const void* W_fp8, const float* d_w_scale,
+                         const void* X_fp8, const float* d_x_scale,
+                         void* Y_out, bool y_is_f16,
+                         int M, int N, int K,
+                         void* workspace, size_t ws_bytes,
+                         cudaStream_t stream);
+
+// Single-launch wave-saturating Q+K(+V) GEMV for M=1 (eliminates wave quantization & 36 launches!)
+void matmul_repacked_q4_k_qkv_m1(const void* Wq_repacked, int Nq, float* Yq,
+                                 const void* Wk_repacked, int Nk, float* Yk,
+                                 const void* Wv_repacked, int Nv, float* Yv,
+                                 const BlockQ8_1* X_q8, int K, cudaStream_t stream);
+
+// Single-launch fused M=1 PLE: quantize_x -> ple_inp_gate + gelu_tanh + mul(ple_il) -> BlockQ8_1!
+void ple_gate_gelu_mul_to_q8_1_m1(const void* W_ple_gate_repacked,
+                                  const float* x_f32,
+                                  const float* ple_il,
+                                  BlockQ8_1* out_q8,
+                                  int N, int K,
+                                  cudaStream_t stream);
+
+// Optional --lm-head-q4 helpers (repacked Q6_K -> group-32 INT4 DP4A, 31.5% smaller & ~1.6x faster LM head!)
+void quantize_repacked_q6_k_to_q4_g32(const void* W_repacked, void* dst_qs, void* dst_scales_f16,
+                                      int N, int K, cudaStream_t stream);
+void matmul_q4_g32_q8_1_m1_softcap(const void* W_qs, const void* W_scales_f16,
+                                   const BlockQ8_1* X_q8, float* Y,
+                                   int N, int K, float softcap, cudaStream_t stream);
+
+void matmul_repacked_q4_k_q8_1(const void* W_repacked,
+                               const BlockQ8_1* X_q8,
+                               void* Y_out,
+                               bool y_is_f16,
+                               int M,
+                               int N,
+                               int K,
+                               cudaStream_t stream);
+
+// Super-block Q8_K quantization & 123 TOPS sm_89 INT8 Tensor Core Prefill GEMM!
+void quantize_f32_to_q8_k(const float* X, BlockQ8_K* out, int M, int K, cudaStream_t stream);
+void quantize_f16_to_q8_k(const void* X_f16, BlockQ8_K* out, int M, int K, cudaStream_t stream);
+void rms_norm_to_q8_k(const float* x, const float* weight, BlockQ8_K* out_q8k, int M, int K, float eps, cudaStream_t stream);
+
+void matmul_repacked_q4_k_q8_k(const void* W_repacked,
+                               const BlockQ8_K* X_q8k,
+                               void* Y_out,
+                               bool y_is_f16,
+                               int M,
+                               int N,
+                               int K,
+                               cudaStream_t stream);
+
+// Dequant RepackedQ4K / Q4_K / Q6_K -> FP8_E4M3 + cublasLt FP8xFP8 Tensor Core (123 TFLOPS dense!)
+void dequant_q4_k_to_fp8_per_tensor(const void* src_q4k, void* dst_fp8, float* d_scale, int N, int K, cudaStream_t stream);
+void matmul_fp8_cublaslt_bench(const void* W_fp8, const void* X_fp8, void* Y_f16,
+                               int M, int N, int K, void* workspace, size_t ws_bytes, cudaStream_t stream);
+
+void matmul_repacked_q4_k_gate_up_geglu_q8_1(const void* W_gate_repacked,
+                                             const void* W_up_repacked,
+                                             const BlockQ8_1* X_q8,
+                                             float* Y_f32,
+                                             BlockQ8_1* Y_q8,
+                                             int M,
+                                             int N,
+                                             int K,
+                                             cudaStream_t stream);
+
+void matmul_repacked_q6_k_q8_1_m1(const void* W_repacked,
+                                  const BlockQ8_1* X_q8,
+                                  float* Y,
+                                  int N,
+                                  int K,
+                                  float softcap,
+                                  cudaStream_t stream);
+
+void matmul_repacked_q6_k_f16(const void* W_repacked,
+                              const void* X_f16,
+                              void* Y_out,
+                              bool y_is_f16,
+                              int M,
+                              int N,
+                              int K,
+                              float softcap,
+                              cudaStream_t stream);
+
 // Y[M, N] = X[M, K] @ W^T, where W has GGML shape [K, N] (N rows of K elements) in `w_dtype`.
 // Automatically uses warp-specialized vectorized GEMV for M <= 8 and tiled F16 dequant + cuBLAS
 // Tensor Core GEMM for M > 8 (prefill).
@@ -163,6 +298,29 @@ void rms_norm_residual_add(const float* x,
                            int n_rows,
                            int dim,
                            float eps,
+                           cudaStream_t stream);
+
+// Same as rms_norm_residual_add, reading F16 input directly (zero F16->F32 cast in FP8 prefill!)
+void rms_norm_residual_add_f16_in(const void* x_f16,
+                                  const float* weight,
+                                  float* residual_inout,
+                                  const float* d_out_scale,
+                                  int n_rows,
+                                  int dim,
+                                  float eps,
+                                  cudaStream_t stream);
+
+// Fused per-head RMSNorm + NeoX RoPE in-place (eliminates 66 launches + global roundtrip per decode step!)
+void rms_norm_rope_inplace(float* x,
+                           const float* norm_weight,
+                           const int32_t* d_positions,
+                           const float* rope_freqs,
+                           int n_tokens,
+                           int n_heads,
+                           int head_dim,
+                           int rope_dim,
+                           float eps,
+                           float freq_base,
                            cudaStream_t stream);
 
 // LayerNorm with mean subtraction (used by Gemma 4 audio Conv2D subsampling)

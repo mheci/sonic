@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
     int max_ctx = 4352;
     bool quick = false;
     bool all_tiers = true;
+    bool run_profile = false;
+    bool lm_head_q4 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -56,13 +58,15 @@ int main(int argc, char** argv) {
             else json_out = "-";
         }
         else if (a == "--kv-dtype") kv_dtype = parse_kv_dtype(next());
+        else if (a == "--lm-head-q4") lm_head_q4 = true;
         else if (a == "--ctx") max_ctx = std::stoi(next());
         else if (a == "--quick") quick = true;
         else if (a == "--no-tiers") all_tiers = false;
+        else if (a == "--profile") run_profile = true;
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: sonic-bench --model <gguf> [--mmproj <gguf>] [--mtp <gguf>] "
                         "[--image <path>] [--audio <path>] [--kv-dtype f16|fp8|q8] "
-                        "[--ctx 4352] [--quick] [--no-tiers] [--json-out <file>] [--json [file|-]]\n");
+                        "[--ctx 4352] [--quick] [--no-tiers] [--profile] [--json-out <file>] [--json [file|-]]\n");
             return 0;
         }
     }
@@ -103,6 +107,162 @@ int main(int argc, char** argv) {
                 gpu.total_bytes / (1024.0 * 1024.0),
                 gpu.free_bytes / (1024.0 * 1024.0));
 
+    if (run_profile) {
+        std::printf("\n=== Kernel Microbenchmark Profiler (RTX 4060 sm_89) ===\n");
+        sonic::CudaStream stream;
+        stream.create();
+        sonic::CublasHandle cublas;
+        cublas.create(stream.get());
+
+        auto time_ms = [&](int iters, auto&& fn) {
+            for (int i = 0; i < 3; ++i) fn();
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            cudaEventRecord(ev0, stream.get());
+            for (int i = 0; i < iters; ++i) fn();
+            cudaEventRecord(ev1, stream.get());
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+            return static_cast<double>(ms) / iters;
+        };
+
+        // Allocate workspace + representative Gemma 4 weight tensors
+        sonic::CudaBuffer d_w_q4k(10240ULL * (2560 / 256) * 144);
+        sonic::CudaBuffer d_w_q4k_b(10240ULL * (2560 / 256) * 144);
+        sonic::CudaBuffer d_w_q6k_down(2560ULL * (10240 / 256) * 210);
+        sonic::CudaBuffer d_w_q6k_lm(262144ULL * (2560 / 256) * 210);
+        sonic::CudaBuffer d_w_bf16_ple(10752ULL * 2560 * 2);
+        sonic::CudaBuffer d_x(512ULL * 10240 * sizeof(float));
+        sonic::CudaBuffer d_y(512ULL * 262144 * sizeof(float));
+        sonic::CudaBuffer d_q8(512ULL * (10240 / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_fw(56ULL * 1024 * 1024);
+        sonic::CudaBuffer d_fx(24ULL * 1024 * 1024);
+        sonic::CudaBuffer d_fy(24ULL * 1024 * 1024);
+        d_w_q4k.zero(); d_w_q4k_b.zero(); d_w_q6k_down.zero(); d_w_q6k_lm.zero();
+        d_w_bf16_ple.zero(); d_x.zero(); d_q8.zero();
+
+        sonic::kernels::MatmulWorkspace ws{};
+        ws.cublas = cublas.get();
+        ws.f16_weight_scratch = d_fw.data();
+        ws.f16_weight_scratch_bytes = d_fw.size();
+        ws.f16_input_scratch = d_fx.data();
+        ws.f16_input_scratch_bytes = d_fx.size();
+        ws.f16_output_scratch = d_fy.data();
+        ws.f16_output_scratch_bytes = d_fy.size();
+        ws.q8_1_scratch = d_q8.as<sonic::kernels::BlockQ8_1>();
+        ws.q8_1_scratch_blocks = d_q8.size() / sizeof(sonic::kernels::BlockQ8_1);
+
+        auto report_gemm = [&](const char* name, int M, int N, int K, size_t w_bytes, auto&& fn) {
+            const double ms = time_ms(M >= 128 ? 10 : 30, fn);
+            const double gbps = (static_cast<double>(w_bytes) / 1e9) / (ms / 1e3);
+            const double tflops = (2.0 * M * N * K / 1e12) / (ms / 1e3);
+            std::printf("  %-34s M=%4d N=%6d K=%5d | %6.3f ms | %6.1f GB/s | %6.2f TFLOP/s\n",
+                        name, M, N, K, ms, gbps, tflops);
+        };
+
+        for (int M : {1, 5, 8}) {
+            report_gemm("Q4_K DP4A ffn_gate", M, 10240, 2560, d_w_q4k.size(), [&]() {
+                sonic::kernels::matmul_q8_1(d_w_q4k.data(), sonic::DType::Q4_K, ws.q8_1_scratch, d_y.as<float>(), M, 10240, 2560, stream.get());
+            });
+            report_gemm("Q4_K DP4A Gate+Up+GeGLU", M, 10240, 2560, d_w_q4k.size() * 2, [&]() {
+                sonic::kernels::matmul_gate_up_geglu_q4_k_q8_1(d_w_q4k.data(), d_w_q4k_b.data(), ws.q8_1_scratch, d_y.as<float>(), M, 10240, 2560, stream.get());
+            });
+            report_gemm("Q6_K DP4A ffn_down", M, 2560, 10240, d_w_q6k_down.size(), [&]() {
+                sonic::kernels::matmul_q8_1(d_w_q6k_down.data(), sonic::DType::Q6_K, ws.q8_1_scratch, d_y.as<float>(), M, 2560, 10240, stream.get());
+            });
+            report_gemm("Q6_K DP4A LM Head 262k", M, 262144, 2560, d_w_q6k_lm.size(), [&]() {
+                sonic::kernels::matmul_q8_1(d_w_q6k_lm.data(), sonic::DType::Q6_K, ws.q8_1_scratch, d_y.as<float>(), M, 262144, 2560, stream.get());
+            });
+        }
+        report_gemm("BF16 M=1 per_layer_model_proj", 1, 10752, 2560, d_w_bf16_ple.size(), [&]() {
+            sonic::kernels::matmul(d_w_bf16_ple.data(), sonic::DType::BF16, d_x.as<float>(), d_y.as<float>(), 1, 10752, 2560, ws, stream.get());
+        });
+        report_gemm("Q4_K dequant->F16 + cuBLAS", 512, 10240, 2560, d_w_q4k.size(), [&]() {
+            sonic::kernels::matmul_f16_prefill(d_w_q4k.data(), sonic::DType::Q4_K, d_fx.data(), d_fy.data(), true, 512, 10240, 2560, ws, stream.get());
+        });
+        report_gemm("Q6_K dequant->F16 + cuBLAS", 512, 2560, 10240, d_w_q6k_down.size(), [&]() {
+            sonic::kernels::matmul_f16_prefill(d_w_q6k_down.data(), sonic::DType::Q6_K, d_fx.data(), d_fy.data(), true, 512, 2560, 10240, ws, stream.get());
+        });
+        report_gemm("Pure cuBLAS FP16 (no dequant)", 512, 10240, 2560, 10240ULL * 2560 * 2, [&]() {
+            sonic::kernels::matmul_f16_prefill(d_fw.data(), sonic::DType::F16, d_fx.data(), d_fy.data(), true, 512, 10240, 2560, ws, stream.get());
+        });
+        report_gemm("Q4_K dequant_to_f16 only", 512, 10240, 2560, d_w_q4k.size(), [&]() {
+            sonic::kernels::dequantize_to_f16(d_w_q4k.data(), sonic::DType::Q4_K, d_fw.data(), 10240, 2560, stream.get());
+        });
+        report_gemm("Q6_K dequant_to_f16 only", 512, 2560, 10240, d_w_q6k_down.size(), [&]() {
+            sonic::kernels::dequantize_to_f16(d_w_q6k_down.data(), sonic::DType::Q6_K, d_fw.data(), 2560, 10240, stream.get());
+        });
+
+        // Profile NEW RepackedQ4K (242 TOPS INT8 TC) & RepackedQ6K (121 TFLOPS FP16 TC)!
+        std::printf("\n--- NEW RepackedQ4K & RepackedQ6K Tensor Core / GEMV Kernels ---\n");
+        sonic::CudaBuffer d_rep_q4k(sonic::kernels::repacked_q4_k_bytes(10240, 2560));
+        sonic::CudaBuffer d_rep_q4k_b(sonic::kernels::repacked_q4_k_bytes(10240, 2560));
+        sonic::CudaBuffer d_rep_q6k_down(sonic::kernels::repacked_q6_k_bytes(2560, 10240));
+        sonic::CudaBuffer d_rep_q6k_lm(sonic::kernels::repacked_q6_k_bytes(262144, 2560));
+        sonic::kernels::repack_q4_k(d_w_q4k.data(), d_rep_q4k.data(), 10240, 2560, stream.get());
+        sonic::kernels::repack_q4_k(d_w_q4k_b.data(), d_rep_q4k_b.data(), 10240, 2560, stream.get());
+        sonic::kernels::repack_q6_k(d_w_q6k_down.data(), d_rep_q6k_down.data(), 2560, 10240, stream.get());
+        sonic::kernels::repack_q6_k(d_w_q6k_lm.data(), d_rep_q6k_lm.data(), 262144, 2560, stream.get());
+        stream.synchronize();
+
+        sonic::CudaBuffer d_q8k(1024ULL * (10240 / 256) * sizeof(sonic::kernels::BlockQ8_K));
+        d_q8k.zero();
+        sonic::CudaBuffer d_lt_ws(32ULL * 1024 * 1024);
+
+        for (int M : {1, 5, 8, 16, 512}) {
+            if (M == 512) {
+                report_gemm("RepackedQ4K Q8_K TC ffn_gate", M, 10240, 2560, d_rep_q4k.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_q8_k(d_rep_q4k.data(), d_q8k.as<sonic::kernels::BlockQ8_K>(), d_fy.data(), true, M, 10240, 2560, stream.get());
+                });
+                report_gemm("Q4_K->FP8 + cublasLt FP8 TC", M, 10240, 2560, d_w_q4k.size(), [&]() {
+                    sonic::kernels::dequant_q4_k_to_fp8_per_tensor(d_w_q4k.data(), d_fw.data(), nullptr, 10240, 2560, stream.get());
+                    sonic::kernels::matmul_fp8_cublaslt_bench(d_fw.data(), d_fx.data(), d_fy.data(), M, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+                });
+                report_gemm("Pure cublasLt FP8 TC (no dq)", M, 10240, 2560, 10240ULL * 2560, [&]() {
+                    sonic::kernels::matmul_fp8_cublaslt_bench(d_fw.data(), d_fx.data(), d_fy.data(), M, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+                });
+                report_gemm("RepackedQ4K Q8_K TC (M=1024)", 1024, 10240, 2560, d_rep_q4k.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_q8_k(d_rep_q4k.data(), d_q8k.as<sonic::kernels::BlockQ8_K>(), d_fy.data(), true, 1024, 10240, 2560, stream.get());
+                });
+                report_gemm("Q4_K->FP8 + cublasLt (M=1024)", 1024, 10240, 2560, d_w_q4k.size(), [&]() {
+                    sonic::kernels::dequant_q4_k_to_fp8_per_tensor(d_w_q4k.data(), d_fw.data(), nullptr, 10240, 2560, stream.get());
+                    sonic::kernels::matmul_fp8_cublaslt_bench(d_fw.data(), d_fx.data(), d_fy.data(), 1024, 10240, 2560, d_lt_ws.data(), d_lt_ws.size(), stream.get());
+                });
+            } else {
+                report_gemm("RepackedQ4K TC/GEMV ffn_gate", M, 10240, 2560, d_rep_q4k.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_q8_1(d_rep_q4k.data(), ws.q8_1_scratch, d_y.data(), false, M, 10240, 2560, stream.get());
+                });
+            }
+            if (M <= 16) {
+                report_gemm("RepackedQ4K Gate+Up+GeGLU", M, 10240, 2560, d_rep_q4k.size() * 2, [&]() {
+                    sonic::kernels::matmul_repacked_q4_k_gate_up_geglu_q8_1(d_rep_q4k.data(), d_rep_q4k_b.data(), ws.q8_1_scratch, d_y.as<float>(), nullptr, M, 10240, 2560, stream.get());
+                });
+            }
+            if (M == 1) {
+                report_gemm("RepackedQ6K DP4A ffn_down", 1, 2560, 10240, d_rep_q6k_down.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6k_down.data(), ws.q8_1_scratch, d_y.as<float>(), 2560, 10240, 0.0f, stream.get());
+                });
+                report_gemm("RepackedQ6K DP4A LM Head 262k", 1, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6k_lm.data(), ws.q8_1_scratch, d_y.as<float>(), 262144, 2560, 30.0f, stream.get());
+                });
+            } else {
+                report_gemm("RepackedQ6K TC ffn_down", M, 2560, 10240, d_rep_q6k_down.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_f16(d_rep_q6k_down.data(), d_fx.data(), d_y.data(), false, M, 2560, 10240, 0.0f, stream.get());
+                });
+                if (M <= 16) {
+                    report_gemm("RepackedQ6K TC LM Head 262k", M, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                        sonic::kernels::matmul_repacked_q6_k_f16(d_rep_q6k_lm.data(), d_fx.data(), d_y.data(), false, M, 262144, 2560, 30.0f, stream.get());
+                    });
+                }
+            }
+        }
+        return 0;
+    }
+
     // 1. Core LLM Prefill / Decode / Context Scaling / MTP / KV Persistence under GPU_RAM
     //    (Does NOT load 946 MiB mmproj during text benchmarks -> zero WDDM VRAM paging, matching llama-bench!)
     {
@@ -113,6 +273,7 @@ int main(int argc, char** argv) {
         opts.auto_discover_companions = false;
         opts.tier_mode = sonic::MemoryTierMode::GPU_RAM;
         opts.kv_dtype = kv_dtype;
+        opts.lm_head_q4 = lm_head_q4;
         opts.max_context = max_ctx;
 
         sonic::Status st = engine.load(opts);

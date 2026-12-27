@@ -107,6 +107,7 @@ Status SonicEngine::load(const LoadOptions& opts) {
 
         ModelConfig cfg = parse_config_from_gguf(gguf_);
         model_ = create_model_for_arch(cfg.arch);
+        model_->set_lm_head_q4(opts_.lm_head_q4);
         st = model_->load_gguf(gguf_, mem_);
         if (!st) {
             model_.reset();
