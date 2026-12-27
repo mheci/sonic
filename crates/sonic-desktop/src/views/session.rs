@@ -713,7 +713,7 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         })
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .max_w(260.0)
+        .max_w(215.0)
         .min_w(0.0)
         .shrink()
         .px(8.0)
@@ -776,13 +776,92 @@ fn render_elevated_composer(s: &SonicLinuxApp, t: &SonicTokens, max_width: f32) 
         )));
     }
 
+    let ctx_budget_k = u64::from(s.config.engine.context_window_k).max(4);
+    let ctx_budget_tokens = ctx_budget_k * 1024;
+    let base_used = if s.home_landing {
+        0
+    } else {
+        s.inbox.selected().map(|thr| thr.tokens_used).unwrap_or(0)
+    };
+    let live_extra = if s.live_gen.active {
+        s.live_gen.tokens_generated
+    } else {
+        0
+    };
+    let ctx_used = base_used.saturating_add(live_extra);
+    let ctx_ratio = (ctx_used as f32 / ctx_budget_tokens as f32).clamp(0.0, 1.0);
+    let ctx_pct = (ctx_ratio * 100.0).round() as u32;
+    let ctx_tone = if ctx_pct >= 90 {
+        Tone::Danger
+    } else if ctx_pct >= 70 {
+        Tone::Warning
+    } else if ctx_used > 0 {
+        Tone::Accent
+    } else {
+        Tone::Neutral
+    };
+    let ctx_label = if ctx_used >= 1_000 {
+        format!("{:.1}k/{ctx_budget_k}k", ctx_used as f64 / 1000.0)
+    } else if ctx_used > 0 {
+        format!("{ctx_used}/{ctx_budget_k}k")
+    } else {
+        format!("{ctx_pct}% · {ctx_budget_k}k")
+    };
+    let ctx_bar_w = (ctx_ratio * 24.0).clamp(if ctx_used > 0 { 2.0 } else { 0.0 }, 24.0);
+
+    let context_pill = row()
+        .key("composer-context-pill")
+        .role("button")
+        .label(format!(
+            "Context window {ctx_pct}% ({ctx_used} of {ctx_budget_tokens} tokens)"
+        ))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .shrink_by(0.0)
+        .px(6.5)
+        .py(3.5)
+        .gap(5.0)
+        .radius(6.0)
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .hover(t.hover)
+        .center_y()
+        .on_press(|app: &mut SonicLinuxApp| {
+            app.settings_section = crate::config::SettingsSection::LocalLlm;
+            app.set_center_view(CenterView::Settings);
+        })
+        .child(
+            row()
+                .w(24.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.border_strong)
+                .child(
+                    el().w(ctx_bar_w)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(t.tone_fg(ctx_tone)),
+                ),
+        )
+        .child(
+            text(ctx_label)
+                .font(t.mono_xs())
+                .color(if ctx_pct >= 70 {
+                    t.tone_fg(ctx_tone)
+                } else {
+                    t.text_muted
+                })
+                .nowrap(),
+        );
+
     let right_controls = row()
         .grow(1.0)
         .min_w(0.0)
         .justify_end()
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
         .child(model_pill)
+        .child(context_pill)
         .child(
             row()
                 .key("picker-effort")
@@ -978,35 +1057,62 @@ fn render_timeline_entry(
                     ),
             ),
 
-        TimelineEntryKind::AssistantReply => col()
-            .key(format!("tl-asst-{eid}"))
-            .w_full()
-            .px(2.0)
-            .py(4.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .center_y()
+        TimelineEntryKind::AssistantReply { tok_per_sec_tenths } => {
+            let mut right_meta = row().gap(6.0).shrink_by(0.0).center_y();
+            if let Some(tenths) = tok_per_sec_tenths
+                && *tenths > 0
+            {
+                right_meta = right_meta
                     .child(
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(svg_icon(&icons::SONIC_MARK_ICON, 13.0, t.accent))
-                            .child(
-                                text(model.split(' ').next().unwrap_or(model))
-                                    .font(t.mono_xs_bold())
-                                    .color(t.text_muted),
-                            ),
-                    )
-                    .child(
-                        text(entry.timestamp.clone())
+                        text(format!("{:.1} tok/s", f64::from(*tenths) / 10.0))
                             .font(t.mono_xs())
-                            .color(t.text_faint),
-                    ),
-            )
-            .child(render_markdown(t, format!("tl-md-{eid}"), &entry.body)),
+                            .color(t.accent)
+                            .nowrap(),
+                    )
+                    .child(text("·").font(t.mono_xs()).color(t.text_faint).nowrap());
+            }
+            right_meta = right_meta.child(
+                text(entry.timestamp.clone())
+                    .font(t.mono_xs())
+                    .color(t.text_faint)
+                    .nowrap(),
+            );
+
+            col()
+                .key(format!("tl-asst-{eid}"))
+                .w_full()
+                .px(2.0)
+                .py(4.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .min_w(0.0)
+                                .shrink()
+                                .center_y()
+                                .child(row().shrink_by(0.0).child(svg_icon(
+                                    &icons::SONIC_MARK_ICON,
+                                    13.0,
+                                    t.accent,
+                                )))
+                                .child(
+                                    text(model.split(' ').next().unwrap_or(model))
+                                        .font(t.mono_xs_bold())
+                                        .color(t.text_muted)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(right_meta),
+                )
+                .child(render_markdown(t, format!("tl-md-{eid}"), &entry.body))
+        }
 
         TimelineEntryKind::Reasoning {
             duration_ms,

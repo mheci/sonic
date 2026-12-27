@@ -405,7 +405,10 @@ pub struct PendingApproval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimelineEntryKind {
     UserPrompt,
-    AssistantReply,
+    AssistantReply {
+        #[serde(default)]
+        tok_per_sec_tenths: Option<u32>,
+    },
     Reasoning {
         duration_ms: u64,
         summary: String,
@@ -663,7 +666,9 @@ impl InboxState {
                     TimelineEntry {
                         id: "tl-6".to_owned(),
                         timestamp: "09:04".to_owned(),
-                        kind: TimelineEntryKind::AssistantReply,
+                        kind: TimelineEntryKind::AssistantReply {
+                        tok_per_sec_tenths: Some(1342),
+                    },
                         body: "Sonic Desktop is live on **Rune** with layered obsidian surfaces, Inter & IBM Plex Mono typography, and a strictly local loopback bridge (`127.0.0.1:11436` for `sonic-agentd`, `127.0.0.1:11435` for `sonic-server`).\n\n### Ready for review\n- **Inbox triage**: Press `j`/`k` to step threads, `S` to settle, `U` to restore, `/` to filter, or `Ctrl+K` for the command palette.\n- **Diff & checks**: Open the right review pane (`Ctrl+I`) to inspect worktree diffs, PTY output, 15 swarm roles, and the SHA-256 sandbox audit chain.\n\n```bash\ncargo test -p sonic-desktop && cargo run -p sonic-desktop -- --headless-check\n```".to_owned(),
                         collapsed: false,
                     },
@@ -714,7 +719,9 @@ impl InboxState {
                     TimelineEntry {
                         id: "tl-s2".to_owned(),
                         timestamp: "08:38".to_owned(),
-                        kind: TimelineEntryKind::AssistantReply,
+                        kind: TimelineEntryKind::AssistantReply {
+                        tok_per_sec_tenths: Some(1342),
+                    },
                         body: "Ready to tighten Strict mode: denies `ptrace`, `kexec_load`, and raw `io_uring_setup` on Linux plus zero outbound sockets in Windows AppContainer while preserving `cargo test` and `git`. Approve below to land `.sonic/sandbox.toml`.".to_owned(),
                         collapsed: false,
                     },
@@ -793,7 +800,9 @@ impl InboxState {
                 timeline: vec![TimelineEntry {
                     id: "tl-n1".to_owned(),
                     timestamp: "04:10".to_owned(),
-                    kind: TimelineEntryKind::AssistantReply,
+                    kind: TimelineEntryKind::AssistantReply {
+                        tok_per_sec_tenths: Some(1342),
+                    },
                     body: "Unified `sonic-desktop` packaging wired for MSIX, WiX v5 MSI, Debian Stable `.deb`, Fedora Stable `.rpm`, and NixOS `flake.nix`.".to_owned(),
                     collapsed: false,
                 }],
@@ -827,7 +836,9 @@ impl InboxState {
                 timeline: vec![TimelineEntry {
                     id: "tl-p1".to_owned(),
                     timestamp: "Yesterday".to_owned(),
-                    kind: TimelineEntryKind::AssistantReply,
+                    kind: TimelineEntryKind::AssistantReply {
+                        tok_per_sec_tenths: Some(1342),
+                    },
                     body: "PR #128 merged cleanly into main; auto-settled into archive.".to_owned(),
                     collapsed: false,
                 }],
@@ -861,7 +872,9 @@ impl InboxState {
                 timeline: vec![TimelineEntry {
                     id: "tl-o1".to_owned(),
                     timestamp: "5d ago".to_owned(),
-                    kind: TimelineEntryKind::AssistantReply,
+                    kind: TimelineEntryKind::AssistantReply {
+                        tok_per_sec_tenths: Some(1342),
+                    },
                     body: "Captured 521.5 tok/s hybrid decode numbers in docs/BENCHMARKS.md.".to_owned(),
                     collapsed: false,
                 }],

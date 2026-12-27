@@ -498,10 +498,13 @@ impl SonicLinuxApp {
                         thr.timeline
                             .retain(|e| !matches!(e.kind, TimelineEntryKind::EngineAction { .. }));
                         let next_id = format!("tl-{}", thr.timeline.len() + 1);
+                        let tok_per_sec_tenths = tok_per_sec
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|v| (v * 10.0).round().clamp(1.0, 999_999.0) as u32);
                         thr.timeline.push(TimelineEntry {
                             id: next_id,
                             timestamp: Utc::now().format("%H:%M").to_string(),
-                            kind: TimelineEntryKind::AssistantReply,
+                            kind: TimelineEntryKind::AssistantReply { tok_per_sec_tenths },
                             body: reply,
                             collapsed: false,
                         });
@@ -1525,7 +1528,9 @@ impl SonicLinuxApp {
             thr.timeline.push(TimelineEntry {
                 id: reply_id,
                 timestamp: now.format("%H:%M").to_string(),
-                kind: TimelineEntryKind::AssistantReply,
+                kind: TimelineEntryKind::AssistantReply {
+                    tok_per_sec_tenths: None,
+                },
                 body: format!(
                     "[local headless] Recorded prompt for {model} (speed={speed}). Connect sonic-server at {DEFAULT_SERVER_URL}."
                 ),

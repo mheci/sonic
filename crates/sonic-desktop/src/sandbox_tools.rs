@@ -83,7 +83,7 @@ pub fn build_thread_chat_messages(
                     });
                 }
             }
-            TimelineEntryKind::AssistantReply => {
+            TimelineEntryKind::AssistantReply { .. } => {
                 if !entry.body.trim().is_empty() {
                     messages.push(ChatMessage {
                         role: ChatRole::Assistant,
@@ -884,7 +884,9 @@ mod tests {
             TimelineEntry {
                 id: "t2".to_owned(),
                 timestamp: "09:48".to_owned(),
-                kind: TimelineEntryKind::AssistantReply,
+                kind: TimelineEntryKind::AssistantReply {
+                    tok_per_sec_tenths: None,
+                },
                 body: "Blocked by this thread's No internet policy.".to_owned(),
                 collapsed: false,
             },
