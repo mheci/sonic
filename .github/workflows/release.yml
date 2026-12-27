@@ -68,32 +68,19 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('gui/SonicStudio.WinUI/**/*.csproj') }}
-          restore-keys: |
-            nuget-${{ runner.os }}-
-
-      - name: Install WiX Toolset v4 CLI
+      - name: Install WiX Toolset v5 CLI
         shell: pwsh
         run: |
           dotnet tool install --global wix --version "5.*"
           "$HOME\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build Rust Windows release binaries
-        run: cargo build --release -p sonic-cli -p sonic-agentd
+      - name: Build Rust Windows release binaries (sonic + sonic-agentd + sonic-desktop)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-desktop
 
-      - name: Build SonicStudio.WinUI (Release | x64)
-        run: dotnet build gui/SonicStudio.WinUI/SonicStudio.sln -c Release -p:Platform=x64 --nologo
+      - name: Smoke-test sonic-desktop headless check on Windows
+        run: .\target\release\sonic-desktop.exe --headless-check
 
-      - name: Package MSIX, WiX v4 MSI, AppInstaller, and Portable ZIP
+      - name: Package MSIX, WiX v5 MSI, AppInstaller, and Portable ZIP
         shell: pwsh
         env:
           SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
@@ -151,8 +138,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-linux)
-        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-linux
+      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-desktop)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-desktop
 
       - name: Install nFPM
         run: |
@@ -167,7 +154,7 @@ jobs:
           mkdir -p dist/release-linux dist/tarball/sonic-${SONIC_VERSION}-linux-x86_64
           nfpm package --config packaging/debian/nfpm-deb.yaml --packager deb --target dist/release-linux/
           nfpm package --config packaging/fedora/nfpm-rpm.yaml --packager rpm --target dist/release-linux/
-          cp target/release/sonic target/release/sonic-agentd target/release/sonic-linux \
+          cp target/release/sonic target/release/sonic-agentd target/release/sonic-desktop \
             dist/tarball/sonic-${SONIC_VERSION}-linux-x86_64/
           if [[ -f LICENSE ]]; then
             cp LICENSE dist/tarball/sonic-${SONIC_VERSION}-linux-x86_64/
@@ -183,7 +170,7 @@ jobs:
             sonic --version
             sonic doctor --json
             sonic-agentd --version
-            sonic-linux --headless-check
+            sonic-desktop --headless-check
           '
 
       - name: Smoke-test .rpm in clean fedora:latest container
@@ -193,7 +180,7 @@ jobs:
             sonic --version
             sonic doctor --json
             sonic-agentd --version
-            sonic-linux --headless-check
+            sonic-desktop --headless-check
           '
 
       - name: Upload Linux release artifacts

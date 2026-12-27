@@ -16,8 +16,7 @@ Thanks for helping build Sonic! This guide covers our repository architecture, l
 | `crates/sonic-ext` | Rust 2024 | TOML themes, UI DSL, Rhai scripting, capability-gated `wasmtime` plugins |
 | `crates/sonic-agentd` | Rust 2024 | Local HTTP/SSE + IPC harness daemon (`127.0.0.1:11436`) |
 | `crates/sonic-cli` | Rust 2024 | Headless CLI (`sonic`) for automation, `doctor`, and `bench` |
-| `crates/sonic-linux` | Rust 2024 (`anomalyco/rune`) | Native GPU-rendered Linux desktop shell |
-| `gui/SonicStudio.WinUI` | C# / .NET 10 / WinUI 3 | Native Windows 11 desktop shell (`MicaBackdrop`, EN/AR RTL) |
+| `crates/sonic-desktop` | Rust 2024 (`anomalyco/rune`) | Unified native GPU-rendered desktop shell (Windows 11, Debian, Fedora, NixOS) |
 | `engine/` | C++20 / CUDA 13.5+ | Built-in local CUDA inference engine (`sonic-server`, `sm_89`) |
 | `packaging/` & `flake.nix` | MSIX, WiX v4, `nfpm`, Nix | Windows, Debian, Fedora, and NixOS installers |
 | `design/`, `assets/`, `docs/` | JSON, SVG/PNG/ICO, Markdown | Brand identity, WCAG tokens, ADRs, 600-feature roadmap, threat model |
@@ -35,15 +34,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Windows 11 WinUI 3 Shell
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-gui.ps1 -Configuration Release
-dotnet test gui/SonicStudio.WinUI/SonicStudio.Tests/SonicStudio.Tests.csproj
-```
-
-### Linux Rune Shell (Headless Smoke Check)
+### Unified Rune Desktop Shell (Headless Smoke Check)
 ```bash
-cargo run -p sonic-linux -- --headless-check
+cargo run -p sonic-desktop -- --headless-check
 ```
 
 ### Optional Local CUDA Engine (NVIDIA GPU Hosts)
@@ -75,5 +68,5 @@ nix build .#sonic
 
 1. Open an issue or reference the corresponding roadmap feature ID (`001`–`600` in [`docs/ROADMAP.md`](docs/ROADMAP.md)) or ADR (`docs/adr/`).
 2. Keep PRs focused and fill out `.github/PULL_REQUEST_TEMPLATE.md` completely.
-3. Ensure all CI jobs (`rust-check`, `winui-build-test`, `benchmark-gate`, `security-scan`, `package-windows`, `package-debian`, `package-fedora`, `package-nix`) pass cleanly.
+3. Ensure all CI jobs (`rust-check`, `benchmark-gate`, `security-scan`, `package-windows`, `package-debian`, `package-fedora`, `package-nix`) pass cleanly.
 4. All contributions are licensed under the [MIT License](LICENSE).

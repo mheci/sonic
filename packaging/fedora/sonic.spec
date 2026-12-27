@@ -35,21 +35,21 @@ Recommends:     fontconfig
 Sonic is a local-first native desktop agentic coding harness combining a Rust
 workspace core (sonic CLI, sonic-agentd local daemon, built-in LSP engine,
 parallel code checkers, and per-session Linux namespace/seccomp sandbox) with
-a native GPU-rendered Rune desktop shell (sonic-linux).
+a native GPU-rendered Rune desktop shell (sonic-desktop).
 
 %prep
 %autosetup -n sonic-%{version}
 
 %build
-cargo build --release --locked -p sonic-cli -p sonic-agentd -p sonic-linux
+cargo build --release --locked -p sonic-cli -p sonic-agentd -p sonic-desktop
 
 %check
-cargo test --locked -p sonic-cli -p sonic-agentd -p sonic-linux
+cargo test --locked -p sonic-cli -p sonic-agentd -p sonic-desktop
 
 %install
 install -Dm0755 target/release/sonic %{buildroot}%{_bindir}/sonic
 install -Dm0755 target/release/sonic-agentd %{buildroot}%{_bindir}/sonic-agentd
-install -Dm0755 target/release/sonic-linux %{buildroot}%{_bindir}/sonic-linux
+install -Dm0755 target/release/sonic-desktop %{buildroot}%{_bindir}/sonic-desktop
 install -Dm0644 packaging/fedora/sonic.desktop %{buildroot}%{_datadir}/applications/sonic.desktop
 install -Dm0644 packaging/debian/sonic.1 %{buildroot}%{_mandir}/man1/sonic.1
 install -Dm0644 assets/logo/sonic-mark.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sonic.svg
@@ -65,7 +65,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/sonic.desktop
 %doc packaging/fedora/SELINUX.md
 %{_bindir}/sonic
 %{_bindir}/sonic-agentd
-%{_bindir}/sonic-linux
+%{_bindir}/sonic-desktop
 %{_datadir}/applications/sonic.desktop
 %{_mandir}/man1/sonic.1*
 %{_datadir}/icons/hicolor/scalable/apps/sonic.svg
@@ -76,4 +76,4 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/sonic.desktop
 
 %changelog
 * Sun Dec 27 2026 Sonic Contributors <maintainers@sonic.dev> - 0.1.0-1
-- Initial Fedora Stable release bundling sonic, sonic-agentd, and sonic-linux.
+- Initial Fedora Stable release bundling sonic, sonic-agentd, and sonic-desktop.

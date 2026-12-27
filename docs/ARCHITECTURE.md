@@ -1,8 +1,8 @@
 # Sonic — Architecture & Specification
 
-Sonic is a local-first, native desktop agentic coding harness built on a **shared native Rust core** (`crates/`), **native Windows 11 WinUI 3** (`gui/SonicStudio.WinUI`), and a **native Linux GPU-rendered `anomalyco/rune` shell** (`crates/sonic-linux` replicating `opencode-desktop`'s minimalist workstation aesthetic, strictly local-only), paired with our from-scratch **CUDA C++20/23 local LLM inference engine** (`engine/`) targeting zero-waste maximum throughput on consumer NVIDIA GPUs (reference rig: RTX 4060 8 GB `sm_89`, CUDA 13.5, Ryzen 7 5700G, 32 GB RAM, NVMe SSD).
+Sonic is a local-first, native desktop agentic coding harness built on a **shared native Rust core** (`crates/`) and a **unified native GPU-rendered `anomalyco/rune` desktop app** (`crates/sonic-desktop` running on Windows 11, Debian, Fedora, and NixOS, replicating `opencode-desktop`'s minimalist workstation aesthetic fused with T3 Code's Inbox Sidebar V2, strictly local-only), paired with our from-scratch **CUDA C++20/23 local LLM inference engine** (`engine/`) targeting zero-waste maximum throughput on consumer NVIDIA GPUs (reference rig: RTX 4060 8 GB `sm_89`, CUDA 13.5, Ryzen 7 5700G, 32 GB RAM, NVMe SSD).
 
-See [`docs/adr/`](adr/) for the foundational architecture decision records (`ADR-0001` through `ADR-0006`) and [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for trust boundaries and STRIDE mitigations.
+See [`docs/adr/`](adr/) for the foundational architecture decision records (`ADR-0001` through `ADR-0007`) and [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for trust boundaries and STRIDE mitigations.
 
 ## 1. Repository Layout & Multi-Layer Architecture
 
@@ -16,9 +16,8 @@ See [`docs/adr/`](adr/) for the foundational architecture decision records (`ADR
 - `crates/sonic-agentd` — Local loopback background daemon (`http://127.0.0.1:11436`) exposing all Rust core harness services over HTTP/SSE so desktop shells and CLI clients share one authoritative state machine.
 - `crates/sonic-cli` — Headless `sonic` CLI for automation, `sonic doctor --json`, and `sonic bench --json --check-budgets` CI regression gates.
 
-### 1.2 Native Desktop Shells
-- `gui/SonicStudio.WinUI` — Native Windows 11 `.NET 10` + `Microsoft.WindowsAppSDK 1.8` **WinUI 3** desktop shell (`MicaBackdrop`, Inbox Sidebar V2 landing navigation, thread timeline & rich composer, Skills/Swarm/Diagnostics/Sandbox/Terminal/Settings views, 4-source local model hub, 60 Hz `TokenStreamCoalescer` + DirectComposition telemetry, live A/B benchmark arena, Malleable Studio, `sonic://` activation, and complete English `en-US` + Arabic RTL `ar-SA` `.resw` localization).
-- `crates/sonic-linux` — Native GPU-rendered Linux desktop shell powered by **`anomalyco/rune`** (pinned at rev `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`), replicating **`opencode-desktop`'s** calm layered obsidian workstation aesthetic (`#0E0E10` / `#131316` / `#18181C` + `#00D4FF` Sonic accent) and 3-pane layout while remaining strictly **local-only** (no cloud auth, no remote sync, no hosted dashboard). Supports `--headless-check` for containerized Debian, Fedora, and NixOS smoke testing.
+### 1.2 Unified Native Desktop App (`crates/sonic-desktop`)
+- `crates/sonic-desktop` — Unified native GPU-rendered desktop application for **Windows 11, Debian, Fedora, and NixOS** powered by **`anomalyco/rune`** (pinned at rev `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`), replicating **`opencode-desktop`'s** calm layered obsidian workstation aesthetic (`#0E0E10` / `#131316` / `#18181C` + `#00D4FF` Sonic accent) fused with **T3 Code's Inbox Sidebar V2** while remaining strictly **local-only** (no cloud auth, no remote sync, no hosted dashboard). Supports `--headless-check` and `--screenshot <png>` for automated CI and visual verification.
 
 ### 1.3 Built-in CUDA C++20/23 Local Inference Provider (`engine/`)
 - `engine/` — Pure C++20/CUDA20 inference core (`libsonic`), isolated local server (`sonic-server`), CLI (`sonic-cli`), benchmark suite (`sonic-bench`), and CUDA GPU unit tests (`sonic_tests`). Registered as a first-class local provider inside `ProviderRegistry` (`http://127.0.0.1:11435` + binary IPC) while remaining cleanly optional on CPU-only machines and CI runners.
@@ -87,7 +86,7 @@ Four explicit execution modes (plus `Auto` zero-waste planner):
 
 ## 4. IPC & Local Daemon Architecture
 
-- `sonic-server` runs the CUDA engine in an isolated process so heavy GPU prefill or NVMe streaming never drops a frame in either the Windows 11 **WinUI 3** (`SonicStudio.WinUI`) or Linux **Rune** (`sonic-linux`) 120 FPS renderer.
+- `sonic-server` runs the CUDA engine in an isolated process so heavy GPU prefill or NVMe streaming never drops a frame in the unified **Rune** (`sonic-desktop`) 120 FPS renderer on Windows 11 and Linux.
 - `sonic-agentd` (loopback `http://127.0.0.1:11436`) hosts the shared Rust harness runtime (Inbox SQLite WAL store, `SKILL.md` / `skills.sh` manager, 15-role sub-agent swarm, managed LSPs, parallel checkers, per-session sandbox + CoW overlay + hash-chained audit log, MCP client, Hermes memory, worktrees, and multi-provider router), allowing desktop GUIs and `sonic` CLI sessions to share one authoritative, strictly local-only state machine.
 - **Binary IPC Channel**: Windows Named Pipe (`\\.\pipe\sonic-ipc`) / Linux Unix socket (`/tmp/sonic-ipc.sock`) using length-prefixed binary frames (`magic = 0x534F4E43`, `u16 type`, `u32 len`, payload) for sub-millisecond token streaming and 60 Hz engine/GPU/KV/NVMe telemetry.
 - **Inference HTTP/SSE APIs** (`sonic-server`, default `127.0.0.1:11435`):

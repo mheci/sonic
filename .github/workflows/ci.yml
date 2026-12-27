@@ -72,44 +72,6 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
-  winui-build-test:
-    name: WinUI 3 Build & Test (Windows x64)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('gui/SonicStudio.WinUI/**/*.csproj') }}
-          restore-keys: |
-            nuget-${{ runner.os }}-
-
-      - name: Build SonicStudio.WinUI solution (Release | x64)
-        run: dotnet build gui/SonicStudio.WinUI/SonicStudio.sln -c Release -p:Platform=x64 --nologo
-
-      - name: Run SonicStudio.Tests
-        run: >-
-          dotnet test gui/SonicStudio.WinUI/SonicStudio.Tests/SonicStudio.Tests.csproj
-          -c Release --no-build --nologo
-          --results-directory TestResults
-          --logger "trx;LogFileName=sonic-winui-tests.trx"
-
-      - name: Upload WinUI test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: winui-test-results
-          path: TestResults/
-          if-no-files-found: warn
-
   benchmark-gate:
     name: Performance Benchmark Gate
     runs-on: ubuntu-latest
@@ -167,7 +129,7 @@ jobs:
           upload-artifact: true
 
   package-windows:
-    name: Package Windows (MSIX + WiX v4 MSI)
+    name: Package Windows (MSIX + WiX v5 MSI)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -179,32 +141,19 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('gui/SonicStudio.WinUI/**/*.csproj') }}
-          restore-keys: |
-            nuget-${{ runner.os }}-
-
-      - name: Install WiX Toolset v4 CLI
+      - name: Install WiX Toolset v5 CLI
         shell: pwsh
         run: |
           dotnet tool install --global wix --version "5.*"
           "$HOME\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build Rust Windows release binaries (sonic + sonic-agentd)
-        run: cargo build --release -p sonic-cli -p sonic-agentd
+      - name: Build Rust Windows release binaries (sonic + sonic-agentd + sonic-desktop)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-desktop
 
-      - name: Build SonicStudio.WinUI (Release | x64)
-        run: dotnet build gui/SonicStudio.WinUI/SonicStudio.sln -c Release -p:Platform=x64 --nologo
+      - name: Smoke-test sonic-desktop headless check on Windows
+        run: .\target\release\sonic-desktop.exe --headless-check
 
-      - name: Build Windows MSIX, WiX v4 MSI, and SHA-256 checksums
+      - name: Build Windows MSIX, WiX v5 MSI, and SHA-256 checksums
         shell: pwsh
         env:
           SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
@@ -270,8 +219,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-linux)
-        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-linux
+      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-desktop)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-desktop
 
       - name: Install nFPM
         run: |
@@ -295,7 +244,7 @@ jobs:
             sonic --version
             sonic doctor --json
             sonic-agentd --version
-            sonic-linux --headless-check
+            sonic-desktop --headless-check
           '
 
       - name: Upload Debian package artifacts
@@ -307,7 +256,7 @@ jobs:
 
   package-fedora:
     name: Package Fedora Stable (.rpm) & Container Smoke Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -335,8 +284,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-linux)
-        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-linux
+      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-desktop)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-desktop
 
       - name: Install nFPM
         run: |
@@ -359,7 +308,7 @@ jobs:
             sonic --version
             sonic doctor --json
             sonic-agentd --version
-            sonic-linux --headless-check
+            sonic-desktop --headless-check
           '
 
       - name: Upload Fedora package artifacts

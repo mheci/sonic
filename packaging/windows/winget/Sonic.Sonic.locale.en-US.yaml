@@ -10,12 +10,12 @@ PackageUrl: https://github.com/mheci/sonic
 License: MIT
 LicenseUrl: https://github.com/mheci/sonic/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Sonic Contributors
-ShortDescription: Local-first native desktop agentic coding harness with WinUI 3, Rust core, per-session sandbox, LSP, and sub-agent swarms.
+ShortDescription: Local-first native desktop agentic coding harness with Rune GPU UI, Rust core, per-session sandbox, LSP, and sub-agent swarms.
 Description: >-
   Sonic is a local-first native desktop agentic coding harness combining a Rust
   workspace core (sonic CLI, sonic-agentd daemon, LSP engine, parallel code
-  checkers, and per-session native OS sandbox) with a native Windows 11 WinUI 3
-  interface and Inbox Sidebar V2 workflow.
+  checkers, and per-session native OS sandbox) with a unified native GPU-rendered
+  Rune desktop interface (opencode-desktop aesthetic + T3 Code Inbox Sidebar V2).
 Moniker: sonic
 Tags:
   - ai
@@ -25,8 +25,8 @@ Tags:
   - ide
   - lsp
   - rust
+  - rune
   - sandbox
-  - winui3
 ReleaseNotesUrl: https://github.com/mheci/sonic/releases/tag/v0.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0

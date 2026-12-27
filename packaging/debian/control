@@ -41,4 +41,4 @@ Description: Local-first native desktop agentic coding harness
  Sonic combines a high-performance Rust core (sonic CLI, sonic-agentd local
  daemon, built-in LSP engine, parallel code checkers, and per-session Linux
  namespace/seccomp sandbox) with a native GPU-rendered Rune desktop shell
- (sonic-linux) featuring the Inbox Sidebar V2 workflow.
+ (sonic-desktop) featuring the Inbox Sidebar V2 workflow.

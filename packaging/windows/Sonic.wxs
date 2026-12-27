@@ -39,13 +39,12 @@
 
     <Feature Id="MainFeature" Title="Sonic Desktop Harness" Level="1">
       <ComponentGroupRef Id="SonicCoreComponents" />
-      <ComponentGroupRef Id="SonicRuntimePayload" />
       <ComponentGroupRef Id="SonicShortcuts" />
     </Feature>
 
     <ComponentGroup Id="SonicCoreComponents" Directory="INSTALLFOLDER">
       <Component Id="SonicGuiComponent" Guid="1A2B3C4D-5E6F-4708-91A2-B3C4D5E6F701">
-        <File Id="SonicGuiExe" Source="$(var.StageDir)\SonicStudio.WinUI.exe" />
+        <File Id="SonicGuiExe" Source="$(var.StageDir)\sonic-desktop.exe" />
         <RegistryValue Root="HKCU" Key="Software\Sonic\Installer" Name="GuiInstalled" Type="integer" Value="1" KeyPath="yes" />
       </Component>
 
@@ -88,7 +87,7 @@
             <RegistryValue Type="string" Value="[INSTALLFOLDER]sonic.ico,0" />
           </RegistryKey>
           <RegistryKey Key="shell\open\command">
-            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]SonicStudio.WinUI.exe&quot; &quot;%1&quot;" />
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]sonic-desktop.exe&quot; &quot;%1&quot;" />
           </RegistryKey>
         </RegistryKey>
 
@@ -100,7 +99,7 @@
             <RegistryValue Type="string" Value="[INSTALLFOLDER]sonic.ico,0" />
           </RegistryKey>
           <RegistryKey Key="shell\open\command">
-            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]SonicStudio.WinUI.exe&quot; &quot;%1&quot;" />
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]sonic-desktop.exe&quot; &quot;%1&quot;" />
           </RegistryKey>
         </RegistryKey>
 
@@ -109,21 +108,21 @@
           <RegistryValue Type="string" Value="Open in Sonic" />
           <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]sonic.ico" />
           <RegistryKey Key="command">
-            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]SonicStudio.WinUI.exe&quot; &quot;%1&quot;" />
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]sonic-desktop.exe&quot; &quot;%1&quot;" />
           </RegistryKey>
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\OpenInSonic" ForceDeleteOnUninstall="yes">
           <RegistryValue Type="string" Value="Open in Sonic" />
           <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]sonic.ico" />
           <RegistryKey Key="command">
-            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]SonicStudio.WinUI.exe&quot; &quot;%V&quot;" />
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]sonic-desktop.exe&quot; &quot;%V&quot;" />
           </RegistryKey>
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\*\shell\OpenInSonic" ForceDeleteOnUninstall="yes">
           <RegistryValue Type="string" Value="Open in Sonic" />
           <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]sonic.ico" />
           <RegistryKey Key="command">
-            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]SonicStudio.WinUI.exe&quot; &quot;%1&quot;" />
+            <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]sonic-desktop.exe&quot; &quot;%1&quot;" />
           </RegistryKey>
         </RegistryKey>
 
@@ -136,24 +135,13 @@
       </Component>
     </ComponentGroup>
 
-    <ComponentGroup Id="SonicRuntimePayload" Directory="INSTALLFOLDER">
-      <Files Include="$(var.StageDir)\**">
-        <Exclude Files="$(var.StageDir)\SonicStudio.WinUI.exe" />
-        <Exclude Files="$(var.StageDir)\sonic.exe" />
-        <Exclude Files="$(var.StageDir)\sonic-agentd.exe" />
-        <Exclude Files="$(var.StageDir)\sonic.ico" />
-        <Exclude Files="$(var.StageDir)\AppxManifest.xml" />
-        <Exclude Files="$(var.StageDir)\Assets\**" />
-      </Files>
-    </ComponentGroup>
-
     <ComponentGroup Id="SonicShortcuts">
       <Component Id="SonicStartMenuShortcut" Directory="SonicStartMenuFolder" Guid="A3C1E2B4-5D6F-4789-9A0B-1C2D3E4F5A61">
         <Shortcut
           Id="StartMenuSonicShortcut"
           Name="Sonic"
           Description="Sonic — Local-first native desktop agentic coding harness"
-          Target="[INSTALLFOLDER]SonicStudio.WinUI.exe"
+          Target="[INSTALLFOLDER]sonic-desktop.exe"
           WorkingDirectory="INSTALLFOLDER"
           Icon="SonicIcon" />
         <RemoveFolder Id="CleanStartMenuFolder" Directory="SonicStartMenuFolder" On="uninstall" />
@@ -165,7 +153,7 @@
           Id="DesktopSonicShortcut"
           Name="Sonic"
           Description="Sonic — Local-first native desktop agentic coding harness"
-          Target="[INSTALLFOLDER]SonicStudio.WinUI.exe"
+          Target="[INSTALLFOLDER]sonic-desktop.exe"
           WorkingDirectory="INSTALLFOLDER"
           Icon="SonicIcon" />
         <RegistryValue Root="HKCU" Key="Software\Sonic\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />

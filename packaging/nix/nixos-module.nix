@@ -23,12 +23,12 @@ in
       };
 
       desktop = {
-        enable = lib.mkEnableOption "Sonic native Linux Rune GPU desktop shell (sonic-linux)";
+        enable = lib.mkEnableOption "Sonic unified native Rune GPU desktop app (sonic-desktop)";
 
         package = lib.mkOption {
           type = lib.types.package;
           default = defaultDesktopPkg;
-          description = "Package providing sonic-linux desktop shell.";
+          description = "Package providing the sonic-desktop binary.";
         };
       };
 
