@@ -1,16 +1,33 @@
 # Sonic — Architecture & Specification
 
-Sonic is a from-scratch CUDA C++20/23 LLM inference engine paired with a native GPU-rendered Rust desktop application built on `anomalyco/rune`, targeting zero-waste maximum throughput on consumer NVIDIA GPUs (reference rig: RTX 4060 8 GB `sm_89`, CUDA 13.5, Ryzen 7 5700G, 32 GB RAM, NVMe SSD) and full local agentic workflows inspired by Hermes Agent, Codex, and Antigravity.
+Sonic is a local-first, native desktop agentic coding harness built on a **shared native Rust core** (`crates/`), **native Windows 11 WinUI 3** (`gui/SonicStudio.WinUI`), and a **native Linux GPU-rendered `anomalyco/rune` shell** (`crates/sonic-linux` replicating `opencode-desktop`'s minimalist workstation aesthetic, strictly local-only), paired with our from-scratch **CUDA C++20/23 local LLM inference engine** (`engine/`) targeting zero-waste maximum throughput on consumer NVIDIA GPUs (reference rig: RTX 4060 8 GB `sm_89`, CUDA 13.5, Ryzen 7 5700G, 32 GB RAM, NVMe SSD).
 
-## 1. Repository Layout
+See [`docs/adr/`](adr/) for the foundational architecture decision records (`ADR-0001` through `ADR-0006`) and [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for trust boundaries and STRIDE mitigations.
 
-- `engine/` — Pure C++20/CUDA20 inference core (`libsonic`), server (`sonic-server`), CLI (`sonic-cli`), benchmark suite (`sonic-bench`), and CUDA unit tests (`sonic_tests`).
-- `crates/sonic-protocol` — Shared Rust protocol types for binary IPC, OpenAI/Anthropic HTTP APIs, telemetry, and UI control commands.
-- `crates/sonic-sandbox` — First-party OS-agnostic (Windows 11 + Linux) sandboxing, rule sets, path-jailed file operations, ripgrep/glob search, and PTY command execution.
-- `crates/sonic-agent` — Agentic runtime: git worktree manager, Hermes-style layered memory (`MEMORY.md` / `USER.md` + SQLite FTS5 + semantic vector hybrid), visual context manager (token breakdown, pinning, branching, compaction, checkpoints), `SKILL.md` manager + skill distillation, full MCP client (stdio + Streamable HTTP/SSE), multi-agent parallel worktree orchestrator, and local cron scheduler.
-- `crates/sonic-ext` — 3-layer runtime extensibility: hot-reload TOML themes/skins/layouts + declarative Rune UI DSL + first-class `ui.*` agent control tools, embedded Rhai scripting engine, and capability-gated `wasmtime` WASM plugin runtime.
-- `crates/sonic-app` — Native GPU-rendered Rune desktop application (`anomalyco/rune` rev `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`) with headless PNG rendering & element-tree inspection.
-- `presets/` — Built-in themes, starter rule sets, starter skills, sample Rhai widgets, and sample WASM plugin.
+## 1. Repository Layout & Multi-Layer Architecture
+
+### 1.1 Shared Native Rust Core (`crates/`)
+- `crates/sonic-protocol` — Shared Rust protocol types for binary IPC (`0x534F4E43` frames), OpenAI/Anthropic HTTP APIs, telemetry, and UI control commands.
+- `crates/sonic-sandbox` — Per-session native OS confinement (`Strict`/`Standard`/`Relaxed`/`Custom` profiles, `.sonic/sandbox.toml`, live `CapabilitiesReport`): Win32 AppContainer + Job Objects + optional Windows Sandbox (`.wsb`)/Hyper-V + DPAPI vault on Windows 11; `bubblewrap` (`bwrap`) namespaces + cgroups v2 + seccomp-bpf + Secret Service vault on Linux; WSL 2 path bridge; Copy-on-Write overlay workspaces (`diff`/`discard`/`promote`); prompt-injection screening, secret redaction, output sanitization, and SHA-256 hash-chained audit logs.
+- `crates/sonic-agent` — Core agentic harness: native `agentskills.io` `SKILL.md` / `skills.sh` CLI parity + `skills-lock.json` integrity + multi-agent interop; 15 built-in named sub-agents & swarm orchestration (leader/worker, peer, debate, consensus, checkpoints, blackboard); SQLite WAL Inbox Sidebar V2 thread store (`inbox.db` with 3-day/PR-merge auto-settle & reversible unsettle); Hermes layered memory (`MEMORY.md`/`USER.md` + SQLite FTS5 + semantic vector hybrid); 8-bucket visual context DAG; full MCP client (`stdio` + Streamable HTTP/SSE); isolated git worktrees; local cron scheduler; and unified `ProviderRegistry` across local and cloud LLM endpoints.
+- `crates/sonic-lsp` — Managed built-in LSP JSON-RPC 2.0 `Content-Length` stdio client & crash-restarting supervisor covering 18+ language servers (`clangd`, `rust-analyzer`, `gopls`, `pyright`, `typescript-language-server`, `csharp-ls`/OmniSharp, `jdtls`, `nixd`, etc.), `.sonic/lsp.toml` overrides, and a zero-dependency fallback outline extractor covering 50+ file extensions.
+- `crates/sonic-checkers` — Parallel code checker, linter, formatter, and security scanner runner covering 30+ tools (`clang-tidy`, `cppcheck`, `eslint`, `biome`, `ruff`, `mypy`, `clippy`, `rustfmt`, `go-vet`, `shellcheck`, `hadolint`, `semgrep`, `trivy`, `gitleaks`, etc.) with SARIF 2.1.0 parsing, SHA-256 content-hash caching, delta mode, baseline expiries, Fix-All preview, and `BuildFixerLoop`.
+- `crates/sonic-ext` — 3-layer runtime extensibility: hot-reload TOML themes/skins (`presets/themes/`) + 16-node declarative UI DSL + 11 `ui.*` agent control tools, embedded Rhai scripting engine, and capability-gated `wasmtime` WASM plugin runtime.
+- `crates/sonic-agentd` — Local loopback background daemon (`http://127.0.0.1:11436`) exposing all Rust core harness services over HTTP/SSE so desktop shells and CLI clients share one authoritative state machine.
+- `crates/sonic-cli` — Headless `sonic` CLI for automation, `sonic doctor --json`, and `sonic bench --json --check-budgets` CI regression gates.
+
+### 1.2 Native Desktop Shells
+- `gui/SonicStudio.WinUI` — Native Windows 11 `.NET 10` + `Microsoft.WindowsAppSDK 1.8` **WinUI 3** desktop shell (`MicaBackdrop`, Inbox Sidebar V2 landing navigation, thread timeline & rich composer, Skills/Swarm/Diagnostics/Sandbox/Terminal/Settings views, 4-source local model hub, 60 Hz `TokenStreamCoalescer` + DirectComposition telemetry, live A/B benchmark arena, Malleable Studio, `sonic://` activation, and complete English `en-US` + Arabic RTL `ar-SA` `.resw` localization).
+- `crates/sonic-linux` — Native GPU-rendered Linux desktop shell powered by **`anomalyco/rune`** (pinned at rev `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`), replicating **`opencode-desktop`'s** calm layered obsidian workstation aesthetic (`#0E0E10` / `#131316` / `#18181C` + `#00D4FF` Sonic accent) and 3-pane layout while remaining strictly **local-only** (no cloud auth, no remote sync, no hosted dashboard). Supports `--headless-check` for containerized Debian, Fedora, and NixOS smoke testing.
+
+### 1.3 Built-in CUDA C++20/23 Local Inference Provider (`engine/`)
+- `engine/` — Pure C++20/CUDA20 inference core (`libsonic`), isolated local server (`sonic-server`), CLI (`sonic-cli`), benchmark suite (`sonic-bench`), and CUDA GPU unit tests (`sonic_tests`). Registered as a first-class local provider inside `ProviderRegistry` (`http://127.0.0.1:11435` + binary IPC) while remaining cleanly optional on CPU-only machines and CI runners.
+
+### 1.4 Config, Brand, Packaging & Governance
+- `.sonic/` — Dogfooded repo configuration (`sandbox.toml`, `policy.toml`, `lsp.toml`, `skills/sonic-harness-dev/SKILL.md`) plus root `skills-lock.json` and `AGENTS.md`.
+- `presets/` — Built-in TOML themes (`sonic-dark`, `sonic-light`, `sonic-high-contrast`, `sonic-colorblind`, `opencode-obsidian`), curated MCP server recipes (`presets/mcp/recipes.toml`), starter rule sets, starter skills, sample Rhai widgets, and sample WASM plugin.
+- `design/` & `assets/` — Machine-readable WCAG design tokens (`design/tokens.json`), brand identity (`BRANDING.md`), geometric SVG/PNG/ICO icons (`assets/logo/`, `assets/icons/`).
+- `packaging/` & `flake.nix` — Desktop packaging for Windows (MSIX, WiX v4 MSI, Winget, Chocolatey), Debian Stable (`.deb`), Fedora Stable (`.rpm`), and NixOS (`packages.sonic`, `packages.sonic-desktop`, `nixosModules.sonic`, `homeManagerModules.sonic`).
 
 ## 2. Exact Gemma 4 E4B Mathematical Specification
 
@@ -68,11 +85,12 @@ Four explicit execution modes (plus `Auto` zero-waste planner):
 3. `GPU_NVME`: Direct 4 KiB page-aligned NVMe streaming (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` on Windows 11; `O_DIRECT` + `pread`/`io_uring` on Linux) into pinned staging rings -> async GPU DMA, zero permanent RAM bloat.
 4. `GPU_RAM_NVME`: Full 3-tier hierarchy (L1 VRAM -> L2 Pinned RAM LRU -> L3 4 KiB-aligned NVMe SSD) for both **model weights/experts** (lookahead `L+1`/`L+2` prefetch overlapped with compute) AND **4 KiB-aligned paged KV cache** (GPU-side PureLRU page table compatible with CUDA Graphs, FP16 / FP8-E4M3 / Q8_0 KV quantization, and cross-session NVMe prefix KV persistence).
 
-## 4. IPC & Server Architecture
+## 4. IPC & Local Daemon Architecture
 
-- `sonic-server` runs the CUDA engine in an isolated process so heavy GPU prefill or NVMe streaming never drops a frame in Rune's 120 FPS renderer.
+- `sonic-server` runs the CUDA engine in an isolated process so heavy GPU prefill or NVMe streaming never drops a frame in either the Windows 11 **WinUI 3** (`SonicStudio.WinUI`) or Linux **Rune** (`sonic-linux`) 120 FPS renderer.
+- `sonic-agentd` (loopback `http://127.0.0.1:11436`) hosts the shared Rust harness runtime (Inbox SQLite WAL store, `SKILL.md` / `skills.sh` manager, 15-role sub-agent swarm, managed LSPs, parallel checkers, per-session sandbox + CoW overlay + hash-chained audit log, MCP client, Hermes memory, worktrees, and multi-provider router), allowing desktop GUIs and `sonic` CLI sessions to share one authoritative, strictly local-only state machine.
 - **Binary IPC Channel**: Windows Named Pipe (`\\.\pipe\sonic-ipc`) / Linux Unix socket (`/tmp/sonic-ipc.sock`) using length-prefixed binary frames (`magic = 0x534F4E43`, `u16 type`, `u32 len`, payload) for sub-millisecond token streaming and 60 Hz engine/GPU/KV/NVMe telemetry.
-- **HTTP/SSE APIs** (default `127.0.0.1:11435`):
+- **Inference HTTP/SSE APIs** (`sonic-server`, default `127.0.0.1:11435`):
   - OpenAI-compatible: `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE, tool calls, vision/audio multimodal parts), `POST /v1/embeddings`.
   - Anthropic-compatible: `POST /v1/messages` (streaming SSE, tool use).
   - Native Sonic control: `GET /sonic/v1/telemetry`, `POST /sonic/v1/model/load`, `POST /sonic/v1/model/unload`, `POST /sonic/v1/bench`, `GET /sonic/v1/kv/stats`, `POST /sonic/v1/kv/save`, `POST /sonic/v1/kv/load`.
