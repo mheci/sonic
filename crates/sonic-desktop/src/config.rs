@@ -279,6 +279,58 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_max_files_per_turn() -> u32 {
+    12
+}
+
+const fn default_max_write_bytes() -> u64 {
+    524_288
+}
+
+const fn default_max_lines_deleted() -> u32 {
+    250
+}
+
+/// Enforced blast-radius guardrails limiting accidental destructive edits or shell commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusConfig {
+    /// Maximum distinct files that may be created, modified, or deleted in a single agent turn.
+    #[serde(default = "default_max_files_per_turn")]
+    pub max_files_modified_per_turn: u32,
+    /// Maximum size in bytes for a single file write operation.
+    #[serde(default = "default_max_write_bytes")]
+    pub max_write_bytes_per_file: u64,
+    /// Maximum net lines removed in a single `edit_file` / `multi_edit` / overwrite operation.
+    #[serde(default = "default_max_lines_deleted")]
+    pub max_lines_deleted_per_edit: u32,
+    /// Block high-impact destructive shell commands (`rm -rf`, `git reset --hard`, `format`, pipe-to-shell, etc.).
+    #[serde(default = "default_true")]
+    pub block_destructive_commands: bool,
+    /// Explicitly allow the `delete_file` tool (off by default to prevent accidental deletions).
+    #[serde(default)]
+    pub allow_file_delete: bool,
+    /// Block writes or deletions inside `.git/` metadata and OS system directories even under relaxed presets.
+    #[serde(default = "default_true")]
+    pub protect_git_and_system_dirs: bool,
+    /// Snapshot existing files into a local rollback backup before overwriting or deleting.
+    #[serde(default = "default_true")]
+    pub backup_before_overwrite: bool,
+}
+
+impl Default for BlastRadiusConfig {
+    fn default() -> Self {
+        Self {
+            max_files_modified_per_turn: default_max_files_per_turn(),
+            max_write_bytes_per_file: default_max_write_bytes(),
+            max_lines_deleted_per_edit: default_max_lines_deleted(),
+            block_destructive_commands: true,
+            allow_file_delete: false,
+            protect_git_and_system_dirs: true,
+            backup_before_overwrite: true,
+        }
+    }
+}
+
 /// Custom runtime & per-session sandbox preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSandboxPrefs {
@@ -291,6 +343,8 @@ pub struct CustomSandboxPrefs {
     pub hash_chained_audit: bool,
     #[serde(default = "default_true")]
     pub browseros_mcp_enabled: bool,
+    #[serde(default)]
+    pub blast_radius: BlastRadiusConfig,
     pub cpu_limit_pct: u32,
     pub memory_limit_gib: u32,
     pub max_pids: u32,
@@ -309,6 +363,7 @@ impl Default for CustomSandboxPrefs {
             secret_redaction: true,
             hash_chained_audit: true,
             browseros_mcp_enabled: true,
+            blast_radius: BlastRadiusConfig::default(),
             cpu_limit_pct: 400,
             memory_limit_gib: 4,
             max_pids: 256,
@@ -373,14 +428,16 @@ pub struct ProjectWorkspaceEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     LocalLlm,
+    SystemPrompt,
     Sandbox,
     Projects,
     Appearance,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::LocalLlm,
+        Self::SystemPrompt,
         Self::Sandbox,
         Self::Projects,
         Self::Appearance,
@@ -390,6 +447,7 @@ impl SettingsSection {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::LocalLlm => "llm",
+            Self::SystemPrompt => "prompt",
             Self::Sandbox => "sandbox",
             Self::Projects => "projects",
             Self::Appearance => "appearance",
@@ -400,6 +458,7 @@ impl SettingsSection {
     pub const fn label(self) -> &'static str {
         match self {
             Self::LocalLlm => "Models & Speed",
+            Self::SystemPrompt => "System Prompt",
             Self::Sandbox => "Safety & Limits",
             Self::Projects => "Project Folders",
             Self::Appearance => "Look & Shortcuts",
@@ -472,9 +531,21 @@ pub struct SonicConfig {
     pub locale_code: Option<String>,
     #[serde(default)]
     pub default_thread_policy: Option<ThreadSandboxPolicy>,
+    /// Optional user-customized base system prompt (when `None`, uses OpenCode's default prompt).
+    #[serde(default)]
+    pub custom_system_prompt: Option<String>,
 }
 
 impl SonicConfig {
+    /// Returns the active base system prompt (custom user override if non-empty, otherwise OpenCode default).
+    #[must_use]
+    pub fn effective_system_prompt(&self) -> &str {
+        self.custom_system_prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(crate::sandbox_tools::DEFAULT_OPENCODE_SYSTEM_PROMPT)
+    }
+
     #[must_use]
     pub fn seeded(workspace_root: &Path) -> Self {
         let root_str = workspace_root.display().to_string();
@@ -513,7 +584,7 @@ impl SonicConfig {
                     read_only_paths: vec!["certs/".to_owned()],
                 },
             ],
-            font_scale_pct: 100,
+            font_scale_pct: 110,
             installed_models: Vec::new(),
             local_models: Vec::new(),
             local_model_dirs: Vec::new(),
@@ -521,6 +592,7 @@ impl SonicConfig {
             theme_id: None,
             locale_code: None,
             default_thread_policy: None,
+            custom_system_prompt: None,
         }
     }
 

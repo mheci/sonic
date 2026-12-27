@@ -23,10 +23,10 @@ pub const SONIC_BRAND_ELECTRIC_CYAN: &str = "#00D4FF";
 pub const OPENCODE_CANVAS: &str = "#0E0E10";
 pub const OPENCODE_SIDEBAR: &str = "#131316";
 pub const OPENCODE_CARD: &str = "#18181C";
-pub const OPENCODE_HAIRLINE: &str = "#26262C";
-pub const OPENCODE_HOVER: &str = "#1F1F25";
-pub const OPENCODE_TEXT: &str = "#ECECEF";
-pub const OPENCODE_MUTED: &str = "#8E8E98";
+pub const OPENCODE_HAIRLINE: &str = "#2E3340";
+pub const OPENCODE_HOVER: &str = "#232734";
+pub const OPENCODE_TEXT: &str = "#F5F7FA";
+pub const OPENCODE_MUTED: &str = "#B6BCCB";
 
 // ---- Custom Precision Vector Icons (Zero Unicode Dingbats) ----
 
@@ -299,32 +299,32 @@ impl SonicTokens {
                 accent: SONIC_BRAND_ELECTRIC_CYAN.to_owned(),
                 deep_blue: SONIC_BRAND_DEEP_BLUE.to_owned(),
                 brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
-                success: "#34D399".to_owned(),
-                warning: "#F59E0B".to_owned(),
-                danger: "#F87171".to_owned(),
-                info: "#60A5FA".to_owned(),
-                code_bg: "#0D0E12".to_owned(),
-                diff_add_bg: "#0E241C".to_owned(),
-                diff_del_bg: "#2A1418".to_owned(),
+                success: "#4ADE80".to_owned(),
+                warning: "#FBBF24".to_owned(),
+                danger: "#FB7185".to_owned(),
+                info: "#7DD3FC".to_owned(),
+                code_bg: "#0F1118".to_owned(),
+                diff_add_bg: "#0E291F".to_owned(),
+                diff_del_bg: "#31151B".to_owned(),
             },
             ThemeMode::Light => HexPalette {
                 canvas: "#F7F8FA".to_owned(),
-                sidebar: "#EFF1F5".to_owned(),
+                sidebar: "#ECEFF5".to_owned(),
                 card: "#FFFFFF".to_owned(),
-                hover: "#E6E9F0".to_owned(),
-                hairline: "#DCE0E8".to_owned(),
-                text: "#111318".to_owned(),
-                text_muted: "#5A6070".to_owned(),
-                accent: "#006B8F".to_owned(),
-                deep_blue: "#E6F4FA".to_owned(),
+                hover: "#E2E7F0".to_owned(),
+                hairline: "#CBD2E0".to_owned(),
+                text: "#0D1017".to_owned(),
+                text_muted: "#424959".to_owned(),
+                accent: "#006385".to_owned(),
+                deep_blue: "#E2F2FA".to_owned(),
                 brand_charcoal: SONIC_BRAND_CHARCOAL.to_owned(),
-                success: "#127A52".to_owned(),
-                warning: "#B45309".to_owned(),
-                danger: "#C81E3A".to_owned(),
-                info: "#1D4ED8".to_owned(),
-                code_bg: "#F4F6F9".to_owned(),
-                diff_add_bg: "#E6F7EE".to_owned(),
-                diff_del_bg: "#FDECEF".to_owned(),
+                success: "#0F6E49".to_owned(),
+                warning: "#A14B06".to_owned(),
+                danger: "#B91C37".to_owned(),
+                info: "#1A46C4".to_owned(),
+                code_bg: "#F0F3F8".to_owned(),
+                diff_add_bg: "#E2F5EB".to_owned(),
+                diff_del_bg: "#FBE5EA".to_owned(),
             },
             ThemeMode::HighContrast => HexPalette {
                 canvas: "#000000".to_owned(),
@@ -374,79 +374,79 @@ impl SonicTokens {
         let is_dark = !is_light;
 
         let frame = if is_light {
-            Color::srgb(0xF3F4F7)
+            Color::srgb(0xECEFF5)
         } else if is_hc {
             Color::srgb(0x000000)
         } else {
-            Color::srgb(0x060607)
+            Color::srgb(0x07080B)
         };
         let panel = if is_light {
             Color::srgb(0xFFFFFF)
         } else if is_hc {
             Color::srgb(0x000000)
         } else {
-            Color::srgb(0x08090B)
+            Color::srgb(0x0B0C10)
         };
         let panel_subtle = if is_light {
-            Color::srgb(0xF6F7FA)
+            Color::srgb(0xF3F5F9)
         } else if is_hc {
-            Color::srgb(0x080B12)
+            Color::srgb(0x0A0E16)
         } else {
-            Color::srgb(0x101115)
+            Color::srgb(0x14171F)
         };
         let composer_bg = if is_light {
             Color::srgb(0xFFFFFF)
         } else if is_hc {
-            Color::srgb(0x0B0F17)
+            Color::srgb(0x0D121C)
         } else {
-            Color::srgb(0x131419)
+            Color::srgb(0x181B24)
         };
         let surface_active = if is_light {
-            Color::srgb(0xE8ECF4)
+            Color::srgb(0xE1E7F2)
         } else if is_hc {
-            Color::srgb(0x122236)
+            Color::srgb(0x142740)
         } else {
-            Color::srgb(0x191B22)
+            Color::srgb(0x222736)
         };
         let border_subtle = if is_light {
-            Color::srgb(0xE4E7EF)
+            Color::srgb(0xCFD6E4)
         } else if is_hc {
             hairline
         } else {
-            Color::srgb(0x191B21)
+            Color::srgb(0x282D3B)
         };
         let border_strong = if is_light {
-            Color::srgb(0xCDD3E0)
+            Color::srgb(0xAEB8CB)
         } else if is_hc {
             accent
         } else {
-            Color::srgb(0x252832)
+            Color::srgb(0x3D4457)
         };
         let text_faint = if is_light {
-            Color::srgb(0x7E8596)
+            Color::srgb(0x5E667A)
         } else if is_hc {
-            Color::srgb(0xA8B3C5)
+            Color::srgb(0xC2CCE0)
         } else {
-            Color::srgb(0x636877)
+            Color::srgb(0x9099AD)
         };
         let scrim = if is_light {
-            Color::srgb(0x0C101A).alpha(0.36)
+            Color::srgb(0x0C101A).alpha(0.38)
         } else {
-            Color::srgb(0x030407).alpha(0.68)
+            Color::srgb(0x030407).alpha(0.72)
         };
         let watermark = if is_light {
-            Color::srgb(0xD8DCE6)
+            Color::srgb(0xC6CDD9)
         } else if is_hc {
-            Color::srgb(0x2E3848)
+            Color::srgb(0x39455A)
         } else {
-            Color::srgb(0x232630)
+            Color::srgb(0x313647)
         };
         let send_bg = if is_light {
-            Color::srgb(0x151821)
+            Color::srgb(0x11141C)
         } else if is_hc {
             accent
         } else {
-            Color::srgb(0xE8EAF0)
+            Color::srgb(0xF5F7FA)
         };
         let send_fg = if is_light {
             Color::WHITE
@@ -505,7 +505,7 @@ impl SonicTokens {
             code_bg,
             diff_add_bg,
             diff_del_bg,
-            font_scale: 1.0,
+            font_scale: 1.10,
             radius_sm: 5.0,
             radius_md: 8.0,
             radius_lg: 12.0,
@@ -564,95 +564,95 @@ impl SonicTokens {
         }
     }
 
-    // ---- Typography ramp (Inter Variable + IBM Plex Mono) ----
+    // ---- Typography ramp tuned for crisp 1440p / 2K readability (Inter + SystemMono) ----
 
     #[must_use]
     pub fn text_2xs(&self) -> TextStyle {
-        TextStyle::new(10.5 * self.font_scale, 500.0)
+        TextStyle::new(11.0 * self.font_scale, 540.0)
             .family(Family::Sans)
-            .lh(14.0 * self.font_scale)
-            .tracking(0.08)
+            .lh(15.0 * self.font_scale)
+            .tracking(0.06)
     }
 
     #[must_use]
     pub fn text_xs(&self) -> TextStyle {
-        TextStyle::new(11.5 * self.font_scale, 440.0)
+        TextStyle::new(12.25 * self.font_scale, 460.0)
             .family(Family::Sans)
-            .lh(16.0 * self.font_scale)
+            .lh(17.5 * self.font_scale)
     }
 
     #[must_use]
     pub fn text_xs_bold(&self) -> TextStyle {
-        TextStyle::new(11.5 * self.font_scale, 560.0)
+        TextStyle::new(12.25 * self.font_scale, 600.0)
             .family(Family::Sans)
-            .lh(16.0 * self.font_scale)
+            .lh(17.5 * self.font_scale)
     }
 
     #[must_use]
     pub fn text_sm(&self) -> TextStyle {
-        TextStyle::new(13.0 * self.font_scale, 430.0)
+        TextStyle::new(13.5 * self.font_scale, 460.0)
             .family(Family::Sans)
-            .lh(18.5 * self.font_scale)
-            .tracking(-0.04)
+            .lh(19.5 * self.font_scale)
+            .tracking(-0.02)
     }
 
     #[must_use]
     pub fn text_sm_bold(&self) -> TextStyle {
-        TextStyle::new(13.0 * self.font_scale, 560.0)
+        TextStyle::new(13.5 * self.font_scale, 600.0)
             .family(Family::Sans)
-            .lh(18.5 * self.font_scale)
-            .tracking(-0.04)
+            .lh(19.5 * self.font_scale)
+            .tracking(-0.02)
     }
 
     #[must_use]
     pub fn text_body(&self) -> TextStyle {
-        TextStyle::new(14.0 * self.font_scale, 420.0)
+        TextStyle::new(14.5 * self.font_scale, 450.0)
             .family(Family::Sans)
-            .lh(21.5 * self.font_scale)
+            .lh(22.5 * self.font_scale)
     }
 
     #[must_use]
     pub fn text_body_bold(&self) -> TextStyle {
-        TextStyle::new(14.0 * self.font_scale, 580.0)
+        TextStyle::new(14.5 * self.font_scale, 600.0)
             .family(Family::Sans)
-            .lh(21.5 * self.font_scale)
+            .lh(22.5 * self.font_scale)
     }
 
     #[must_use]
     pub fn text_heading(&self) -> TextStyle {
-        TextStyle::new(17.0 * self.font_scale, 620.0)
+        TextStyle::new(18.5 * self.font_scale, 650.0)
             .family(Family::Sans)
-            .lh(24.0 * self.font_scale)
+            .lh(26.0 * self.font_scale)
             .tracking(-0.25)
     }
 
     #[must_use]
     pub fn text_display(&self) -> TextStyle {
-        TextStyle::new(24.0 * self.font_scale, 620.0)
+        TextStyle::new(26.0 * self.font_scale, 660.0)
             .family(Family::Sans)
-            .lh(30.0 * self.font_scale)
+            .lh(32.5 * self.font_scale)
             .tracking(-0.45)
     }
 
     #[must_use]
     pub fn mono_xs(&self) -> TextStyle {
-        TextStyle::new(11.0 * self.font_scale, 400.0)
+        TextStyle::new(11.5 * self.font_scale, 440.0)
             .family(Family::SystemMono)
-            .lh(16.0 * self.font_scale)
+            .lh(17.0 * self.font_scale)
     }
 
     #[must_use]
     pub fn mono_xs_bold(&self) -> TextStyle {
-        TextStyle::new(11.0 * self.font_scale, 550.0)
+        TextStyle::new(11.5 * self.font_scale, 600.0)
             .family(Family::SystemMono)
-            .lh(16.0 * self.font_scale)
+            .lh(17.0 * self.font_scale)
     }
 
     #[must_use]
     pub fn mono_sm(&self) -> TextStyle {
-        TextStyle::new(12.0 * self.font_scale, 400.0)
+        TextStyle::new(13.0 * self.font_scale, 440.0)
             .family(Family::SystemMono)
-            .lh(18.5 * self.font_scale)
+            .lh(19.5 * self.font_scale)
     }
 }
 
@@ -905,17 +905,47 @@ pub fn icon_btn<S: 'static>(
 }
 
 /// Renders Markdown prose (headings, bold, inline code, lists, syntax-highlighted fenced blocks)
-/// using `rune-kit`'s native parser & highlighter, memoized by content & theme so window resizes
-/// never re-parse or re-highlight unchanged messages.
+/// using `rune-kit`'s native parser & highlighter with full native text selection (`Ctrl+C`)
+/// and high-contrast scaled typography, memoized by content & theme so window resizes never
+/// re-parse or re-highlight unchanged messages.
 #[must_use]
 pub fn render_markdown(t: &SonicTokens, key: impl Into<String>, source: &str) -> El {
     let key_str = key.into();
     let scale_key = (t.font_scale * 100.0).round() as u16;
     let mode = t.mode;
+    let md_style = markdown_style(t);
     rune::memo(key_str.clone(), (mode, scale_key, source), || {
-        let style = MarkdownStyle::from_kit(t.kit());
-        col().w_full().child(Markdown::new(source).render(&style))
+        col().w_full().child(
+            Markdown::new(source)
+                .selectable(true)
+                .copy_source(true)
+                .render(&md_style),
+        )
     })
+}
+
+/// Renders live-streaming Markdown prose with native text selection and zero re-parse stutter.
+#[must_use]
+pub fn render_streaming_markdown(t: &SonicTokens, key: impl Into<String>, source: &str) -> El {
+    let md_style = markdown_style(t);
+    col().key(key.into()).w_full().child(
+        Markdown::new(source)
+            .streaming(true)
+            .selectable(true)
+            .copy_source(true)
+            .render(&md_style),
+    )
+}
+
+fn markdown_style(t: &SonicTokens) -> MarkdownStyle {
+    MarkdownStyle::from_kit(t.kit())
+        .text(t.text)
+        .muted(t.text_muted)
+        .body_font(t.text_body())
+        .code_block_font(t.mono_sm())
+        .code_block(t.code_bg, t.border_strong)
+        .rule(t.border_strong)
+        .quote_rule(t.accent.alpha(0.6))
 }
 
 #[must_use]
@@ -1157,6 +1187,7 @@ pub fn code_block(t: &SonicTokens, lang: &str, body: &str) -> El {
                         .font(t.mono_xs())
                         .color(t.text)
                         .grow(1.0)
+                        .selectable(true)
                         .wrap(),
                 ),
         );

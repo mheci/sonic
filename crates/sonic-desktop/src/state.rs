@@ -21,7 +21,7 @@ use crate::config::{
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
     EngineLoadPhase, EngineLoadProgress, LiveGenerationState, LoadEngineModelSpec,
-    LocalRuntimeStatus, PendingChatTurn,
+    LocalRuntimeStatus, PendingChatTurn, SendChatCommand,
 };
 use crate::harness::{EffectiveCapabilities, HarnessState};
 use crate::inbox::{
@@ -389,6 +389,7 @@ pub struct SonicLinuxApp {
     pub soul: SoulDocument,
     pub soul_scope: SoulScope,
     pub soul_editor: TextEdit,
+    pub system_prompt_editor: TextEdit,
     pub history_search_input: TextEdit,
     pub inspector_session_id: Option<String>,
     pub inbox: InboxState,
@@ -415,6 +416,7 @@ impl SonicLinuxApp {
         let config = SonicConfig::seeded(&workspace_root);
         let soul = SoulDocument::in_memory(&workspace_root);
         let soul_editor = TextEdit::new(&soul.global_content);
+        let system_prompt_editor = TextEdit::new(config.effective_system_prompt());
         let default_thread_policy = ThreadSandboxPolicy::default();
         let draft_thread_policy = default_thread_policy.clone();
         let workspace_files = scan_workspace_file_index(&workspace_root, 240);
@@ -482,6 +484,7 @@ impl SonicLinuxApp {
             soul,
             soul_scope: SoulScope::Global,
             soul_editor,
+            system_prompt_editor,
             history_search_input: TextEdit::new(""),
             inspector_session_id: None,
             inbox,
@@ -527,6 +530,7 @@ impl SonicLinuxApp {
         app.live_session_persistence = true;
         app.soul = SoulDocument::load_for_workspace(&ws);
         app.soul_editor = TextEdit::new(&app.soul.global_content);
+        app.system_prompt_editor = TextEdit::new(app.config.effective_system_prompt());
         app.harness = HarnessState::initialize_live(&ws);
         app.runtime = LocalRuntimeStatus::offline();
         app.engine_load = EngineLoadProgress::default();
@@ -550,7 +554,7 @@ impl SonicLinuxApp {
         app.active_project_dir = None;
         app.workspace_files.clear();
         app.speed_mode = app.config.engine.speculative_mtp_tree;
-        app.tokens.font_scale = (f32::from(app.config.font_scale_pct) / 100.0).clamp(0.85, 1.25);
+        app.tokens.font_scale = (f32::from(app.config.font_scale_pct) / 100.0).clamp(0.85, 1.40);
         app.home_landing = true;
         app.drawer_open = false;
         app.drawer_tab = DrawerTab::Swarm;
@@ -669,7 +673,11 @@ impl SonicLinuxApp {
                     duration_ms,
                 } => {
                     let decision = if !allowed {
-                        "DENY (sandbox)"
+                        if output.starts_with("BLAST RADIUS BLOCKED") {
+                            "DENY (blast-radius)"
+                        } else {
+                            "DENY (sandbox)"
+                        }
                     } else if exit_ok {
                         "ALLOW"
                     } else {
@@ -2011,6 +2019,62 @@ impl SonicLinuxApp {
         }
     }
 
+    /// Saves the editable base system prompt (customizing OpenCode's default) into `~/.sonic/config.toml`.
+    pub fn save_system_prompt_from_editor(&mut self) {
+        let trimmed = self.system_prompt_editor.text.trim();
+        if trimmed.is_empty()
+            || trimmed == crate::sandbox_tools::DEFAULT_OPENCODE_SYSTEM_PROMPT.trim()
+        {
+            self.config.custom_system_prompt = None;
+            self.system_prompt_editor =
+                TextEdit::new(crate::sandbox_tools::DEFAULT_OPENCODE_SYSTEM_PROMPT);
+            self.harness
+                .audit_log
+                .append("system_prompt.reset", "opencode-default", "ALLOW");
+            if self.live_session_persistence {
+                self.save_config_to_disk();
+            }
+            self.last_notice = Some("System prompt set to OpenCode default.".to_owned());
+        } else {
+            self.config.custom_system_prompt = Some(self.system_prompt_editor.text.clone());
+            self.harness.audit_log.append(
+                "system_prompt.save",
+                &format!("{} chars", self.system_prompt_editor.text.len()),
+                "ALLOW",
+            );
+            if self.live_session_persistence {
+                self.save_config_to_disk();
+            }
+            self.last_notice = Some("Saved custom system prompt.".to_owned());
+        }
+    }
+
+    /// Resets the base system prompt back to the built-in OpenCode default template.
+    pub fn reset_system_prompt_to_opencode_default(&mut self) {
+        self.config.custom_system_prompt = None;
+        self.system_prompt_editor =
+            TextEdit::new(crate::sandbox_tools::DEFAULT_OPENCODE_SYSTEM_PROMPT);
+        self.harness
+            .audit_log
+            .append("system_prompt.reset", "opencode-default", "ALLOW");
+        if self.live_session_persistence {
+            self.save_config_to_disk();
+        }
+        self.last_notice = Some("Reset system prompt to OpenCode default.".to_owned());
+    }
+
+    /// Returns whether the user has customized the OpenCode default system prompt.
+    #[must_use]
+    pub fn is_system_prompt_customized(&self) -> bool {
+        self.config
+            .custom_system_prompt
+            .as_deref()
+            .is_some_and(|s| {
+                !s.trim().is_empty()
+                    && s.trim() != crate::sandbox_tools::DEFAULT_OPENCODE_SYSTEM_PROMPT.trim()
+            })
+    }
+
     pub fn cycle_model(&mut self) {
         if !self.available_models.is_empty() {
             self.active_model_idx = (self.active_model_idx + 1) % self.available_models.len();
@@ -2492,6 +2556,11 @@ impl SonicLinuxApp {
                         "cmd",
                     ),
                     (
+                        "/prompt",
+                        "Customize the OpenCode default system prompt",
+                        "cmd",
+                    ),
+                    (
                         "/history",
                         "Open Session History & Cross-Session Inspector",
                         "cmd",
@@ -2863,6 +2932,11 @@ impl SonicLinuxApp {
                 self.set_center_view(CenterView::Soul);
                 return;
             }
+            "/prompt" => {
+                self.settings_section = SettingsSection::SystemPrompt;
+                self.set_center_view(CenterView::Settings);
+                return;
+            }
             "/history" => {
                 self.set_center_view(CenterView::History);
                 return;
@@ -3023,6 +3097,8 @@ impl SonicLinuxApp {
             .unwrap_or_default();
         let turn_ctx = TurnPromptContext {
             soul_prompt,
+            custom_system_prompt: self.config.custom_system_prompt.clone(),
+            blast_radius: self.config.sandbox.blast_radius.clone(),
             enable_thinking: active_enable_thinking,
             current_session_id: current_sid,
             other_sessions: all_sessions_snapshot.clone(),
@@ -3131,7 +3207,7 @@ impl SonicLinuxApp {
                 self.open_onboarding(OnboardingTab::Download);
                 return;
             }
-            bridge.send(DaemonCommand::SendChat {
+            bridge.send(DaemonCommand::SendChat(Box::new(SendChatCommand {
                 thread_id,
                 model,
                 messages,
@@ -3148,7 +3224,8 @@ impl SonicLinuxApp {
                 soul_global_path,
                 browseros_mcp_url: self.active_browseros_mcp_url(),
                 browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
-            });
+                blast_radius: self.config.sandbox.blast_radius.clone(),
+            })));
         } else if let Some(thr) = self.inbox.selected_mut() {
             // Deterministic immediate response in headless test mode
             let reply_id = format!("tl-{}", thr.timeline.len() + 1);
@@ -3219,6 +3296,8 @@ impl SonicLinuxApp {
                     .map(|t| {
                         let ctx = TurnPromptContext {
                             soul_prompt: soul_prompt.clone(),
+                            custom_system_prompt: self.config.custom_system_prompt.clone(),
+                            blast_radius: self.config.sandbox.blast_radius.clone(),
                             enable_thinking: t.enable_thinking,
                             current_session_id: t.id.clone(),
                             other_sessions: sessions_snapshot.clone(),
@@ -3239,6 +3318,8 @@ impl SonicLinuxApp {
                         let p = self.default_thread_policy.clone();
                         let ctx = TurnPromptContext {
                             soul_prompt: soul_prompt.clone(),
+                            custom_system_prompt: self.config.custom_system_prompt.clone(),
+                            blast_radius: self.config.sandbox.blast_radius.clone(),
                             enable_thinking: default_thinking,
                             current_session_id: tid.clone(),
                             other_sessions: sessions_snapshot.clone(),
@@ -3267,6 +3348,7 @@ impl SonicLinuxApp {
                     soul_global_path: soul_global_path.clone(),
                     browseros_mcp_url: self.active_browseros_mcp_url(),
                     browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
+                    blast_radius: self.config.sandbox.blast_radius.clone(),
                 })
             });
             let spec = LoadEngineModelSpec {
@@ -3525,7 +3607,7 @@ impl SonicLinuxApp {
     }
 
     pub fn set_font_scale_pct(&mut self, pct: u16) {
-        self.config.font_scale_pct = pct.clamp(85, 125);
+        self.config.font_scale_pct = pct.clamp(85, 140);
         self.tokens.font_scale = f32::from(self.config.font_scale_pct) / 100.0;
     }
 

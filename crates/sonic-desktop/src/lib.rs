@@ -28,8 +28,8 @@ use crate::theme::{
 };
 use crate::views::workbench_view;
 
-/// Default desktop window dimensions (`1440x900`).
-pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
+/// Default desktop window dimensions tuned for crisp 1440p / 2K displays (`1600x980`).
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1600.0, 980.0);
 
 fn on_setup(s: &mut SonicLinuxApp, waker: rune::Waker) {
     s.on_setup(waker);
@@ -665,8 +665,8 @@ mod tests {
         assert_eq!(obs.hex.canvas, "#0E0E10");
         assert_eq!(obs.hex.sidebar, "#131316");
         assert_eq!(obs.hex.card, "#18181C");
-        assert_eq!(obs.hex.hairline, "#26262C");
-        assert_eq!(obs.hex.hover, "#1F1F25");
+        assert_eq!(obs.hex.hairline, "#2E3340");
+        assert_eq!(obs.hex.hover, "#232734");
         assert_eq!(obs.hex.accent, "#00D4FF");
         assert_eq!(obs.hex.brand_charcoal, "#0B0F17");
         assert_eq!(obs.hex.deep_blue, "#0A1628");
@@ -1800,7 +1800,108 @@ mod tests {
         assert!(rt.find("cfg-sb-global-fs-full disk").is_some());
         assert!(rt.find("cfg-browseros-mcp-toggle").is_some());
         assert!(rt.find("cfg-browsers-rescan").is_some());
+        assert!(rt.presented("settings-sandbox-blast-radius").is_some());
+        assert!(rt.find("cfg-br-destructive").is_some());
+        assert!(rt.find("cfg-br-allow-delete").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn selectable_responses_opencode_prompt_editor_and_2k_contrast_scaling_work() {
+        let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
+        // 1. 1440p / 2K crisp defaults & boosted contrast palette
+        assert_eq!(app.config.font_scale_pct, 110);
+        assert_eq!(app.tokens.hex.text, "#F5F7FA");
+        assert!(app.tokens.font_scale >= 1.09);
+        assert!(DEFAULT_WINDOW_SIZE.0 >= 1600.0);
+
+        // Verify WCAG 2.1 AA contrast ratio (>= 4.5:1) for text, muted, and faint on panel
+        let contrast_ratio = |fg: rune::Color, bg: rune::Color| -> f32 {
+            let l1 = fg.luminance().max(bg.luminance());
+            let l2 = fg.luminance().min(bg.luminance());
+            (l1 + 0.05) / (l2 + 0.05)
+        };
+        assert!(
+            contrast_ratio(app.tokens.text, app.tokens.panel) >= 12.0,
+            "primary text contrast must be crisp on obsidian panel"
+        );
+        assert!(
+            contrast_ratio(app.tokens.text_muted, app.tokens.panel) >= 7.0,
+            "muted text contrast must stay high on obsidian panel"
+        );
+        assert!(
+            contrast_ratio(app.tokens.text_faint, app.tokens.panel) >= 4.5,
+            "faint text contrast must pass WCAG AA (>= 4.5:1) on obsidian panel"
+        );
+
+        // 2. OpenCode default system prompt customization + reset lifecycle
+        assert!(!app.is_system_prompt_customized());
+        assert!(
+            app.system_prompt_editor
+                .text
+                .contains("OpenCode coding agent harness")
+        );
+        app.system_prompt_editor.text =
+            "Custom Sonic prompt for ${WORKSPACE}\n${SONIC_TOOL_GUIDANCE}".to_owned();
+        app.save_system_prompt_from_editor();
+        assert!(app.is_system_prompt_customized());
+        assert_eq!(
+            app.config.custom_system_prompt.as_deref(),
+            Some("Custom Sonic prompt for ${WORKSPACE}\n${SONIC_TOOL_GUIDANCE}")
+        );
+        app.reset_system_prompt_to_opencode_default();
+        assert!(!app.is_system_prompt_customized());
+        assert!(app.config.custom_system_prompt.is_none());
+
+        // 3. Render a session with assistant Markdown reply and confirm Settings renders System Prompt & Blast Radius cards
+        app.select_thread("thr-desktop-shell");
+        let asst_id = app
+            .inbox
+            .selected()
+            .and_then(|thr| {
+                thr.timeline.iter().find_map(|e| {
+                    matches!(
+                        e.kind,
+                        crate::inbox::TimelineEntryKind::AssistantReply { .. }
+                    )
+                    .then(|| e.id.clone())
+                })
+            })
+            .expect("seeded thread has an AssistantReply entry");
+        let mut rt = Runtime::new(
+            app,
+            workbench_view,
+            DEFAULT_WINDOW_SIZE,
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        // Verify assistant reply & selectable Markdown container rendered in timeline
+        assert!(rt.presented(&format!("tl-asst-{asst_id}")).is_some());
+        assert!(rt.presented(&format!("tl-md-{asst_id}")).is_some());
+
+        // Verify /prompt slash command routes straight to Settings -> System Prompt
+        rt.state.submit_prompt_text("/prompt".to_owned());
+        assert_eq!(rt.state.center_view, CenterView::Settings);
+        assert_eq!(
+            rt.state.settings_section,
+            crate::config::SettingsSection::SystemPrompt
+        );
+
+        // Navigate via real pointer clicks to Settings -> System Prompt and verify editor mounts cleanly
+        let (sx, sy) = rt.find("nav-settings").expect("nav-settings button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.5);
+        let (px, py) = rt
+            .find("settings-tab-prompt")
+            .expect("settings-tab-prompt button");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.5);
+        assert!(rt.presented("settings-system-prompt-card").is_some());
+        assert!(rt.find("cfg-system-prompt-editor").is_some());
+        assert!(rt.find("cfg-system-prompt-save").is_some());
+        assert!(rt.find("cfg-system-prompt-reset").is_some());
     }
 }

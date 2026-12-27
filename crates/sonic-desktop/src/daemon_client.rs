@@ -22,11 +22,12 @@ use sonic_protocol::{ChatCompletionRequest, ChatMessage, ChatRole, MessageConten
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc as tokio_mpsc};
 
+use crate::config::BlastRadiusConfig;
 use crate::harness::{DiagSeverity, DiagnosticItem};
 use crate::inbox::ThreadSandboxPolicy;
 use crate::sandbox_tools::{
-    ParsedToolCall, SessionSnapshot, ToolExecutionContext, execute_sandboxed_tool,
-    execute_sandboxed_tool_with_context, parse_tool_call,
+    ParsedToolCall, SessionSnapshot, ToolExecutionContext, TurnBlastRadiusTracker,
+    execute_sandboxed_tool, execute_sandboxed_tool_with_context, parse_tool_call,
 };
 
 /// Default local `sonic-agentd` daemon endpoint.
@@ -199,6 +200,7 @@ pub struct PendingChatTurn {
     pub soul_global_path: PathBuf,
     pub browseros_mcp_url: Option<String>,
     pub browseros_mcp_enabled: bool,
+    pub blast_radius: BlastRadiusConfig,
 }
 
 /// Specification for spawning/loading a real local model into `sonic-server`.
@@ -219,29 +221,34 @@ pub struct LoadEngineModelSpec {
     pub pending_chat: Option<Box<PendingChatTurn>>,
 }
 
+/// Payload for `DaemonCommand::SendChat` (boxed so `DaemonCommand` stays compact on the stack).
+#[derive(Debug, Clone)]
+pub struct SendChatCommand {
+    pub thread_id: String,
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub prompt: String,
+    pub policy: ThreadSandboxPolicy,
+    pub workspace_root: PathBuf,
+    pub speed_mode: bool,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub enable_thinking: bool,
+    pub generate_title: bool,
+    pub sessions_snapshot: Vec<SessionSnapshot>,
+    pub sessions_path: PathBuf,
+    pub soul_global_path: PathBuf,
+    pub browseros_mcp_url: Option<String>,
+    pub browseros_mcp_enabled: bool,
+    pub blast_radius: BlastRadiusConfig,
+}
+
 /// Commands dispatched from the Rune UI thread to the background Tokio runtime.
 #[derive(Debug, Clone)]
 pub enum DaemonCommand {
     RefreshHealth,
     RefreshBrowsers,
-    SendChat {
-        thread_id: String,
-        model: String,
-        messages: Vec<ChatMessage>,
-        prompt: String,
-        policy: ThreadSandboxPolicy,
-        workspace_root: PathBuf,
-        speed_mode: bool,
-        temperature: f32,
-        max_tokens: u32,
-        enable_thinking: bool,
-        generate_title: bool,
-        sessions_snapshot: Vec<SessionSnapshot>,
-        sessions_path: PathBuf,
-        soul_global_path: PathBuf,
-        browseros_mcp_url: Option<String>,
-        browseros_mcp_enabled: bool,
-    },
+    SendChat(Box<SendChatCommand>),
     LoadModelInEngine {
         spec: Box<LoadEngineModelSpec>,
     },
@@ -517,24 +524,26 @@ impl DaemonBridge {
                                     w();
                                 });
                             }
-                            DaemonCommand::SendChat {
-                                thread_id,
-                                model,
-                                messages,
-                                prompt,
-                                policy,
-                                workspace_root,
-                                speed_mode,
-                                temperature,
-                                max_tokens,
-                                enable_thinking,
-                                generate_title,
-                                sessions_snapshot,
-                                sessions_path,
-                                soul_global_path,
-                                browseros_mcp_url,
-                                browseros_mcp_enabled,
-                            } => {
+                            DaemonCommand::SendChat(req) => {
+                                let SendChatCommand {
+                                    thread_id,
+                                    model,
+                                    messages,
+                                    prompt,
+                                    policy,
+                                    workspace_root,
+                                    speed_mode,
+                                    temperature,
+                                    max_tokens,
+                                    enable_thinking,
+                                    generate_title,
+                                    sessions_snapshot,
+                                    sessions_path,
+                                    soul_global_path,
+                                    browseros_mcp_url,
+                                    browseros_mcp_enabled,
+                                    blast_radius,
+                                } = *req;
                                 cancel_gen.store(false, Ordering::SeqCst);
                                 let c = client.clone();
                                 let s = safe_server.clone();
@@ -560,6 +569,7 @@ impl DaemonBridge {
                                         soul_global_path,
                                         browseros_mcp_url,
                                         browseros_mcp_enabled,
+                                        blast_radius,
                                         cancel,
                                     };
                                     run_agentic_chat_turn(&c, turn, &tx, &w).await;
@@ -1358,6 +1368,7 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             soul_global_path: pending.soul_global_path,
             browseros_mcp_url: pending.browseros_mcp_url,
             browseros_mcp_enabled: pending.browseros_mcp_enabled,
+            blast_radius: pending.blast_radius,
             cancel,
         };
         run_agentic_chat_turn(client, turn, evt_tx, waker).await;
@@ -1432,6 +1443,7 @@ struct AgenticTurnInput {
     soul_global_path: PathBuf,
     browseros_mcp_url: Option<String>,
     browseros_mcp_enabled: bool,
+    blast_radius: BlastRadiusConfig,
     cancel: Arc<AtomicBool>,
 }
 
@@ -1441,8 +1453,9 @@ async fn run_agentic_chat_turn(
     evt_tx: &Sender<DaemonEvent>,
     waker: &rune::Waker,
 ) {
-    const MAX_TOOL_STEPS: usize = 6;
+    const MAX_TOOL_STEPS: usize = 10;
     let mut total_tokens: u64 = 0;
+    let blast_tracker = TurnBlastRadiusTracker::new();
 
     for step in 0..=MAX_TOOL_STEPS {
         if turn.cancel.load(Ordering::SeqCst) {
@@ -1498,6 +1511,8 @@ async fn run_agentic_chat_turn(
                         soul_global_path: turn.soul_global_path.clone(),
                         browseros_mcp_url: turn.browseros_mcp_url.clone(),
                         browseros_mcp_enabled: turn.browseros_mcp_enabled,
+                        blast_radius: turn.blast_radius.clone(),
+                        blast_tracker: blast_tracker.clone(),
                     };
                     let outcome = execute_sandboxed_tool_with_context(
                         &call,

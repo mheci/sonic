@@ -19,7 +19,8 @@ use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKi
 use crate::state::{CenterView, ComposerTriggerKind, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
     SonicTokens, Tone, apply_composer_elevation, apply_floating_elevation, ghost_icon_button,
-    icons, micro_badge, pill_button, progress_meter, render_markdown, status_dot, svg_icon,
+    icons, micro_badge, pill_button, progress_meter, render_markdown, render_streaming_markdown,
+    status_dot, svg_icon,
 };
 
 #[must_use]
@@ -30,11 +31,11 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     let mut stream = col()
         .w_full()
-        .max_w(740.0)
-        .px(28.0)
-        .pt(24.0)
-        .pb(14.0)
-        .gap(12.0);
+        .max_w(860.0)
+        .px(32.0)
+        .pt(26.0)
+        .pb(16.0)
+        .gap(14.0);
 
     if let Some(notice) = &s.last_notice {
         stream = stream.child(
@@ -187,12 +188,11 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 );
 
             if !lg.partial_text.is_empty() {
-                gen_card = gen_card.child(
-                    text(lg.partial_text.clone())
-                        .font(t.text_body())
-                        .color(t.text)
-                        .wrap(),
-                );
+                gen_card = gen_card.child(render_streaming_markdown(
+                    t,
+                    format!("live-gen-md-{}", lg.thread_id),
+                    &lg.partial_text,
+                ));
             }
 
             stream = stream.child(gen_card);
@@ -277,10 +277,10 @@ pub fn render_session_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         row()
             .w_full()
             .center()
-            .px(28.0)
+            .px(32.0)
             .pb(20.0)
             .pt(6.0)
-            .child(render_elevated_composer(s, t, 740.0)),
+            .child(render_elevated_composer(s, t, 860.0)),
     )
 }
 
@@ -607,14 +607,14 @@ fn render_home_landing(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         .child(
             col()
                 .w_full()
-                .max_w(680.0)
+                .max_w(760.0)
                 .pb(44.0)
                 .gap(24.0)
                 .child(hero_lockup)
                 .child(
                     col()
                         .w_full()
-                        .child(render_elevated_composer(s, t, 680.0))
+                        .child(render_elevated_composer(s, t, 760.0))
                         .child(workspace_bar)
                         .child(starter_row),
                 ),
@@ -1302,7 +1302,7 @@ fn render_inline_approval_dock(t: &SonicTokens, req: &PendingApproval) -> El {
         col()
             .key("inline-approval-dock")
             .w_full()
-            .max_w(740.0)
+            .max_w(860.0)
             .padding(14.0)
             .gap(10.0)
             .radius(12.0)
@@ -1435,6 +1435,7 @@ fn render_timeline_entry(
                                 text(entry.body.clone())
                                     .font(t.text_body())
                                     .color(t.text)
+                                    .selectable(true)
                                     .wrap(),
                             ),
                     ),
@@ -1651,7 +1652,8 @@ fn render_timeline_entry(
                         .child(
                             text(entry.body.clone())
                                 .font(t.mono_xs())
-                                .color(t.text_faint)
+                                .color(t.text_muted)
+                                .selectable(true)
                                 .wrap(),
                         ),
                 );
@@ -1748,6 +1750,7 @@ fn render_timeline_entry(
                             text(entry.body.clone())
                                 .font(t.mono_xs())
                                 .color(t.text_muted)
+                                .selectable(true)
                                 .wrap(),
                         ),
                 );
@@ -2138,6 +2141,7 @@ fn render_timeline_entry(
                             text(entry.body.clone())
                                 .font(t.mono_xs())
                                 .color(t.text_muted)
+                                .selectable(true)
                                 .wrap(),
                         ),
                 );

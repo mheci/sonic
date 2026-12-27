@@ -3177,6 +3177,8 @@ dependencies = [
  "chrono",
  "dirs",
  "futures",
+ "globset",
+ "regex",
  "reqwest",
  "rune",
  "rune-kit",
@@ -3193,6 +3195,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "walkdir",
 ]
 
 [[package]]

@@ -1117,6 +1117,7 @@ pub fn render_terminal_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
             text(l.clone())
                 .font(t.mono_sm())
                 .color(if l.starts_with('$') { t.accent } else { t.text })
+                .selectable(true)
                 .wrap(),
         );
     }
@@ -1378,6 +1379,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     let section_icon = |sec: SettingsSection| -> &'static Icon {
         match sec {
             SettingsSection::LocalLlm => &icons::WAVEFORM,
+            SettingsSection::SystemPrompt => &icons::CODE,
             SettingsSection::Sandbox => &icons::SHIELD,
             SettingsSection::Projects => &icons::FOLDER,
             SettingsSection::Appearance => &icons::APPEARANCE,
@@ -1485,6 +1487,7 @@ pub fn render_settings_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
 
     let detail = match s.settings_section {
         SettingsSection::LocalLlm => render_settings_local_llm(s, t),
+        SettingsSection::SystemPrompt => render_settings_system_prompt(s, t),
         SettingsSection::Sandbox => render_settings_sandbox(s, t),
         SettingsSection::Projects => render_settings_projects(s, t),
         SettingsSection::Appearance => render_settings_appearance(s, t),
@@ -2173,6 +2176,149 @@ fn render_settings_local_llm(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .child(perf_card),
         )
         .child(endpoints_card)
+}
+
+fn render_settings_system_prompt(s: &SonicLinuxApp, t: &SonicTokens) -> El {
+    let prompt_customized = s.is_system_prompt_customized();
+    let prompt_tokens_est = (s.system_prompt_editor.text.len() / 4).max(1);
+    let system_prompt_card = col()
+        .key("settings-system-prompt-card")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_strong)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(svg_icon(&icons::CODE, 15.0, t.accent))
+                        .child(
+                            text("Base System Prompt (OpenCode Default)")
+                                .font(t.text_sm_bold())
+                                .color(t.text),
+                        )
+                        .child(micro_badge(
+                            t,
+                            if prompt_customized {
+                                "Customized"
+                            } else {
+                                "OpenCode Default"
+                            },
+                            if prompt_customized {
+                                Tone::Warning
+                            } else {
+                                Tone::Accent
+                            },
+                        ))
+                        .child(micro_badge(
+                            t,
+                            format!("~{prompt_tokens_est} tok"),
+                            Tone::Neutral,
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(pill_button(
+                            t,
+                            "cfg-system-prompt-reset",
+                            "Reset to OpenCode Default",
+                            false,
+                            false,
+                            |app: &mut SonicLinuxApp| {
+                                app.reset_system_prompt_to_opencode_default();
+                            },
+                        ))
+                        .child(pill_button(
+                            t,
+                            "cfg-system-prompt-save",
+                            "Save prompt",
+                            false,
+                            true,
+                            |app: &mut SonicLinuxApp| {
+                                app.save_system_prompt_from_editor();
+                            },
+                        )),
+                ),
+        )
+        .child(
+            text("Derived from OpenCode's default coding-agent prompt. Supports `${SONIC_TOOL_GUIDANCE}`, `${WORKSPACE}`, and `${SANDBOX_POLICY}` template placeholders; layered cleanly below SOUL.md.")
+                .font(t.text_xs())
+                .color(t.text_muted)
+                .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_h(340.0)
+                .max_h(520.0)
+                .padding(14.0)
+                .radius(10.0)
+                .fill(t.code_bg)
+                .border(t.hairline_width, t.border_strong)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text_input(&s.system_prompt_editor, t.mono_sm())
+                        .key("cfg-system-prompt-editor")
+                        .label("Customizable OpenCode base system prompt")
+                        .w_full()
+                        .min_h(310.0)
+                        .fill(Color::TRANSPARENT)
+                        .color(t.text)
+                        .placeholder("Customize Sonic's base OpenCode system prompt...", t.text_faint)
+                        .on_edit(edit_access(|app: &mut SonicLinuxApp| {
+                            &mut app.system_prompt_editor
+                        })),
+                ),
+        );
+
+    let placeholders_card = surface_card(t)
+        .child(
+            text("Template placeholders & layering")
+                .font(t.text_sm_bold())
+                .color(t.text),
+        )
+        .child(kv_pair(
+            t,
+            "${SONIC_TOOL_GUIDANCE}",
+            "Injects live sandbox permissions, blast-radius limits, and all 18 local tools",
+            Tone::Accent,
+        ))
+        .child(kv_pair(
+            t,
+            "${WORKSPACE}",
+            "Active project working directory (or No project selected)",
+            Tone::Info,
+        ))
+        .child(kv_pair(
+            t,
+            "${SANDBOX_POLICY}",
+            "One-line summary of the current thread's filesystem & internet rules",
+            Tone::Neutral,
+        ))
+        .child(kv_pair(
+            t,
+            "Quick shortcut",
+            "Type `/prompt` in any chat composer to jump straight here",
+            Tone::Success,
+        ));
+
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(system_prompt_card)
+        .child(placeholders_card)
 }
 
 fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
@@ -3057,10 +3203,181 @@ fn render_settings_sandbox(s: &SonicLinuxApp, t: &SonicTokens) -> El {
         )
         .child(browser_rows);
 
+    // =========================================================================
+    // SECTION 2B: BLAST-RADIUS PROTECTIONS (hard limits on destructive edits/commands)
+    // =========================================================================
+    let br = &sb.blast_radius;
+    let blast_card = col()
+        .w_full()
+        .radius(10.0)
+        .continuous_corners()
+        .fill(t.panel_subtle)
+        .border(t.hairline_width, t.border_subtle)
+        .child(setting_row(
+            t,
+            "Block destructive shell commands",
+            "Refuse `rm -rf`, `rmdir /s`, `git reset --hard`, `git push --force`, `format`, `shutdown`, and pipe-to-shell scripts",
+            toggle_pill(
+                t,
+                "cfg-br-destructive",
+                br.block_destructive_commands,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.block_destructive_commands =
+                        !app.config.sandbox.blast_radius.block_destructive_commands;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Protect `.git/` & OS system directories",
+            "Prevent writes or deletions inside `.git/` metadata, `C:\\Windows`, `/etc`, `/usr`, and `/boot` even under Full disk preset",
+            toggle_pill(
+                t,
+                "cfg-br-protect-git-os",
+                br.protect_git_and_system_dirs,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.protect_git_and_system_dirs =
+                        !app.config.sandbox.blast_radius.protect_git_and_system_dirs;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Allow file deletion (`delete_file`)",
+            "Off by default so models cannot remove files without explicit approval",
+            toggle_pill(
+                t,
+                "cfg-br-allow-delete",
+                br.allow_file_delete,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.allow_file_delete =
+                        !app.config.sandbox.blast_radius.allow_file_delete;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Backup before overwrite or delete",
+            "Save a rollback snapshot to `~/.sonic/backups/` before modifying or deleting existing files",
+            toggle_pill(
+                t,
+                "cfg-br-backup",
+                br.backup_before_overwrite,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.backup_before_overwrite =
+                        !app.config.sandbox.blast_radius.backup_before_overwrite;
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Max files modified per turn",
+            "Caps how many distinct files one agent turn can create, edit, or delete",
+            pill_button(
+                t,
+                "cfg-br-max-files",
+                format!("{} files / turn", br.max_files_modified_per_turn),
+                true,
+                false,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.max_files_modified_per_turn =
+                        match app.config.sandbox.blast_radius.max_files_modified_per_turn {
+                            4 => 12,
+                            12 => 25,
+                            25 => 50,
+                            _ => 4,
+                        };
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Max bytes per file write",
+            "Blocks oversized single-file writes or accidental binary dumps",
+            pill_button(
+                t,
+                "cfg-br-max-bytes",
+                if br.max_write_bytes_per_file >= 1_048_576 {
+                    format!("{} MiB / file", br.max_write_bytes_per_file / 1_048_576)
+                } else {
+                    format!("{} KiB / file", br.max_write_bytes_per_file / 1024)
+                },
+                true,
+                false,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.max_write_bytes_per_file =
+                        match app.config.sandbox.blast_radius.max_write_bytes_per_file {
+                            262_144 => 524_288,
+                            524_288 => 2_097_152,
+                            2_097_152 => 8_388_608,
+                            _ => 262_144,
+                        };
+                },
+            ),
+            false,
+        ))
+        .child(setting_row(
+            t,
+            "Max lines deleted per edit",
+            "Prevents accidental full-file wipes during `edit_file`, `multi_edit`, or overwrites",
+            pill_button(
+                t,
+                "cfg-br-max-del-lines",
+                format!("{} lines / edit", br.max_lines_deleted_per_edit),
+                true,
+                false,
+                |app: &mut SonicLinuxApp| {
+                    app.config.sandbox.blast_radius.max_lines_deleted_per_edit =
+                        match app.config.sandbox.blast_radius.max_lines_deleted_per_edit {
+                            100 => 250,
+                            250 => 500,
+                            500 => 1000,
+                            _ => 100,
+                        };
+                },
+            ),
+            true,
+        ));
+
+    let blast_radius_section = col()
+        .key("settings-sandbox-blast-radius")
+        .w_full()
+        .padding(14.0)
+        .gap(12.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.panel)
+        .border(t.hairline_width, t.border_strong)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(micro_badge(t, "BLAST RADIUS", Tone::Warning))
+                .child(
+                    text("Blast-radius protections & rollback guardrails")
+                        .font(t.text_sm_bold())
+                        .color(t.text),
+                ),
+        )
+        .child(
+            text("Hard safety ceilings enforced on every tool call (`write_file`, `edit_file`, `multi_edit`, `delete_file`, `run_command`), independent of filesystem presets.")
+                .font(t.text_xs())
+                .color(t.text_muted),
+        )
+        .child(blast_card);
+
     col()
         .w_full()
         .gap(18.0)
         .child(thread_scope_section)
+        .child(hairline_h(t))
+        .child(blast_radius_section)
         .child(hairline_h(t))
         .child(global_scope_section)
         .child(hairline_h(t))
@@ -3382,11 +3699,16 @@ fn render_settings_appearance(s: &SonicLinuxApp, t: &SonicTokens) -> El {
     }
 
     let mut scale_row = row().gap(5.0).center_y();
-    for pct in [90u16, 100, 110, 115] {
+    for (pct, lbl) in [
+        (100u16, "100%"),
+        (110u16, "110% (2K)"),
+        (120u16, "120%"),
+        (130u16, "130%"),
+    ] {
         scale_row = scale_row.child(pill_button(
             t,
             format!("cfg-scale-{pct}"),
-            format!("{pct}%"),
+            lbl,
             s.config.font_scale_pct == pct,
             false,
             move |app: &mut SonicLinuxApp| app.set_font_scale_pct(pct),
@@ -4044,6 +4366,7 @@ pub fn render_history_view(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                             text(entry.body.clone())
                                 .font(t.text_xs())
                                 .color(t.text_muted)
+                                .selectable(true)
                                 .wrap(),
                         ),
                 );
