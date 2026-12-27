@@ -2,10 +2,12 @@
 #include "sonic/json.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -17,6 +19,7 @@ inline void close_sock(socket_t s) { closesocket(s); }
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using socket_t = int;
@@ -27,6 +30,51 @@ inline void close_sock(socket_t s) { ::close(s); }
 namespace sonic {
 
 namespace {
+
+void configure_client_socket(socket_t s) {
+    int nodelay = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    int buf_sz = 262144;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof(buf_sz));
+}
+
+void append_json_escaped(std::string& out, std::string_view s) {
+    out.push_back('"');
+    const char* data = s.data();
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        size_t start = i;
+        while (i < n) {
+            const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (c == '"' || c == '\\' || c < 0x20) break;
+            ++i;
+        }
+        if (i > start) {
+            out.append(data + start, i - start);
+        }
+        if (i < n) {
+            const unsigned char c = static_cast<unsigned char>(data[i++]);
+            switch (c) {
+                case '"':  out.append("\\\"", 2); break;
+                case '\\': out.append("\\\\", 2); break;
+                case '\b': out.append("\\b", 2);  break;
+                case '\f': out.append("\\f", 2);  break;
+                case '\n': out.append("\\n", 2);  break;
+                case '\r': out.append("\\r", 2);  break;
+                case '\t': out.append("\\t", 2);  break;
+                default: {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(buf, 6);
+                    break;
+                }
+            }
+        }
+    }
+    out.push_back('"');
+}
 
 bool send_all(socket_t s, const char* data, size_t len) {
     size_t sent = 0;
@@ -39,35 +87,53 @@ bool send_all(socket_t s, const char* data, size_t len) {
 }
 
 void send_json_response(socket_t s, int code, const char* status_text, const std::string& body) {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << code << " " << status_text << "\r\n"
-        << "Content-Type: application/json\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Headers: *\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    const std::string msg = oss.str();
+    std::string msg;
+    msg.reserve(192 + body.size());
+    char code_buf[16];
+    auto cr = std::to_chars(code_buf, code_buf + sizeof(code_buf), code);
+    char len_buf[32];
+    auto lr = std::to_chars(len_buf, len_buf + sizeof(len_buf), body.size());
+    msg.append("HTTP/1.1 ");
+    msg.append(code_buf, static_cast<size_t>(cr.ptr - code_buf));
+    msg.push_back(' ');
+    msg.append(status_text);
+    msg.append("\r\nContent-Type: application/json\r\n"
+               "Access-Control-Allow-Origin: *\r\n"
+               "Access-Control-Allow-Headers: *\r\n"
+               "Content-Length: ");
+    msg.append(len_buf, static_cast<size_t>(lr.ptr - len_buf));
+    msg.append("\r\nConnection: close\r\n\r\n");
+    msg.append(body);
     send_all(s, msg.data(), msg.size());
 }
 
 void send_sse_headers(socket_t s) {
-    const char* hdr =
+    static constexpr char hdr[] =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: keep-alive\r\n\r\n";
-    send_all(s, hdr, std::strlen(hdr));
+    send_all(s, hdr, sizeof(hdr) - 1);
 }
 
-bool send_sse_data(socket_t s, const std::string& data) {
-    std::string frame = "data: " + data + "\n\n";
+bool send_sse_data(socket_t s, std::string_view data) {
+    std::string frame;
+    frame.reserve(data.size() + 8);
+    frame.append("data: ", 6);
+    frame.append(data.data(), data.size());
+    frame.append("\n\n", 2);
     return send_all(s, frame.data(), frame.size());
 }
 
-bool send_sse_event(socket_t s, const std::string& ev, const std::string& data) {
-    std::string frame = "event: " + ev + "\ndata: " + data + "\n\n";
+bool send_sse_event(socket_t s, std::string_view ev, std::string_view data) {
+    std::string frame;
+    frame.reserve(ev.size() + data.size() + 18);
+    frame.append("event: ", 7);
+    frame.append(ev.data(), ev.size());
+    frame.append("\ndata: ", 7);
+    frame.append(data.data(), data.size());
+    frame.append("\n\n", 2);
     return send_all(s, frame.data(), frame.size());
 }
 
@@ -200,10 +266,12 @@ void HttpServer::listen_loop() {
 
 void HttpServer::handle_client(intptr_t sock_fd) {
     socket_t s = static_cast<socket_t>(sock_fd);
+    configure_client_socket(s);
 
     // Read HTTP request headers + body
     std::string raw;
-    char buf[8192];
+    raw.reserve(16384);
+    char buf[16384];
     size_t header_end = std::string::npos;
     size_t content_len = 0;
 
@@ -409,22 +477,25 @@ void HttpServer::handle_client(intptr_t sock_fd) {
 
             if (stream) {
                 send_sse_headers(s);
+                std::string escaped_model;
+                escaped_model.reserve(model_id.size() + 8);
+                append_json_escaped(escaped_model, model_id);
+                std::string sse_buf;
+                sse_buf.reserve(512);
                 GenerateResult gres;
                 engine_.generate(greq, gres, [&](const TokenDelta& d) {
-                    json::Value chunk = json::Value::object();
-                    chunk["id"] = "chatcmpl-sonic";
-                    chunk["object"] = "chat.completion.chunk";
-                    chunk["model"] = model_id;
-                    json::Value delta = json::Value::object();
-                    if (!d.is_eos) delta["content"] = d.text;
-                    json::Value choice = json::Value::object();
-                    choice["index"] = 0;
-                    choice["delta"] = std::move(delta);
-                    choice["finish_reason"] = d.is_eos ? json::Value("stop") : json::Value(nullptr);
-                    json::Value choices = json::Value::array();
-                    choices.push_back(std::move(choice));
-                    chunk["choices"] = std::move(choices);
-                    return send_sse_data(s, chunk.dump());
+                    sse_buf.clear();
+                    sse_buf.append("data: {\"choices\":[{\"delta\":{");
+                    if (!d.is_eos) {
+                        sse_buf.append("\"content\":");
+                        append_json_escaped(sse_buf, d.text);
+                        sse_buf.append("},\"finish_reason\":null,\"index\":0}],\"id\":\"chatcmpl-sonic\",\"model\":");
+                    } else {
+                        sse_buf.append("},\"finish_reason\":\"stop\",\"index\":0}],\"id\":\"chatcmpl-sonic\",\"model\":");
+                    }
+                    sse_buf.append(escaped_model);
+                    sse_buf.append(",\"object\":\"chat.completion.chunk\"}\n\n");
+                    return send_all(s, sse_buf.data(), sse_buf.size());
                 });
                 send_sse_data(s, "[DONE]");
             } else {
@@ -481,17 +552,16 @@ void HttpServer::handle_client(intptr_t sock_fd) {
                 send_sse_headers(s);
                 send_sse_event(s, "message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_sonic\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}");
                 send_sse_event(s, "content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+                std::string sse_buf;
+                sse_buf.reserve(512);
                 GenerateResult gres;
                 engine_.generate(greq, gres, [&](const TokenDelta& d) {
                     if (d.is_eos) return true;
-                    json::Value ev = json::Value::object();
-                    ev["type"] = "content_block_delta";
-                    ev["index"] = 0;
-                    json::Value delta = json::Value::object();
-                    delta["type"] = "text_delta";
-                    delta["text"] = d.text;
-                    ev["delta"] = std::move(delta);
-                    return send_sse_event(s, "content_block_delta", ev.dump());
+                    sse_buf.clear();
+                    sse_buf.append("event: content_block_delta\ndata: {\"delta\":{\"text\":");
+                    append_json_escaped(sse_buf, d.text);
+                    sse_buf.append(",\"type\":\"text_delta\"},\"index\":0,\"type\":\"content_block_delta\"}\n\n");
+                    return send_all(s, sse_buf.data(), sse_buf.size());
                 });
                 send_sse_event(s, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
                 send_sse_event(s, "message_stop", "{\"type\":\"message_stop\"}");
