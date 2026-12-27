@@ -710,4 +710,192 @@ void matmul_repacked_q6_k_f16_mid_m(const void* W_repacked, const void* X_f16,
 void dequant_repacked_q4_k_to_f16(const void* W_repacked, void* dst_f16,
                                   int N, int K, cudaStream_t stream);
 
+// ============================================================================
+// Decode v3: Mega-Fused Residual/Norm/QKV, 4x GQA Single-Launch FlashDecoding,
+// Smem-Staged Small-M TC & Continuous Batched High-B (B=32..128) Kernels
+// ============================================================================
+
+// Mega-fused Post-Norm + Residual Add (+ optional out_scale) + optional Next RMSNorm -> BlockQ8_1
+void rms_norm_residual_add_to_q8_1(const float* x,
+                                   const float* post_norm_w,
+                                   float* residual_inout,
+                                   const float* d_out_scale,
+                                   const float* next_norm_w,
+                                   float* out_next_f32,
+                                   BlockQ8_1* out_q8,
+                                   int M, int K, float eps,
+                                   bool do_next_norm,
+                                   cudaStream_t stream);
+
+// Mega-fused Q RMSNorm+RoPE + K RMSNorm+RoPE + V RMSNorm + Direct Paged KV Append (M = 1..128)
+void qkv_norm_rope_append_kv(float* d_q,
+                             const float* d_k,
+                             const float* d_v,
+                             const float* q_norm_w,
+                             const float* k_norm_w,
+                             const int32_t* d_positions,
+                             const float* rope_freqs,
+                             PagedKVCache& kv,
+                             int layer,
+                             const int32_t* d_kv_base_pos,
+                             const int32_t* d_kv_slots,
+                             int M, int n_q_heads, int head_dim, int rope_dim,
+                             float eps, float freq_base,
+                             cudaStream_t stream);
+
+// 4x GQA-Grouped Single-Launch FlashDecoding for M=1 (with optional direct BlockQ8_1 output!)
+bool flash_decoding_gqa_m1(const float* Q,
+                           const PagedKVCache& kv,
+                           int layer,
+                           float* O_f32,
+                           BlockQ8_1* O_q8,
+                           float* split_scratch,
+                           int32_t* d_counters,
+                           const int32_t* d_seq_len,
+                           int n_q_heads,
+                           float attn_scale,
+                           cudaStream_t stream);
+
+// 4x GQA-Grouped Batched FlashDecoding for B = 2..128 (with optional direct BlockQ8_1 / F16 output!)
+bool flash_decoding_gqa_batched(const float* Q,
+                                const PagedKVCache& kv,
+                                int layer,
+                                float* O_f32,
+                                BlockQ8_1* O_q8,
+                                void* O_f16,
+                                const int32_t* d_kv_starts,
+                                const int32_t* d_kv_lens,
+                                int batch_size,
+                                int n_q_heads,
+                                float attn_scale,
+                                cudaStream_t stream);
+
+// 4x GQA-Grouped Tree/Linear Verify Attention for M = 2..32 (with optional direct BlockQ8_1 / F16 output!)
+bool flash_attention_verify_gqa(const float* Q,
+                                const PagedKVCache& kv,
+                                int layer,
+                                float* O_f32,
+                                BlockQ8_1* O_q8,
+                                void* O_f16,
+                                const int32_t* d_start_pos,
+                                const uint32_t* d_tree_mask,
+                                int n_tokens,
+                                int n_q_heads,
+                                float attn_scale,
+                                cudaStream_t stream);
+
+// Fused PLE proj RMSNorm + Add(ple_tok) + Transpose [M, L, d_ple] -> [L, M, d_ple]
+void ple_norm_combine_transpose(const float* ple_proj,
+                                const float* norm_w,
+                                const float* ple_tok,
+                                float* ple_out,
+                                int M, int n_layers, int d_ple,
+                                float eps, float weight_scale,
+                                cudaStream_t stream);
+
+// Smem-cached M=1 RepackedQ4K & Pre-Packed RepackedQ6K GEMV + Argmax LM Head
+void matmul_repacked_q4_k_m1_v3(const void* W_repacked,
+                                const BlockQ8_1* X_q8,
+                                float* Y_f32,
+                                int N, int K,
+                                cudaStream_t stream);
+
+void matmul_repacked_q6_k_m1_v3(const void* W_repacked,
+                                const BlockQ8_1* X_q8,
+                                float* Y_f32,
+                                int N, int K,
+                                float softcap,
+                                cudaStream_t stream);
+
+void matmul_repacked_q4_k_gate_up_geglu_m1_v3(const void* W_gate_repacked,
+                                              const void* W_up_repacked,
+                                              const BlockQ8_1* X_q8,
+                                              float* Y_f32,
+                                              BlockQ8_1* Y_q8,
+                                              int N, int K,
+                                              cudaStream_t stream);
+
+void matmul_repacked_q4_k_qkv_m1_v3(const void* Wq_repacked, int Nq, float* Yq,
+                                    const void* Wk_repacked, int Nk, float* Yk,
+                                    const void* Wv_repacked, int Nv, float* Yv,
+                                    const BlockQ8_1* X_q8, int K, cudaStream_t stream);
+
+void ple_gate_gelu_mul_from_q8_1_m1_v3(const void* W_ple_gate_repacked,
+                                       const BlockQ8_1* X_q8,
+                                       const float* ple_il,
+                                       BlockQ8_1* out_q8,
+                                       int N, int K,
+                                       cudaStream_t stream);
+
+void matmul_repacked_q6_k_q8_1_m1_argmax_v3(const void* W_repacked,
+                                            const BlockQ8_1* X_q8,
+                                            int32_t* d_out_id,
+                                            void* d_scratch,
+                                            int N, int K,
+                                            cudaStream_t stream);
+
+// Smem-staged RepackedQ4K & RepackedQ6K TC Kernels scaling M = 2..128 (Single Weight Read!)
+void matmul_repacked_q4_k_tc_v3(const void* W_repacked,
+                                const BlockQ8_1* X_q8,
+                                float* Y_f32,
+                                int M, int N, int K,
+                                cudaStream_t stream);
+
+void matmul_repacked_q4_k_qkv_tc_v3(const void* Wq_repacked, int Nq, float* Yq,
+                                    const void* Wk_repacked, int Nk, float* Yk,
+                                    const void* Wv_repacked, int Nv, float* Yv,
+                                    const BlockQ8_1* X_q8, int M, int K,
+                                    cudaStream_t stream);
+
+void matmul_repacked_q4_k_gate_up_geglu_direct_v3(const void* W_gate_repacked,
+                                                  const void* W_up_repacked,
+                                                  const BlockQ8_1* X_q8,
+                                                  float* Y_f32_out,
+                                                  void* Y_f16_out,
+                                                  BlockQ8_1* Y_q8_out,
+                                                  int M, int N, int K,
+                                                  cudaStream_t stream);
+
+void ple_gate_gelu_mul_small_m_v3(const void* W_ple_gate_repacked,
+                                  const BlockQ8_1* X_q8,
+                                  const float* ple_il,
+                                  void* Y_f16_out,
+                                  BlockQ8_1* Y_q8_out,
+                                  int M, int N, int K,
+                                  cudaStream_t stream);
+
+void matmul_repacked_q6_k_tc_v3(const void* W_repacked,
+                                const void* X_f16,
+                                float* Y_f32,
+                                int M, int N, int K,
+                                float softcap,
+                                cudaStream_t stream);
+
+void matmul_repacked_q6_k_f16_argmax_v3(const void* W_repacked,
+                                        const void* X_f16,
+                                        int32_t* d_out_ids,
+                                        void* d_scratch,
+                                        int M, int N, int K,
+                                        cudaStream_t stream);
+
+void matmul_repacked_q4_k_q8k_v3(const void* W_repacked,
+                                 const BlockQ8_K* X_q8k,
+                                 void* Y_out,
+                                 bool y_is_f16,
+                                 int M, int N, int K,
+                                 cudaStream_t stream);
+
+void matmul_repacked_q4_k_qkv_q8k_v3(const void* Wq_repacked, int Nq, float* Yq,
+                                     const void* Wk_repacked, int Nk, float* Yk,
+                                     const void* Wv_repacked, int Nv, float* Yv,
+                                     const BlockQ8_K* X_q8k, int M, int K,
+                                     cudaStream_t stream);
+
+void matmul_repacked_q4_k_gate_up_geglu_q8k_v3(const void* W_gate_repacked,
+                                               const void* W_up_repacked,
+                                               const BlockQ8_K* X_q8k,
+                                               void* Y_f16_out,
+                                               int M, int N, int K,
+                                               cudaStream_t stream);
+
 } // namespace sonic::kernels

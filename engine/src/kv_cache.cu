@@ -363,9 +363,9 @@ Status PagedKVCache::init(const KVCacheConfig& cfg) {
             pool.head_dim = is_swa ? cfg_.head_dim_swa : cfg_.head_dim_global;
 
             if (is_swa && cfg_.swa_window > 0 && cfg_.swa_window < cfg_.max_context) {
-                // Ring buffer >= swa_window + 1536 (2048 for SWA=512) so 1024-tok prefill chunks
-                // AND B=16 x 128-tok batched multi-agent decode never wrap!
-                const int ring = align_up(static_cast<size_t>(cfg_.swa_window + 1536),
+                // Ring buffer >= swa_window + 3584 (4096 for SWA=512 when max_context>=4096) so 1024-tok prefill chunks
+                // AND B=32/64/128 continuous batched multi-agent decode have ample per-sequence KV capacity!
+                const int ring = align_up(static_cast<size_t>(cfg_.swa_window + 3584),
                                           static_cast<size_t>(cfg_.page_tokens));
                 pool.max_tokens = std::min(cfg_.max_context, static_cast<int>(ring));
             } else {

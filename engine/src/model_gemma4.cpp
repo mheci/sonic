@@ -228,6 +228,8 @@ void Gemma4Model::destroy_cuda_graph() {
     for (int m = 0; m <= 32; ++m) {
         kill_g(verify_graph_execs_[m], verify_graphs_[m]);
         kill_g(verify_graph_greedy_execs_[m], verify_graphs_greedy_[m]);
+    }
+    for (int m = 0; m <= 128; ++m) {
         kill_g(batch_graph_execs_[m], batch_graphs_[m]);
         kill_g(batch_graph_greedy_execs_[m], batch_graphs_greedy_[m]);
     }
@@ -273,6 +275,7 @@ void Gemma4Model::unload() {
     d_greedy_ids_.free();
     d_lm_argmax_scratch_.free();
     d_split_kv_.free();
+    d_attn_counters_.free();
     d_f16_w_scratch_.free();
     d_f16_x_scratch_.free();
     d_f16_y_scratch_.free();
@@ -538,6 +541,12 @@ Status Gemma4Model::load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) {
                      d_f16_x_scratch_.data(), CUDA_R_16F, 256,
                      &fb, d_f16_y_scratch_.data(), CUDA_R_32F, 256,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasGemmEx(cublas_.get(), CUBLAS_OP_T, CUBLAS_OP_N,
+                     256, 16, 256, &fa,
+                     d_f16_w_scratch_.data(), CUDA_R_16BF, 256,
+                     d_f16_x_scratch_.data(), CUDA_R_16BF, 256,
+                     &fb, d_f16_y_scratch_.data(), CUDA_R_32F, 256,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         cudaDeviceSynchronize();
     }
 
@@ -568,9 +577,9 @@ void Gemma4Model::ensure_scratch(int max_tokens, int max_out) {
     d_positions_.allocate(M * sizeof(int32_t));
     d_kv_base_pos_.allocate(sizeof(int32_t));
     d_tree_mask_.allocate(32 * sizeof(uint32_t));
-    d_batch_kv_starts_.allocate(32 * sizeof(int32_t));
-    d_batch_kv_slots_.allocate(32 * sizeof(int32_t));
-    d_batch_kv_lens_.allocate(32 * sizeof(int32_t));
+    d_batch_kv_starts_.allocate(128 * sizeof(int32_t));
+    d_batch_kv_slots_.allocate(128 * sizeof(int32_t));
+    d_batch_kv_lens_.allocate(128 * sizeof(int32_t));
     d_hidden_.allocate(M * cfg_.n_embd * sizeof(float));
     d_norm_.allocate(M * cfg_.n_embd * sizeof(float));
     d_q_.allocate(M * max_q_dim * sizeof(float));
@@ -593,11 +602,13 @@ void Gemma4Model::ensure_scratch(int max_tokens, int max_out) {
         d_ple_gate_.allocate(M * cfg_.n_embd_per_layer * sizeof(float));
     }
 
-    d_h_nextn_.allocate(std::max<size_t>(Mout, 32) * cfg_.n_embd * sizeof(float));
+    d_h_nextn_.allocate(std::max<size_t>(Mout, 128) * cfg_.n_embd * sizeof(float));
     d_logits_.allocate(Mout * cfg_.n_vocab * sizeof(float));
-    d_greedy_ids_.allocate(32 * sizeof(int32_t));
-    d_lm_argmax_scratch_.allocate(64ULL * 1024);
+    d_greedy_ids_.allocate(128 * sizeof(int32_t));
+    d_lm_argmax_scratch_.allocate(512ULL * 1024);
     d_split_kv_.allocate(static_cast<size_t>(cfg_.n_heads) * 8 * (max_hd + 2) * sizeof(float));
+    d_attn_counters_.allocate(64 * sizeof(int32_t));
+    d_attn_counters_.zero();
     const size_t max_k = static_cast<size_t>(std::max({cfg_.n_embd, cfg_.n_ff, static_cast<int>(max_q_dim)}));
     // Add +n_embd slack so fused Gate+Up+GeGLU->Q8_1 and PLE->Q8_1 can write after input q8[M, n_embd/32] with ZERO aliasing!
     d_q8_x_.allocate(M * ((max_k + static_cast<size_t>(cfg_.n_embd)) / 32) * sizeof(kernels::BlockQ8_1));
@@ -751,19 +762,26 @@ void Gemma4Model::run_single_decode_body(PagedKVCache& kv, cudaStream_t stream, 
 
         const float proj_eps = cfg_.rms_eps * static_cast<float>(cfg_.n_embd);
         const float proj_scale = 1.0f / std::sqrt(2.0f);
-        kernels::rms_norm(d_ple_proj_.as<float>(),
-                          static_cast<const float*>(w_ple_proj_norm_->gpu_ptr),
-                          d_ple_proj_.as<float>(),
-                          cfg_.n_layers, d_ple, proj_eps, proj_scale, stream);
-
-        kernels::ple_combine_and_transpose(d_ple_proj_.as<float>(), d_ple_tok_.as<float>(),
-                                           d_ple_all_.as<float>(), 1, cfg_.n_layers, d_ple, stream);
+        kernels::ple_norm_combine_transpose(d_ple_proj_.as<float>(),
+                                            static_cast<const float*>(w_ple_proj_norm_->gpu_ptr),
+                                            d_ple_tok_.as<float>(),
+                                            d_ple_all_.as<float>(),
+                                            1, cfg_.n_layers, d_ple, proj_eps, proj_scale, stream);
     }
     rec_ev(P_EMBD_PLE);
 
     const float* rope_freqs_ptr = w_rope_freqs_ ? static_cast<const float*>(w_rope_freqs_->gpu_ptr) : nullptr;
 
-    // 3. All 42 Transformer Layers (Single-Stream SuperTile RepackedQ4K/Q6K + Direct Q8_1 GeGLU!)
+    // 3. All 42 Transformer Layers (Mega-Fused Residual+Norm+Q8_1, 4x GQA Single-Launch Attn->Q8_1, Smem-Cached SuperTile GEMV!)
+    //    Prime layer 0's attn_norm -> q8 once; layers 1..41 + final output_norm are fused into the preceding residual add!
+    bool next_attn_norm_primed = false;
+    if (!layers_.empty()) {
+        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+                                  static_cast<const float*>(layers_[0].attn_norm->gpu_ptr),
+                                  nullptr, q8, 1, cfg_.n_embd, cfg_.rms_eps, stream);
+        next_attn_norm_primed = true;
+    }
+
     for (int il = 0; il < cfg_.n_layers; ++il) {
         const auto& lw = layers_[il];
         const bool is_swa = cfg_.is_swa[il];
@@ -774,102 +792,101 @@ void Gemma4Model::run_single_decode_body(PagedKVCache& kv, cudaStream_t stream, 
         const int q_dim = cfg_.n_heads * hd;
         const int kv_dim = cfg_.n_kv_heads * hd;
 
-        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
-                                  static_cast<const float*>(lw.attn_norm->gpu_ptr),
-                                  nullptr, q8, 1, cfg_.n_embd, cfg_.rms_eps, stream);
+        if (!next_attn_norm_primed) {
+            kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+                                      static_cast<const float*>(lw.attn_norm->gpu_ptr),
+                                      nullptr, q8, 1, cfg_.n_embd, cfg_.rms_eps, stream);
+        }
+        next_attn_norm_primed = false;
 
         if (owns_kv && lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K &&
             lw.wk->repacked && lw.wk->meta.dtype == DType::Q4_K) {
             const bool fuse_v = (lw.wv && lw.wv->repacked && lw.wv->meta.dtype == DType::Q4_K);
-            kernels::matmul_repacked_q4_k_qkv_m1(
+            kernels::matmul_repacked_q4_k_qkv_m1_v3(
                 lw.wq->gpu_ptr, q_dim, d_q_.as<float>(),
                 lw.wk->gpu_ptr, kv_dim, d_k_.as<float>(),
                 fuse_v ? lw.wv->gpu_ptr : nullptr, fuse_v ? kv_dim : 0, d_v_.as<float>(),
                 q8, cfg_.n_embd, stream);
-            kernels::rms_norm_rope_inplace(d_q_.as<float>(),
-                                           static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
-                                           d_positions_.as<int32_t>(),
-                                           is_swa ? nullptr : rope_freqs_ptr,
-                                           1, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-            if (!fuse_v) {
-                if (lw.wv) {
-                    dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, nullptr, nullptr, d_v_.as<float>(),
-                                              1, kv_dim, cfg_.n_embd, ws, stream);
-                } else {
-                    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_v_.data(), d_k_.data(),
-                                                     static_cast<size_t>(kv_dim) * sizeof(float),
-                                                     cudaMemcpyDeviceToDevice, stream));
-                }
+            if (!fuse_v && lw.wv) {
+                dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, nullptr, nullptr, d_v_.as<float>(),
+                                          1, kv_dim, cfg_.n_embd, ws, stream);
             }
-            kernels::rms_norm_rope_inplace(d_k_.as<float>(),
-                                           static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
-                                           d_positions_.as<int32_t>(),
-                                           is_swa ? nullptr : rope_freqs_ptr,
-                                           1, cfg_.n_kv_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-            kernels::rms_norm(d_v_.as<float>(), nullptr,
-                              d_v_.as<float>(), cfg_.n_kv_heads, hd, cfg_.rms_eps, 1.0f, stream);
-            kv.append_kv_single_gpu(il, d_k_.as<float>(), d_v_.as<float>(),
-                                    d_positions_.as<int32_t>(), stream);
+            kernels::qkv_norm_rope_append_kv(
+                d_q_.as<float>(), d_k_.as<float>(), lw.wv ? d_v_.as<float>() : d_k_.as<float>(),
+                static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
+                kv, il, d_positions_.as<int32_t>(), nullptr,
+                1, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
         } else {
-            dispatch_matmul_q8_or_f16(lw.wq, lw.wq->gpu_ptr, q8, nullptr, nullptr, d_q_.as<float>(),
-                                      1, q_dim, cfg_.n_embd, ws, stream);
-            kernels::rms_norm_rope_inplace(d_q_.as<float>(),
-                                           static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
-                                           d_positions_.as<int32_t>(),
-                                           is_swa ? nullptr : rope_freqs_ptr,
-                                           1, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-
+            if (lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K) {
+                kernels::matmul_repacked_q4_k_m1_v3(lw.wq->gpu_ptr, q8, d_q_.as<float>(), q_dim, cfg_.n_embd, stream);
+            } else {
+                dispatch_matmul_q8_or_f16(lw.wq, lw.wq->gpu_ptr, q8, nullptr, nullptr, d_q_.as<float>(),
+                                          1, q_dim, cfg_.n_embd, ws, stream);
+            }
             if (owns_kv) {
                 dispatch_matmul_q8_or_f16(lw.wk, lw.wk->gpu_ptr, q8, nullptr, nullptr, d_k_.as<float>(),
                                           1, kv_dim, cfg_.n_embd, ws, stream);
                 if (lw.wv) {
                     dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, nullptr, nullptr, d_v_.as<float>(),
                                               1, kv_dim, cfg_.n_embd, ws, stream);
-                } else {
-                    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_v_.data(), d_k_.data(),
-                                                     static_cast<size_t>(kv_dim) * sizeof(float),
-                                                     cudaMemcpyDeviceToDevice, stream));
                 }
-                kernels::rms_norm_rope_inplace(d_k_.as<float>(),
-                                               static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                kernels::qkv_norm_rope_append_kv(
+                    d_q_.as<float>(), d_k_.as<float>(), lw.wv ? d_v_.as<float>() : d_k_.as<float>(),
+                    static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                    static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                    d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
+                    kv, il, d_positions_.as<int32_t>(), nullptr,
+                    1, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
+            } else {
+                kernels::rms_norm_rope_inplace(d_q_.as<float>(),
+                                               static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
                                                d_positions_.as<int32_t>(),
                                                is_swa ? nullptr : rope_freqs_ptr,
-                                               1, cfg_.n_kv_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-                kernels::rms_norm(d_v_.as<float>(), nullptr,
-                                  d_v_.as<float>(), cfg_.n_kv_heads, hd, cfg_.rms_eps, 1.0f, stream);
-
-                kv.append_kv_single_gpu(il, d_k_.as<float>(), d_v_.as<float>(),
-                                        d_positions_.as<int32_t>(), stream);
+                                               1, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
             }
         }
 
         rec_ev(P_QKV);
-        kernels::flash_decoding_step(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
-                                     d_split_kv_.as<float>(), kv.d_seq_len(),
-                                     cfg_.n_heads, cfg_.attn_scale, stream);
+        const bool wo_direct_q8 = (lw.wo->repacked && (lw.wo->meta.dtype == DType::Q4_K || lw.wo->meta.dtype == DType::Q6_K));
+        const bool gqa_ok = kernels::flash_decoding_gqa_m1(
+            d_q_.as<float>(), kv, il,
+            wo_direct_q8 ? nullptr : d_attn_out_.as<float>(),
+            wo_direct_q8 ? q8 : nullptr,
+            d_split_kv_.as<float>(), d_attn_counters_.as<int32_t>(), kv.d_seq_len(),
+            cfg_.n_heads, cfg_.attn_scale, stream);
+        if (!gqa_ok) {
+            kernels::flash_decoding_step(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
+                                         d_split_kv_.as<float>(), kv.d_seq_len(),
+                                         cfg_.n_heads, cfg_.attn_scale, stream);
+        }
         rec_ev(P_ATTN);
 
-        dispatch_matmul_f32_small(lw.wo, lw.wo->gpu_ptr, d_attn_out_.as<float>(), q8, nullptr,
-                                  d_proj_out_.as<float>(), 1, cfg_.n_embd, q_dim, ws, stream);
-        kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
-                                       static_cast<const float*>(lw.post_attn_norm->gpu_ptr),
-                                       d_hidden_.as<float>(), nullptr,
-                                       1, cfg_.n_embd, cfg_.rms_eps, stream);
+        if (gqa_ok && wo_direct_q8) {
+            dispatch_matmul_q8_or_f16(lw.wo, lw.wo->gpu_ptr, q8, nullptr, nullptr,
+                                      d_proj_out_.as<float>(), 1, cfg_.n_embd, q_dim, ws, stream);
+        } else {
+            dispatch_matmul_f32_small(lw.wo, lw.wo->gpu_ptr, d_attn_out_.as<float>(), q8, nullptr,
+                                      d_proj_out_.as<float>(), 1, cfg_.n_embd, q_dim, ws, stream);
+        }
+        // Mega-fused post_attn_norm + residual_add -> d_hidden + ffn_norm -> q8 (eliminates 42 launches & 42 round-trips!)
+        kernels::rms_norm_residual_add_to_q8_1(
+            d_proj_out_.as<float>(),
+            static_cast<const float*>(lw.post_attn_norm->gpu_ptr),
+            d_hidden_.as<float>(), nullptr,
+            static_cast<const float*>(lw.ffn_norm->gpu_ptr),
+            nullptr, q8, 1, cfg_.n_embd, cfg_.rms_eps, true, stream);
         rec_ev(P_WO);
 
-        // FFN: Fused RMSNorm->Q8_1 + Repacked Gate+Up+GeGLU -> Direct Q8_1 (eliminates 42 quantize launches!)
-        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
-                                  static_cast<const float*>(lw.ffn_norm->gpu_ptr),
-                                  nullptr, q8, 1, cfg_.n_embd, cfg_.rms_eps, stream);
+        // FFN: Smem-Cached Repacked Gate+Up+GeGLU -> Direct Q8_1
         if (lw.ffn_gate->repacked && lw.ffn_up->repacked &&
             lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K &&
             lw.ffn_down->repacked) {
-            // Write Q8_1 directly into d_q8_x_ (reads q8[0..80) then overwrites q8[0..320) -> wait: alias hazard!)
-            // Use d_q8_x_ + offset (2560/32 = 80 blocks) so input q8 and output q8 NEVER alias!
             auto* q8_ffn = q8 + (cfg_.n_embd >> 5);
-            kernels::matmul_repacked_q4_k_gate_up_geglu_q8_1(
+            kernels::matmul_repacked_q4_k_gate_up_geglu_m1_v3(
                 lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr,
-                q8, nullptr, q8_ffn, 1, cfg_.n_ff, cfg_.n_embd, stream);
+                q8, nullptr, q8_ffn, cfg_.n_ff, cfg_.n_embd, stream);
             rec_ev(P_FFN_GU);
             dispatch_matmul_q8_or_f16(lw.ffn_down, lw.ffn_down->gpu_ptr, q8_ffn, nullptr, nullptr,
                                       d_proj_out_.as<float>(), 1, cfg_.n_embd, cfg_.n_ff, ws, stream);
@@ -890,57 +907,92 @@ void Gemma4Model::run_single_decode_body(PagedKVCache& kv, cudaStream_t stream, 
             dispatch_matmul_f32_small(lw.ffn_down, lw.ffn_down->gpu_ptr, d_ffn_gate_.as<float>(), q8, nullptr,
                                       d_proj_out_.as<float>(), 1, cfg_.n_embd, cfg_.n_ff, ws, stream);
         }
-        kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
-                                       static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
-                                       d_hidden_.as<float>(),
-                                       (d_ple > 0 && lw.ple_inp_gate) ? nullptr :
-                                       (lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr),
-                                       1, cfg_.n_embd, cfg_.rms_eps, stream);
-        rec_ev(P_FFN_DN);
 
-        // PLE residual block: Fused 1-launch (quantize_x -> ple_inp_gate + gelu_tanh + mul(ple_il) -> Q8_1)!
-        if (d_ple > 0 && lw.ple_inp_gate) {
+        const bool has_ple = (d_ple > 0 && lw.ple_inp_gate != nullptr);
+        const bool ple_fast = (has_ple && lw.ple_inp_gate->repacked && lw.ple_inp_gate->meta.dtype == DType::Q4_K &&
+                               lw.ple_proj->repacked && (d_ple % 32) == 0);
+        const float* next_norm_w = (il + 1 < cfg_.n_layers)
+                                       ? static_cast<const float*>(layers_[il + 1].attn_norm->gpu_ptr)
+                                       : static_cast<const float*>(w_output_norm_->gpu_ptr);
+        float* next_out_f32 = (il + 1 < cfg_.n_layers) ? nullptr : d_h_nextn_.as<float>();
+
+        if (ple_fast) {
+            // Fuse post_ffw_norm + residual_add -> d_hidden + direct Q8_1 for ple_inp_gate!
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
+                d_hidden_.as<float>(), nullptr,
+                nullptr, nullptr, q8, 1, cfg_.n_embd, cfg_.rms_eps, false, stream);
+            rec_ev(P_FFN_DN);
+
             const float* ple_il = d_ple_all_.as<float>() + static_cast<size_t>(il) * d_ple;
-            if (lw.ple_inp_gate->repacked && lw.ple_inp_gate->meta.dtype == DType::Q4_K &&
-                lw.ple_proj->repacked && (d_ple % 32) == 0) {
-                kernels::ple_gate_gelu_mul_to_q8_1_m1(lw.ple_inp_gate->gpu_ptr, d_hidden_.as<float>(),
-                                                      ple_il, q8, d_ple, cfg_.n_embd, stream);
-                dispatch_matmul_q8_or_f16(lw.ple_proj, lw.ple_proj->gpu_ptr, q8, nullptr, nullptr,
-                                          d_proj_out_.as<float>(), 1, cfg_.n_embd, d_ple, ws, stream);
-            } else {
-                dispatch_matmul_f32_small(lw.ple_inp_gate, lw.ple_inp_gate->gpu_ptr, d_hidden_.as<float>(), q8, nullptr,
-                                          d_ple_gate_.as<float>(), 1, d_ple, cfg_.n_embd, ws, stream);
-                kernels::gelu_tanh_f32(d_ple_gate_.as<float>(), d_ple_gate_.as<float>(), d_ple, stream);
-                kernels::mul_f32(d_ple_gate_.as<float>(), ple_il, d_ple_gate_.as<float>(), d_ple, stream);
-                dispatch_matmul_f32_small(lw.ple_proj, lw.ple_proj->gpu_ptr, d_ple_gate_.as<float>(), q8, nullptr,
-                                          d_proj_out_.as<float>(), 1, cfg_.n_embd, d_ple, ws, stream);
-            }
+            auto* q8_ple = q8 + (cfg_.n_embd >> 5);
+            kernels::ple_gate_gelu_mul_from_q8_1_m1_v3(lw.ple_inp_gate->gpu_ptr, q8, ple_il,
+                                                       q8_ple, d_ple, cfg_.n_embd, stream);
+            dispatch_matmul_q8_or_f16(lw.ple_proj, lw.ple_proj->gpu_ptr, q8_ple, nullptr, nullptr,
+                                      d_proj_out_.as<float>(), 1, cfg_.n_embd, d_ple, ws, stream);
+            // Fuse ple_post_norm + residual_add * out_scale -> d_hidden + next layer attn_norm (or output_norm) -> q8!
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
+                d_hidden_.as<float>(),
+                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                next_norm_w, next_out_f32, q8, 1, cfg_.n_embd, cfg_.rms_eps, true, stream);
+            next_attn_norm_primed = true;
+            rec_ev(P_PLE_BLK);
+        } else if (has_ple) {
             kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
-                                           static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
-                                           d_hidden_.as<float>(),
-                                           lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                                           static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
+                                           d_hidden_.as<float>(), nullptr,
                                            1, cfg_.n_embd, cfg_.rms_eps, stream);
+            rec_ev(P_FFN_DN);
+
+            const float* ple_il = d_ple_all_.as<float>() + static_cast<size_t>(il) * d_ple;
+            dispatch_matmul_f32_small(lw.ple_inp_gate, lw.ple_inp_gate->gpu_ptr, d_hidden_.as<float>(), q8, nullptr,
+                                      d_ple_gate_.as<float>(), 1, d_ple, cfg_.n_embd, ws, stream);
+            kernels::gelu_tanh_f32(d_ple_gate_.as<float>(), d_ple_gate_.as<float>(), d_ple, stream);
+            kernels::mul_f32(d_ple_gate_.as<float>(), ple_il, d_ple_gate_.as<float>(), d_ple, stream);
+            dispatch_matmul_f32_small(lw.ple_proj, lw.ple_proj->gpu_ptr, d_ple_gate_.as<float>(), q8, nullptr,
+                                      d_proj_out_.as<float>(), 1, cfg_.n_embd, d_ple, ws, stream);
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
+                d_hidden_.as<float>(),
+                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                next_norm_w, next_out_f32, q8, 1, cfg_.n_embd, cfg_.rms_eps, true, stream);
+            next_attn_norm_primed = true;
+            rec_ev(P_PLE_BLK);
+        } else {
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
+                d_hidden_.as<float>(),
+                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                next_norm_w, next_out_f32, q8, 1, cfg_.n_embd, cfg_.rms_eps, true, stream);
+            next_attn_norm_primed = true;
+            rec_ev(P_FFN_DN);
+            rec_ev(P_PLE_BLK);
         }
-        rec_ev(P_PLE_BLK);
     }
 
-    // 4. Fused Final output norm -> h_nextn (F32 for MTP) + Q8_1 (for 262k LM Head!)
-    kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
-                              static_cast<const float*>(w_output_norm_->gpu_ptr),
-                              d_h_nextn_.as<float>(), q8, 1, cfg_.n_embd, cfg_.rms_eps, stream);
+    // 4. Final output norm (already fused into layer 41's final residual add when next_attn_norm_primed!)
+    if (!next_attn_norm_primed) {
+        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+                                  static_cast<const float*>(w_output_norm_->gpu_ptr),
+                                  d_h_nextn_.as<float>(), q8, 1, cfg_.n_embd, cfg_.rms_eps, stream);
+    }
 
-    // 5. RepackedQ6K (lossless default) OR optional --lm-head-q4 LM Head!
-    //    When greedy_argmax is active, fuse Top-1 argmax directly -> ZERO 1 MB logits write/read & ZERO softcap!
+    // 5. RepackedQ6K (lossless default, Pre-Packed Smem Zero-Logits Argmax!) OR optional --lm-head-q4 LM Head!
     if (greedy_argmax && use_lm_head_q4_) {
         kernels::matmul_q4_g32_q8_1_m1_argmax(w_lm_q4_qs_.data(), w_lm_q4_scales_.data(),
                                               q8, d_greedy_ids_.as<int32_t>(),
                                               d_lm_argmax_scratch_.data(),
                                               cfg_.n_vocab, cfg_.n_embd, stream);
     } else if (greedy_argmax && w_output_->repacked && w_output_->meta.dtype == DType::Q6_K) {
-        kernels::matmul_repacked_q6_k_q8_1_m1_argmax(w_output_->gpu_ptr, q8,
-                                                     d_greedy_ids_.as<int32_t>(),
-                                                     d_lm_argmax_scratch_.data(),
-                                                     cfg_.n_vocab, cfg_.n_embd, stream);
+        kernels::matmul_repacked_q6_k_q8_1_m1_argmax_v3(w_output_->gpu_ptr, q8,
+                                                        d_greedy_ids_.as<int32_t>(),
+                                                        d_lm_argmax_scratch_.data(),
+                                                        cfg_.n_vocab, cfg_.n_embd, stream);
     } else if (use_lm_head_q4_) {
         kernels::matmul_q4_g32_q8_1_m1_softcap(w_lm_q4_qs_.data(), w_lm_q4_scales_.data(),
                                                q8, d_logits_.as<float>(),
@@ -996,31 +1048,61 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                       d_tok_ids_.as<int32_t>(), d_hidden_.as<float>(),
                       M, cfg_.n_embd, embd_scale, stream);
 
-    // 2. Per-Layer Embeddings (PLE) for all M tokens
+    // 2. Per-Layer Embeddings (PLE) for all M tokens (BF16 Tensor Core GEMM for M >= 16; exact F32xBF16 GEMV for M < 16!)
     if (d_ple > 0 && w_ple_tok_embd_) {
         const int ple_total = cfg_.n_layers * d_ple;
         const float tok_ple_scale = std::sqrt(static_cast<float>(d_ple)) / std::sqrt(2.0f);
         kernels::dequant_rows_f32(d_ple_raw_.data(), w_ple_tok_embd_->meta.dtype,
                                   d_ple_tok_.as<float>(), M, ple_total, tok_ple_scale, stream);
 
-        kernels::matmul(w_ple_model_proj_->gpu_ptr, w_ple_model_proj_->meta.dtype,
-                        d_hidden_.as<float>(), d_ple_proj_.as<float>(),
-                        M, ple_total, cfg_.n_embd, ws, stream);
+        if (is_batched_decode && M >= 32 && w_ple_model_proj_->meta.dtype == DType::BF16 && cublas_.get() != nullptr) {
+            kernels::matmul_bf16_tc(cublas_.get(), w_ple_model_proj_->gpu_ptr,
+                                    d_hidden_.as<float>(), d_f16_x_scratch_.data(),
+                                    d_ple_proj_.as<float>(), M, ple_total, cfg_.n_embd, stream);
+        } else {
+            kernels::matmul(w_ple_model_proj_->gpu_ptr, w_ple_model_proj_->meta.dtype,
+                            d_hidden_.as<float>(), d_ple_proj_.as<float>(),
+                            M, ple_total, cfg_.n_embd, ws, stream);
+        }
 
         const float proj_eps = cfg_.rms_eps * static_cast<float>(cfg_.n_embd);
-        kernels::rms_norm(d_ple_proj_.as<float>(),
-                          static_cast<const float*>(w_ple_proj_norm_->gpu_ptr),
-                          d_ple_proj_.as<float>(),
-                          M * cfg_.n_layers, d_ple, proj_eps, 1.0f / std::sqrt(2.0f), stream);
-
-        kernels::ple_combine_and_transpose(d_ple_proj_.as<float>(), d_ple_tok_.as<float>(),
-                                           d_ple_all_.as<float>(), M, cfg_.n_layers, d_ple, stream);
+        kernels::ple_norm_combine_transpose(d_ple_proj_.as<float>(),
+                                            static_cast<const float*>(w_ple_proj_norm_->gpu_ptr),
+                                            d_ple_tok_.as<float>(),
+                                            d_ple_all_.as<float>(),
+                                            M, cfg_.n_layers, d_ple, proj_eps, 1.0f / std::sqrt(2.0f), stream);
     }
     rec_ev(P_EMBD_PLE);
 
     const float* rope_freqs_ptr = w_rope_freqs_ ? static_cast<const float*>(w_rope_freqs_->gpu_ptr) : nullptr;
 
-    // 3. All 42 layers in a SINGLE CUDA Graph using RepackedQ4K INT8 TC & RepackedQ6K FP16 TC (M=2..16)!
+    // 3. All 42 layers in a SINGLE CUDA Graph:
+    //    - M = 2..31: Zero-Spill 4-Way Split-K BlockQ8_1 INT8/FP16 TC + Smem8 Fused Gate+Up+GeGLU
+    //    - Batched M = 32..128: Zero-Spill L2-Swizzled BlockQ8_K 123+ TOPS INT8 TC + 121 TFLOP/s FP16-Accum Direct Q6_K TC!
+    const bool use_q8k_high_b = (is_batched_decode && M >= 32);
+    auto* q8k = d_q8k_x_.as<kernels::BlockQ8_K>();
+
+    auto layer_needs_norm_f32 = [&](int l) -> bool {
+        if (l >= cfg_.n_layers) return true; // Final output_norm always writes d_h_nextn_!
+        if (use_q8k_high_b) return true;
+        return (cfg_.kv_source[l] == l && layers_[l].wv && layers_[l].wv->repacked &&
+                layers_[l].wv->meta.dtype == DType::Q6_K);
+    };
+    bool next_attn_norm_primed = false;
+    if (!layers_.empty()) {
+        if (use_q8k_high_b) {
+            kernels::rms_norm(d_hidden_.as<float>(),
+                              static_cast<const float*>(layers_[0].attn_norm->gpu_ptr),
+                              d_norm_.as<float>(), M, cfg_.n_embd, cfg_.rms_eps, 1.0f, stream);
+        } else {
+            kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+                                      static_cast<const float*>(layers_[0].attn_norm->gpu_ptr),
+                                      layer_needs_norm_f32(0) ? d_norm_.as<float>() : nullptr,
+                                      q8, M, cfg_.n_embd, cfg_.rms_eps, stream);
+        }
+        next_attn_norm_primed = true;
+    }
+
     for (int il = 0; il < cfg_.n_layers; ++il) {
         const auto& lw = layers_[il];
         const bool is_swa = cfg_.is_swa[il];
@@ -1031,130 +1113,267 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
         const int q_dim = cfg_.n_heads * hd;
         const int kv_dim = cfg_.n_kv_heads * hd;
 
-        const bool need_norm_f32 = (owns_kv && lw.wv && lw.wv->repacked && lw.wv->meta.dtype == DType::Q6_K);
-        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+        if (!next_attn_norm_primed) {
+            if (use_q8k_high_b) {
+                kernels::rms_norm(d_hidden_.as<float>(),
                                   static_cast<const float*>(lw.attn_norm->gpu_ptr),
-                                  need_norm_f32 ? d_norm_.as<float>() : nullptr,
-                                  q8, M, cfg_.n_embd, cfg_.rms_eps, stream);
+                                  d_norm_.as<float>(), M, cfg_.n_embd, cfg_.rms_eps, 1.0f, stream);
+            } else {
+                kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+                                          static_cast<const float*>(lw.attn_norm->gpu_ptr),
+                                          layer_needs_norm_f32(il) ? d_norm_.as<float>() : nullptr,
+                                          q8, M, cfg_.n_embd, cfg_.rms_eps, stream);
+            }
+        }
+        next_attn_norm_primed = false;
 
-        if (owns_kv && lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K &&
+        if (use_q8k_high_b && lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K) {
+            kernels::quantize_f32_to_q8_k(d_norm_.as<float>(), q8k, M, cfg_.n_embd, stream);
+            if (owns_kv && lw.wk->repacked && lw.wk->meta.dtype == DType::Q4_K) {
+                const bool fuse_v = (lw.wv && lw.wv->repacked && lw.wv->meta.dtype == DType::Q4_K);
+                kernels::matmul_repacked_q4_k_qkv_q8k_v3(
+                    lw.wq->gpu_ptr, q_dim, d_q_.as<float>(),
+                    lw.wk->gpu_ptr, kv_dim, d_k_.as<float>(),
+                    fuse_v ? lw.wv->gpu_ptr : nullptr, fuse_v ? kv_dim : 0, d_v_.as<float>(),
+                    q8k, M, cfg_.n_embd, stream);
+                if (!fuse_v && lw.wv) {
+                    if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q6_K) {
+                        kernels::cast_f32_to_f16(d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                                 static_cast<int64_t>(M) * cfg_.n_embd, stream);
+                        kernels::matmul_repacked_q6_k_tc_v3(lw.wv->gpu_ptr, d_f16_x_scratch_.data(),
+                                                            d_v_.as<float>(), M, kv_dim, cfg_.n_embd, 0.0f, stream);
+                    } else {
+                        dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                                  d_v_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
+                    }
+                }
+                kernels::qkv_norm_rope_append_kv(
+                    d_q_.as<float>(), d_k_.as<float>(), lw.wv ? d_v_.as<float>() : d_k_.as<float>(),
+                    static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                    static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                    d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
+                    kv, il, nullptr, d_batch_kv_slots_.as<int32_t>(),
+                    M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
+            } else if (owns_kv) {
+                kernels::matmul_repacked_q4_k_q8k_v3(lw.wq->gpu_ptr, q8k, d_q_.data(), false, M, q_dim, cfg_.n_embd, stream);
+                dispatch_matmul_q8_or_f16(lw.wk, lw.wk->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                          d_k_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
+                if (lw.wv) {
+                    if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q4_K) {
+                        kernels::matmul_repacked_q4_k_q8k_v3(lw.wv->gpu_ptr, q8k, d_v_.data(), false, M, kv_dim, cfg_.n_embd, stream);
+                    } else if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q6_K) {
+                        kernels::cast_f32_to_f16(d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                                 static_cast<int64_t>(M) * cfg_.n_embd, stream);
+                        kernels::matmul_repacked_q6_k_tc_v3(lw.wv->gpu_ptr, d_f16_x_scratch_.data(),
+                                                            d_v_.as<float>(), M, kv_dim, cfg_.n_embd, 0.0f, stream);
+                    } else {
+                        dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                                  d_v_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
+                    }
+                }
+                kernels::qkv_norm_rope_append_kv(
+                    d_q_.as<float>(), d_k_.as<float>(), lw.wv ? d_v_.as<float>() : d_k_.as<float>(),
+                    static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                    static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                    d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
+                    kv, il, nullptr, d_batch_kv_slots_.as<int32_t>(),
+                    M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
+            } else {
+                kernels::matmul_repacked_q4_k_q8k_v3(lw.wq->gpu_ptr, q8k, d_q_.data(), false, M, q_dim, cfg_.n_embd, stream);
+                kernels::rms_norm_rope_inplace(d_q_.as<float>(),
+                                               static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                                               d_positions_.as<int32_t>(),
+                                               is_swa ? nullptr : rope_freqs_ptr,
+                                               M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
+            }
+        } else if (owns_kv && lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K &&
             lw.wk->repacked && lw.wk->meta.dtype == DType::Q4_K) {
             const bool fuse_v = (lw.wv && lw.wv->repacked && lw.wv->meta.dtype == DType::Q4_K);
-            kernels::matmul_repacked_q4_k_qkv_tc_small_m(
+            kernels::matmul_repacked_q4_k_qkv_tc_v3(
                 lw.wq->gpu_ptr, q_dim, d_q_.as<float>(),
                 lw.wk->gpu_ptr, kv_dim, d_k_.as<float>(),
                 fuse_v ? lw.wv->gpu_ptr : nullptr, fuse_v ? kv_dim : 0, d_v_.as<float>(),
                 q8, M, cfg_.n_embd, stream);
-            kernels::rms_norm_rope_inplace(d_q_.as<float>(),
-                                           static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
-                                           d_positions_.as<int32_t>(),
-                                           is_swa ? nullptr : rope_freqs_ptr,
-                                           M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-            if (!fuse_v) {
-                if (lw.wv) {
+            if (!fuse_v && lw.wv) {
+                if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q6_K) {
+                    kernels::cast_f32_to_f16(d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                             static_cast<int64_t>(M) * cfg_.n_embd, stream);
+                    kernels::matmul_repacked_q6_k_tc_v3(lw.wv->gpu_ptr, d_f16_x_scratch_.data(),
+                                                        d_v_.as<float>(), M, kv_dim, cfg_.n_embd, 0.0f, stream);
+                } else {
                     dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
                                               d_v_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
-                } else {
-                    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_v_.data(), d_k_.data(),
-                                                     static_cast<size_t>(M) * kv_dim * sizeof(float),
-                                                     cudaMemcpyDeviceToDevice, stream));
                 }
             }
-            kernels::rms_norm_rope_inplace(d_k_.as<float>(),
-                                           static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
-                                           d_positions_.as<int32_t>(),
-                                           is_swa ? nullptr : rope_freqs_ptr,
-                                           M, cfg_.n_kv_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-            kernels::rms_norm(d_v_.as<float>(), nullptr,
-                              d_v_.as<float>(), M * cfg_.n_kv_heads, hd, cfg_.rms_eps, 1.0f, stream);
-
-            if (is_batched_decode) {
-                kv.append_kv_batched_gpu(il, d_k_.as<float>(), d_v_.as<float>(),
-                                         d_batch_kv_slots_.as<int32_t>(), M, stream);
-            } else {
-                kv.append_kv_gpu_pos(il, d_k_.as<float>(), d_v_.as<float>(),
-                                     d_kv_base_pos_.as<int32_t>(), M, stream);
-            }
+            kernels::qkv_norm_rope_append_kv(
+                d_q_.as<float>(), d_k_.as<float>(), lw.wv ? d_v_.as<float>() : d_k_.as<float>(),
+                static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
+                kv, il,
+                is_batched_decode ? nullptr : d_kv_base_pos_.as<int32_t>(),
+                is_batched_decode ? d_batch_kv_slots_.as<int32_t>() : nullptr,
+                M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
         } else {
-            dispatch_matmul_q8_or_f16(lw.wq, lw.wq->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
-                                      d_q_.as<float>(), M, q_dim, cfg_.n_embd, ws, stream);
-            kernels::rms_norm_rope_inplace(d_q_.as<float>(),
-                                           static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
-                                           d_positions_.as<int32_t>(),
-                                           is_swa ? nullptr : rope_freqs_ptr,
-                                           M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-
+            if (lw.wq->repacked && lw.wq->meta.dtype == DType::Q4_K) {
+                kernels::matmul_repacked_q4_k_tc_v3(lw.wq->gpu_ptr, q8, d_q_.as<float>(), M, q_dim, cfg_.n_embd, stream);
+            } else {
+                dispatch_matmul_q8_or_f16(lw.wq, lw.wq->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                          d_q_.as<float>(), M, q_dim, cfg_.n_embd, ws, stream);
+            }
             if (owns_kv) {
-                dispatch_matmul_q8_or_f16(lw.wk, lw.wk->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
-                                          d_k_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
-                if (lw.wv) {
-                    dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
-                                              d_v_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
+                if (lw.wk->repacked && lw.wk->meta.dtype == DType::Q4_K) {
+                    kernels::matmul_repacked_q4_k_tc_v3(lw.wk->gpu_ptr, q8, d_k_.as<float>(), M, kv_dim, cfg_.n_embd, stream);
                 } else {
-                    SONIC_CUDA_CHECK(cudaMemcpyAsync(d_v_.data(), d_k_.data(),
-                                                     static_cast<size_t>(M) * kv_dim * sizeof(float),
-                                                     cudaMemcpyDeviceToDevice, stream));
+                    dispatch_matmul_q8_or_f16(lw.wk, lw.wk->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                              d_k_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
                 }
-                kernels::rms_norm_rope_inplace(d_k_.as<float>(),
-                                               static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                if (lw.wv) {
+                    if (lw.wv->repacked && lw.wv->meta.dtype == DType::Q6_K) {
+                        kernels::cast_f32_to_f16(d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                                 static_cast<int64_t>(M) * cfg_.n_embd, stream);
+                        kernels::matmul_repacked_q6_k_tc_v3(lw.wv->gpu_ptr, d_f16_x_scratch_.data(),
+                                                            d_v_.as<float>(), M, kv_dim, cfg_.n_embd, 0.0f, stream);
+                    } else {
+                        dispatch_matmul_q8_or_f16(lw.wv, lw.wv->gpu_ptr, q8, d_norm_.as<float>(), d_f16_x_scratch_.data(),
+                                                  d_v_.as<float>(), M, kv_dim, cfg_.n_embd, ws, stream);
+                    }
+                }
+                kernels::qkv_norm_rope_append_kv(
+                    d_q_.as<float>(), d_k_.as<float>(), lw.wv ? d_v_.as<float>() : d_k_.as<float>(),
+                    static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
+                    static_cast<const float*>(lw.attn_k_norm->gpu_ptr),
+                    d_positions_.as<int32_t>(), is_swa ? nullptr : rope_freqs_ptr,
+                    kv, il,
+                    is_batched_decode ? nullptr : d_kv_base_pos_.as<int32_t>(),
+                    is_batched_decode ? d_batch_kv_slots_.as<int32_t>() : nullptr,
+                    M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
+            } else {
+                kernels::rms_norm_rope_inplace(d_q_.as<float>(),
+                                               static_cast<const float*>(lw.attn_q_norm->gpu_ptr),
                                                d_positions_.as<int32_t>(),
                                                is_swa ? nullptr : rope_freqs_ptr,
-                                               M, cfg_.n_kv_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
-                kernels::rms_norm(d_v_.as<float>(), nullptr,
-                                  d_v_.as<float>(), M * cfg_.n_kv_heads, hd, cfg_.rms_eps, 1.0f, stream);
-
-                if (is_batched_decode) {
-                    kv.append_kv_batched_gpu(il, d_k_.as<float>(), d_v_.as<float>(),
-                                             d_batch_kv_slots_.as<int32_t>(), M, stream);
-                } else {
-                    kv.append_kv_gpu_pos(il, d_k_.as<float>(), d_v_.as<float>(),
-                                         d_kv_base_pos_.as<int32_t>(), M, stream);
-                }
+                                               M, cfg_.n_heads, hd, rdim, cfg_.rms_eps, fbase, stream);
             }
         }
         rec_ev(P_QKV);
 
+        const bool wo_q4 = (lw.wo->repacked && lw.wo->meta.dtype == DType::Q4_K);
+        const bool wo_q6 = (lw.wo->repacked && lw.wo->meta.dtype == DType::Q6_K);
+        const bool wo_f16_direct = wo_q6 || (use_q8k_high_b && wo_q4);
+        bool attn_fused_out = false;
         if (is_batched_decode) {
-            kernels::flash_decoding_batched(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
-                                            d_batch_kv_starts_.as<int32_t>(),
-                                            d_batch_kv_lens_.as<int32_t>(),
-                                            M, cfg_.n_heads, cfg_.attn_scale, stream);
+            attn_fused_out = kernels::flash_decoding_gqa_batched(
+                d_q_.as<float>(), kv, il,
+                (wo_q4 || wo_q6) ? nullptr : d_attn_out_.as<float>(),
+                (wo_q4 && !use_q8k_high_b) ? q8 : nullptr,
+                wo_f16_direct ? d_f16_x_scratch_.data() : nullptr,
+                d_batch_kv_starts_.as<int32_t>(), d_batch_kv_lens_.as<int32_t>(),
+                M, cfg_.n_heads, cfg_.attn_scale, stream);
+            if (!attn_fused_out) {
+                kernels::flash_decoding_batched(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
+                                                d_batch_kv_starts_.as<int32_t>(),
+                                                d_batch_kv_lens_.as<int32_t>(),
+                                                M, cfg_.n_heads, cfg_.attn_scale, stream);
+            }
         } else {
-            kernels::flash_attention_prefill(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
-                                             0, M, cfg_.n_heads, cfg_.attn_scale, stream,
-                                             nullptr, d_kv_base_pos_.as<int32_t>(), d_tree_mask_.as<uint32_t>());
+            attn_fused_out = kernels::flash_attention_verify_gqa(
+                d_q_.as<float>(), kv, il,
+                (wo_q4 || wo_q6) ? nullptr : d_attn_out_.as<float>(),
+                wo_q4 ? q8 : nullptr,
+                wo_q6 ? d_f16_x_scratch_.data() : nullptr,
+                d_kv_base_pos_.as<int32_t>(), d_tree_mask_.as<uint32_t>(),
+                M, cfg_.n_heads, cfg_.attn_scale, stream);
+            if (!attn_fused_out) {
+                kernels::flash_attention_prefill(d_q_.as<float>(), kv, il, d_attn_out_.as<float>(),
+                                                 0, M, cfg_.n_heads, cfg_.attn_scale, stream,
+                                                 nullptr, d_kv_base_pos_.as<int32_t>(), d_tree_mask_.as<uint32_t>());
+            }
         }
         rec_ev(P_ATTN);
 
-        dispatch_matmul_f32_small(lw.wo, lw.wo->gpu_ptr, d_attn_out_.as<float>(), q8, d_f16_x_scratch_.data(),
-                                  d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, ws, stream);
-        kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
-                                       static_cast<const float*>(lw.post_attn_norm->gpu_ptr),
-                                       d_hidden_.as<float>(), nullptr,
-                                       M, cfg_.n_embd, cfg_.rms_eps, stream);
+        if (attn_fused_out && use_q8k_high_b && wo_q4) {
+            kernels::quantize_f16_to_q8_k(d_f16_x_scratch_.data(), q8k, M, q_dim, stream);
+            kernels::matmul_repacked_q4_k_q8k_v3(lw.wo->gpu_ptr, q8k, d_proj_out_.data(), false, M, cfg_.n_embd, q_dim, stream);
+        } else if (attn_fused_out && wo_q4) {
+            kernels::matmul_repacked_q4_k_tc_v3(lw.wo->gpu_ptr, q8, d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, stream);
+        } else if (attn_fused_out && wo_q6) {
+            kernels::matmul_repacked_q6_k_tc_v3(lw.wo->gpu_ptr, d_f16_x_scratch_.data(),
+                                                d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, 0.0f, stream);
+        } else if (wo_q4) {
+            if (use_q8k_high_b) {
+                kernels::quantize_f32_to_q8_k(d_attn_out_.as<float>(), q8k, M, q_dim, stream);
+                kernels::matmul_repacked_q4_k_q8k_v3(lw.wo->gpu_ptr, q8k, d_proj_out_.data(), false, M, cfg_.n_embd, q_dim, stream);
+            } else {
+                kernels::quantize_f32_to_q8_1(d_attn_out_.as<float>(), q8, M, q_dim, stream);
+                kernels::matmul_repacked_q4_k_tc_v3(lw.wo->gpu_ptr, q8, d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, stream);
+            }
+        } else if (wo_q6) {
+            kernels::cast_f32_to_f16(d_attn_out_.as<float>(), d_f16_x_scratch_.data(),
+                                     static_cast<int64_t>(M) * q_dim, stream);
+            kernels::matmul_repacked_q6_k_tc_v3(lw.wo->gpu_ptr, d_f16_x_scratch_.data(),
+                                                d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, 0.0f, stream);
+        } else {
+            dispatch_matmul_f32_small(lw.wo, lw.wo->gpu_ptr, d_attn_out_.as<float>(), q8, d_f16_x_scratch_.data(),
+                                      d_proj_out_.as<float>(), M, cfg_.n_embd, q_dim, ws, stream);
+        }
+
+        // Mega-fused post_attn_norm + residual_add + ffn_norm -> q8 (or d_norm_ for zero-spill Q8_K at B >= 32!)
+        kernels::rms_norm_residual_add_to_q8_1(
+            d_proj_out_.as<float>(),
+            static_cast<const float*>(lw.post_attn_norm->gpu_ptr),
+            d_hidden_.as<float>(), nullptr,
+            static_cast<const float*>(lw.ffn_norm->gpu_ptr),
+            use_q8k_high_b ? d_norm_.as<float>() : nullptr,
+            use_q8k_high_b ? nullptr : q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
         rec_ev(P_WO);
 
-        // FFN: RepackedQ4K INT8 TC Gate+Up+GeGLU -> Direct F16 (for Q6_K down, 640 blocks, -21 launches)
-        // or 640-block 2-way split-K F32 -> Q8_1 (for Q4_K down)!
-        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
-                                  static_cast<const float*>(lw.ffn_norm->gpu_ptr),
-                                  nullptr, q8, M, cfg_.n_embd, cfg_.rms_eps, stream);
-        if (lw.ffn_gate->repacked && lw.ffn_up->repacked &&
+        // FFN: Zero-Spill Fused Gate+Up+GeGLU Q8_K 123+ TOPS INT8 TC (B >= 32) OR Smem8 BlockQ8_1 (M = 2..31)!
+        if (use_q8k_high_b && lw.ffn_gate->repacked && lw.ffn_up->repacked &&
+            lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K &&
+            lw.ffn_down->repacked && (lw.ffn_down->meta.dtype == DType::Q6_K || lw.ffn_down->meta.dtype == DType::Q4_K)) {
+            kernels::quantize_f32_to_q8_k(d_norm_.as<float>(), q8k, M, cfg_.n_embd, stream);
+            kernels::matmul_repacked_q4_k_gate_up_geglu_q8k_v3(
+                lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr,
+                q8k, d_f16_x_scratch_.data(), M, cfg_.n_ff, cfg_.n_embd, stream);
+            rec_ev(P_FFN_GU);
+            if (lw.ffn_down->meta.dtype == DType::Q6_K) {
+                kernels::matmul_repacked_q6_k_tc_v3(
+                    lw.ffn_down->gpu_ptr, d_f16_x_scratch_.data(), d_proj_out_.as<float>(),
+                    M, cfg_.n_embd, cfg_.n_ff, 0.0f, stream);
+            } else {
+                kernels::quantize_f16_to_q8_k(d_f16_x_scratch_.data(), q8k, M, cfg_.n_ff, stream);
+                kernels::matmul_repacked_q4_k_q8k_v3(
+                    lw.ffn_down->gpu_ptr, q8k, d_proj_out_.data(),
+                    false, M, cfg_.n_embd, cfg_.n_ff, stream);
+            }
+        } else if (lw.ffn_gate->repacked && lw.ffn_up->repacked &&
             lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K &&
             lw.ffn_down->repacked && lw.ffn_down->meta.dtype == DType::Q6_K) {
-            kernels::matmul_repacked_q4_k_gate_up_geglu_direct_small_m(
+            kernels::matmul_repacked_q4_k_gate_up_geglu_direct_v3(
                 lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr,
-                q8, d_f16_x_scratch_.data(), nullptr, M, cfg_.n_ff, cfg_.n_embd, stream);
+                q8, nullptr, d_f16_x_scratch_.data(), nullptr, M, cfg_.n_ff, cfg_.n_embd, stream);
             rec_ev(P_FFN_GU);
-            kernels::matmul_repacked_q6_k_f16(
-                lw.ffn_down->gpu_ptr, d_f16_x_scratch_.data(), d_proj_out_.data(), false,
+            kernels::matmul_repacked_q6_k_tc_v3(
+                lw.ffn_down->gpu_ptr, d_f16_x_scratch_.data(), d_proj_out_.as<float>(),
                 M, cfg_.n_embd, cfg_.n_ff, 0.0f, stream);
+        } else if (lw.ffn_gate->repacked && lw.ffn_up->repacked &&
+                   lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K &&
+                   lw.ffn_down->repacked && lw.ffn_down->meta.dtype == DType::Q4_K) {
+            auto* q8_ffn = q8 + static_cast<size_t>(M) * (cfg_.n_embd >> 5);
+            kernels::matmul_repacked_q4_k_gate_up_geglu_direct_v3(
+                lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr,
+                q8, nullptr, nullptr, q8_ffn, M, cfg_.n_ff, cfg_.n_embd, stream);
+            rec_ev(P_FFN_GU);
+            kernels::matmul_repacked_q4_k_tc_v3(
+                lw.ffn_down->gpu_ptr, q8_ffn, d_proj_out_.as<float>(),
+                M, cfg_.n_embd, cfg_.n_ff, stream);
         } else {
             if (lw.ffn_gate->repacked && lw.ffn_up->repacked &&
                 lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K) {
-                kernels::matmul_repacked_q4_k_gate_up_geglu_q8_1(
+                kernels::matmul_repacked_q4_k_gate_up_geglu_direct_v3(
                     lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr,
-                    q8, d_ffn_gate_.as<float>(), nullptr, M, cfg_.n_ff, cfg_.n_embd, stream);
+                    q8, d_ffn_gate_.as<float>(), nullptr, nullptr, M, cfg_.n_ff, cfg_.n_embd, stream);
             } else if (lw.ffn_gate->meta.dtype == DType::Q4_K && lw.ffn_up->meta.dtype == DType::Q4_K) {
                 kernels::matmul_gate_up_geglu_q4_k_q8_1(
                     lw.ffn_gate->gpu_ptr, lw.ffn_up->gpu_ptr,
@@ -1171,16 +1390,54 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
             dispatch_matmul_f32_small(lw.ffn_down, lw.ffn_down->gpu_ptr, d_ffn_gate_.as<float>(), q8, d_f16_x_scratch_.data(),
                                       d_proj_out_.as<float>(), M, cfg_.n_embd, cfg_.n_ff, ws, stream);
         }
-        kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
-                                       static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
-                                       d_hidden_.as<float>(),
-                                       (d_ple > 0 && lw.ple_inp_gate) ? nullptr :
-                                       (lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr),
-                                       M, cfg_.n_embd, cfg_.rms_eps, stream);
-        rec_ev(P_FFN_DN);
 
-        // PLE residual block (keep exact 4-way split-K on ple_inp_gate + bit-exact fused gelu_mul_f32!)
-        if (d_ple > 0 && lw.ple_inp_gate) {
+        const bool has_ple = (d_ple > 0 && lw.ple_inp_gate != nullptr);
+        const bool ple_fast = (has_ple && lw.ple_inp_gate->repacked && lw.ple_inp_gate->meta.dtype == DType::Q4_K &&
+                               lw.ple_proj->repacked && (d_ple % 32) == 0);
+        const float* next_norm_w = (il + 1 < cfg_.n_layers)
+                                       ? static_cast<const float*>(layers_[il + 1].attn_norm->gpu_ptr)
+                                       : static_cast<const float*>(w_output_norm_->gpu_ptr);
+        float* next_out_f32 = (il + 1 < cfg_.n_layers)
+                                  ? (layer_needs_norm_f32(il + 1) ? d_norm_.as<float>() : nullptr)
+                                  : d_h_nextn_.as<float>();
+        kernels::BlockQ8_1* next_q8 = (il + 1 < cfg_.n_layers && !use_q8k_high_b) ? q8 : nullptr;
+
+        if (ple_fast) {
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
+                d_hidden_.as<float>(), nullptr,
+                nullptr, nullptr, q8, M, cfg_.n_embd, cfg_.rms_eps, false, stream);
+            rec_ev(P_FFN_DN);
+
+            const float* ple_il = d_ple_all_.as<float>() + static_cast<size_t>(il) * M * d_ple;
+            if (lw.ple_proj->meta.dtype == DType::Q6_K) {
+                kernels::ple_gate_gelu_mul_small_m_v3(lw.ple_inp_gate->gpu_ptr, q8, ple_il,
+                                                      d_f16_x_scratch_.data(), nullptr, M, d_ple, cfg_.n_embd, stream);
+                kernels::matmul_repacked_q6_k_tc_v3(lw.ple_proj->gpu_ptr, d_f16_x_scratch_.data(),
+                                                    d_proj_out_.as<float>(), M, cfg_.n_embd, d_ple, 0.0f, stream);
+            } else {
+                auto* q8_ple = q8 + static_cast<size_t>(M) * (cfg_.n_embd >> 5);
+                kernels::ple_gate_gelu_mul_small_m_v3(lw.ple_inp_gate->gpu_ptr, q8, ple_il,
+                                                      nullptr, q8_ple, M, d_ple, cfg_.n_embd, stream);
+                kernels::matmul_repacked_q4_k_tc_v3(lw.ple_proj->gpu_ptr, q8_ple,
+                                                    d_proj_out_.as<float>(), M, cfg_.n_embd, d_ple, stream);
+            }
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
+                d_hidden_.as<float>(),
+                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                next_norm_w, next_out_f32, next_q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
+            next_attn_norm_primed = true;
+            rec_ev(P_PLE_BLK);
+        } else if (has_ple) {
+            kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
+                                           static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
+                                           d_hidden_.as<float>(), nullptr,
+                                           M, cfg_.n_embd, cfg_.rms_eps, stream);
+            rec_ev(P_FFN_DN);
+
             const float* ple_il = d_ple_all_.as<float>() + static_cast<size_t>(il) * M * d_ple;
             dispatch_matmul_f32_small(lw.ple_inp_gate, lw.ple_inp_gate->gpu_ptr, d_hidden_.as<float>(), q8, d_f16_x_scratch_.data(),
                                       d_ple_gate_.as<float>(), M, d_ple, cfg_.n_embd, ws, stream);
@@ -1188,29 +1445,48 @@ void Gemma4Model::run_verify_batch_body(PagedKVCache& kv, int M, cudaStream_t st
                                   static_cast<int64_t>(M) * d_ple, stream);
             dispatch_matmul_f32_small(lw.ple_proj, lw.ple_proj->gpu_ptr, d_ple_gate_.as<float>(), q8, d_f16_x_scratch_.data(),
                                       d_proj_out_.as<float>(), M, cfg_.n_embd, d_ple, ws, stream);
-            kernels::rms_norm_residual_add(d_proj_out_.as<float>(),
-                                           static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
-                                           d_hidden_.as<float>(),
-                                           lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
-                                           M, cfg_.n_embd, cfg_.rms_eps, stream);
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.ple_post_norm->gpu_ptr),
+                d_hidden_.as<float>(),
+                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                next_norm_w, next_out_f32, next_q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
+            next_attn_norm_primed = true;
+            rec_ev(P_PLE_BLK);
+        } else {
+            kernels::rms_norm_residual_add_to_q8_1(
+                d_proj_out_.as<float>(),
+                static_cast<const float*>(lw.post_ffw_norm->gpu_ptr),
+                d_hidden_.as<float>(),
+                lw.layer_out_scale ? static_cast<const float*>(lw.layer_out_scale->gpu_ptr) : nullptr,
+                next_norm_w, next_out_f32, next_q8, M, cfg_.n_embd, cfg_.rms_eps, true, stream);
+            next_attn_norm_primed = true;
+            rec_ev(P_FFN_DN);
+            rec_ev(P_PLE_BLK);
         }
-        rec_ev(P_PLE_BLK);
     }
 
-    // 4. Final Norm -> h_nextn + Q8_1
-    kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
-                              static_cast<const float*>(w_output_norm_->gpu_ptr),
-                              d_h_nextn_.as<float>(), q8, M, cfg_.n_embd, cfg_.rms_eps, stream);
+    // 4. Final Norm (already fused into layer 41 when next_attn_norm_primed!)
+    if (!next_attn_norm_primed) {
+        kernels::rms_norm_to_q8_1(d_hidden_.as<float>(),
+                                  static_cast<const float*>(w_output_norm_->gpu_ptr),
+                                  d_h_nextn_.as<float>(), nullptr, M, cfg_.n_embd, cfg_.rms_eps, stream);
+    }
 
-    // 5. Batched RepackedQ6K FP16 TC LM Head:
-    //    When greedy_argmax is active, fuse Top-1 argmax directly -> ZERO 16-33 MB logits write/read & ZERO softcap!
+    // 5. Batched LM Head: 121 TFLOP/s Direct Zero-Spill RepackedQ6K FP16 TC Zero-Logits Argmax (M = 2..128, 1x VRAM read!)
     if (greedy_argmax && w_output_->repacked && w_output_->meta.dtype == DType::Q6_K) {
         kernels::cast_f32_to_f16(d_h_nextn_.as<float>(), d_f16_x_scratch_.data(),
                                  static_cast<int64_t>(M) * cfg_.n_embd, stream);
-        kernels::matmul_repacked_q6_k_f16_argmax(w_output_->gpu_ptr, d_f16_x_scratch_.data(),
-                                                 d_greedy_ids_.as<int32_t>(),
-                                                 d_lm_argmax_scratch_.data(),
-                                                 M, cfg_.n_vocab, cfg_.n_embd, stream);
+        kernels::matmul_repacked_q6_k_f16_argmax_v3(w_output_->gpu_ptr, d_f16_x_scratch_.data(),
+                                                    d_greedy_ids_.as<int32_t>(),
+                                                    d_lm_argmax_scratch_.data(),
+                                                    M, cfg_.n_vocab, cfg_.n_embd, stream);
+    } else if (w_output_->repacked && w_output_->meta.dtype == DType::Q6_K) {
+        kernels::cast_f32_to_f16(d_h_nextn_.as<float>(), d_f16_x_scratch_.data(),
+                                 static_cast<int64_t>(M) * cfg_.n_embd, stream);
+        kernels::matmul_repacked_q6_k_tc_v3(w_output_->gpu_ptr, d_f16_x_scratch_.data(),
+                                            d_logits_.as<float>(), M, cfg_.n_vocab, cfg_.n_embd,
+                                            cfg_.final_logit_softcapping, stream);
     } else {
         dispatch_matmul_q8_or_f16(w_output_, w_output_->gpu_ptr, q8, d_h_nextn_.as<float>(),
                                   d_f16_x_scratch_.data(), d_logits_.as<float>(),
@@ -1418,11 +1694,11 @@ Status Gemma4Model::forward(const ForwardRequest& req,
         return Status::Ok();
     }
 
-    // Fast path 2: Continuous Batched Multi-Sequence Decode (B = 2..32 independent sequences) via CUDA Graph!
-    if (req.is_batched_decode && M >= 2 && M <= 32 && req.tokens &&
+    // Fast path 2: Continuous Batched Multi-Sequence Decode (B = 2..128 independent sequences) via CUDA Graph!
+    if (req.is_batched_decode && M >= 2 && M <= 128 && req.tokens &&
         req.batch_positions && req.batch_kv_starts && req.batch_kv_lens && all_compute_on_vram_) {
         const bool batch_fused_argmax = req.greedy_argmax_only && w_output_->repacked && w_output_->meta.dtype == DType::Q6_K;
-        int32_t h_slots[32];
+        int32_t h_slots[128];
         for (int b = 0; b < M; ++b) {
             h_slots[b] = req.batch_kv_starts[b] + req.batch_positions[b];
         }
@@ -1442,6 +1718,18 @@ Status Gemma4Model::forward(const ForwardRequest& req,
             if (!gs) return gs;
         }
         if (graph_kv_ptr_ != &kv) destroy_cuda_graph();
+        if (profile_e2e) {
+            static bool bprof_done[129]{};
+            if (!bprof_done[M]) {
+                bprof_done[M] = true;
+                run_verify_batch_body(kv, M, stream, true, batch_fused_argmax, true);
+                out.d_logits = batch_fused_argmax ? nullptr : d_logits_.as<float>();
+                out.d_greedy_ids = batch_fused_argmax ? d_greedy_ids_.as<int32_t>() : nullptr;
+                out.d_h_nextn = d_h_nextn_.as<float>();
+                out.n_out = M;
+                return Status::Ok();
+            }
+        }
         cudaGraph_t& g_ref = batch_fused_argmax ? batch_graphs_greedy_[M] : batch_graphs_[M];
         cudaGraphExec_t& ex_ref = batch_fused_argmax ? batch_graph_greedy_execs_[M] : batch_graph_execs_[M];
         if (!ex_ref) {
