@@ -2754,7 +2754,8 @@ impl SonicLinuxApp {
         let kv_dtype_arg = match self.config.engine.kv_quant {
             KvQuantMode::Fp16 => "f16",
             KvQuantMode::Fp8E4m3 => "fp8",
-            KvQuantMode::Q8_0 | KvQuantMode::Q4_0 => "q8",
+            KvQuantMode::Q8_0 => "q8",
+            KvQuantMode::Q4_0 => "q4",
         }
         .to_owned();
         let tier_arg = self.config.engine.gpu_offload.engine_tier_arg().to_owned();
