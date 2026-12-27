@@ -4,59 +4,59 @@ Measured on the reference consumer rig on **2026-12-27** comparing Sonic's from-
 
 ---
 
-## 0. Executive Head-to-Head Summary (Sonic CUDA v2 `cuda-hyperopt` vs `llama-cpp-cuda` `b13723`)
+## 0. Executive Head-to-Head Summary (Sonic CUDA v2 `cuda-hyperopt` Round 2 vs `llama-cpp-cuda` `b13723`)
 
 | Benchmark | `llama-cpp-cuda` (Default) | `llama-cpp-cuda` (PLE-CPU) | **Sonic CUDA (`sm_89` v2)** | Speedup vs `llama-cpp-cuda` | Notes |
 |---|---:|---:|---:|---:|---|
-| **Prefill `pp512`** (`tok/s`) | 5,146.4 | 4,376.4 | **6,249.7** | **1.21x (+21.4%)** vs default (**1.43x** vs PLE-CPU) | Native `sm_89` FP8 E4M3 `cublasLtMatmul` + fused `GeGLU->FP8` + `BQ=512` TC attn (**6.72x** over Sonic v0!) |
-| **Prefill `pp2048`** (`tok/s`) | 5,811.1 | 4,959.2 | **7,299.1** *(peak `pp4096`: **7,589.2**)* | **1.26x (+25.6%)** vs default (**1.47x** vs PLE-CPU) | 43% shared-KV/PLE pruning + `CUDA_R_16F` FP8 outputs fused into `rms_norm_residual_add_f16_in` |
-| **Decode `tg128` (`F16` KV, lossless)** (`tok/s`) | 56.86 | 54.91 | **63.89** *(CLI peak **65.31**)* | **1.12x (+12.4%)** vs default (**1.16x** vs PLE-CPU) | Repacked `SuperTileQ4K/Q6K` Split-K + fused `Q+K(+V)`/`PLE`/`RoPE` + 12 MiB Ada L2 persistence |
-| **Decode `tg256` (`F16` KV, lossless)** (`tok/s`) | 56.99 | 51.58 | **63.64** | **1.12x (+11.7%)** vs default (**1.23x** vs PLE-CPU) | Zero thermal/graph overhead across sustained 256-token decode |
-| **Decode `tg64` (`FP8` vs `q8_0` KV)** (`tok/s`) | 48.59 (`q8_0` KV) | — | **63.11** (`FP8_E4M3` KV) | **1.30x (+29.9%)** | Native `sm_89` `FP8_E4M3` KV cache (`70 MiB` KV!) |
+| **Prefill `pp512`** (`tok/s`) | 5,146.4 | 4,376.4 | **6,461.7** *(sustained `5,785–6,391`)* | **1.26x (+25.6%)** vs default (**1.48x** vs PLE-CPU) | Native `sm_89` FP8 E4M3 `cublasLtMatmul` + fused `GeGLU->FP8` + `BQ=512` TC attn (**6.95x** over Sonic v0!) |
+| **Prefill `pp2048`** (`tok/s`) | 5,811.1 | 4,959.2 | **7,311.4** *(peak `pp4096`: **7,589.2**)* | **1.26x (+25.8%)** vs default (**1.47x** vs PLE-CPU) | 43% shared-KV/PLE pruning + `CUDA_R_16F` FP8 outputs fused into `rms_norm_residual_add_f16_in` |
+| **Decode `tg128` (`F16` KV, lossless)** (`tok/s`) | 56.86 | 54.91 | **67.43** *(`B=1` peak **67.68**, sustained `64.0`)* | **1.19x (+18.6%)** vs default (**1.23x** vs PLE-CPU) | Repacked `SuperTileQ4K/Q6K` Split-K + Zero-Logits Fused Argmax LM Head + `Q+K(+V)`/`PLE`/`RoPE` fusion |
+| **Decode `tg256` (`F16` KV, lossless)** (`tok/s`) | 56.99 | 51.58 | **67.61** | **1.19x (+18.6%)** vs default (**1.31x** vs PLE-CPU) | Zero thermal/graph overhead across sustained 256-token decode |
+| **Decode `tg64` (`FP8` vs `q8_0` KV)** (`tok/s`) | 48.59 (`q8_0` KV) | — | **63.96** (`FP8_E4M3` KV) | **1.32x (+31.6%)** | Native `sm_89` `FP8_E4M3` KV cache (`70 MiB` KV!) |
 | **Decode `tg64` (optional `--lm-head-q4`)** (`tok/s`) | — | — | **62.81–64.27** | — | Optional Group-32 INT4 LM head (`377 MiB` vs `555 MiB` `Q6_K`; clearly labeled non-default mode) |
-| **Context Scaling `tg@2048` / `tg@4096`** (`tok/s`) | 50.05 / 49.97 | — | **59.97 / 56.08** | **1.20x (+19.8%) / 1.12x** | Vectorized `half2` Split-KV FlashDecoding + zero-duplicate 18 shared-KV layers |
-| **Pure MTP `K=4` (`reasoning` / `coding`)** (`tok/s`) | 120.0 / 112.3 | 120.0 / 112.3 | **221.5 / 182.5** *(peak `228.4`)* | **1.85x / 1.63x** | 10.9 MiB L2-pinned FP8 4L assistant + 37.7 MiB Q4_G32 fused Top-2 LM head; **4,908 MiB** VRAM (`-40 MiB` vs v1!) |
-| **Pure MTP `K=8` (`reasoning` / `coding`)** (`tok/s`) | N/A | N/A | **244.3 / 230.5** | **2.04x / 2.05x** vs `llama.cpp` MTP | `5.12` / `4.80 tok/step` verified in ONE `M=9` Repacked TC `verify_graph_` pass |
-| **Pure MTP 16-Node Tree (`--spec-tree`)** (`tok/s`) | N/A | N/A | **263.9 (`reasoning`) / 221.3 (`coding`)** | **2.20x / 1.97x** vs `llama.cpp` MTP | `1+8+7` Spine+Top-2 Sibling tree verified in ONE `M=16` pass (`5.82` / `5.19 tok/step`, **100% `exact=YES`**!) |
-| **Hybrid Suffix+Tree (`--spec-hybrid`)** (`tok/s`) | N/A | N/A | **388.3** (`code-edit`) / **289.8** (`json`) / **484.7** (`long-summ`) | **3.24x–4.04x** vs `llama.cpp` MTP | Lossless O(1) N-gram suffix lookup (`<0.01 ms`) + 16-node MTP-Tree fallback (**100% `exact=YES`** on all 3!) |
-| **Batched Multi-Agent (`B=4 / 8 / 16`)** (`agg tok/s`) | N/A | N/A | **242.6 / 465.5 / 847.0** | **3.77x / 7.23x / 13.16x** vs `B=1` | True independent Paged KV sequences (`60.6 / 58.2 / 52.9 tok/s/seq`, **4/4 `seq0_exact=YES`**!) |
-| **Vision Encode (`gemma4v`, `224x224`)** | 298 ms | 298 ms | **35.3–36.0 ms** *(best `33.6 ms`)* | **8.28x–8.87x faster** | Native BF16 cuBLAS TC ViT (49 tokens × 2560) |
-| **Audio Encode (`gemma4a`, `2.0s 16kHz`)** | 452 ms | 452 ms | **16.1–17.3 ms** *(best `14.9 ms`)* | **26.1x–30.3x faster** | GPU Conv2D subsampling + BF16 TC Conformer (50 tokens × 2560) |
-| **3-Tier NVMe Streaming (`GPU_NVME` / `GPU_RAM_NVME`)** | N/A | N/A | **`tg32 = 61.10 / 60.49 tok/s`** (`0 MiB` RAM) | — | `QD=8`/`QD=16` overlapped `FILE_FLAG_NO_BUFFERING` direct NVMe (`2.80–2.96 GB/s`) |
-| **KV Prefix NVMe Save / Restore** | N/A | N/A | **72.7 ms / 125.4 ms** (`145 MiB` F16) | — | `5.0 ms / 2.8 ms` for `FP8_E4M3` prefix (`2.5 MiB`) |
+| **Context Scaling `tg@2048` / `tg@4096`** (`tok/s`) | 50.05 / 49.97 | — | **63.70 / 61.18** *(sustained `60.9 / 56.6`)* | **1.27x (+27.3%) / 1.22x (+22.4%)** | Vectorized `half2` Split-KV FlashDecoding + Zero-Logits Fused Argmax + 18 shared-KV layers |
+| **Pure MTP `K=4` (`reasoning` / `coding`)** (`tok/s`) | 120.0 / 112.3 | 120.0 / 112.3 | **238.2 / 197.8** *(CLI `229.0 / 191.6`)* | **1.99x / 1.76x** | 10.9 MiB L2-pinned fused-RMSNorm FP8 4L assistant + 37.7 MiB Q4_G32 Top-2 LM head; **4,912 MiB** VRAM |
+| **Pure MTP `K=8` (`reasoning` / `coding`)** (`tok/s`) | N/A | N/A | **267.5 / 246.4** | **2.23x / 2.19x** vs `llama.cpp` MTP | `5.12` / `4.80 tok/step` verified in ONE `M=9` Repacked TC + Zero-Logits Argmax `verify_graph_` pass |
+| **Pure MTP Dynamic `16k10` Tree (`--spec-tree`)** (`tok/s`) | N/A | N/A | **283.9 (`reasoning`) / 237.1 (`coding`, `244.9` FP8-LM)** | **2.37x / 2.11x** vs `llama.cpp` MTP | `1+10+5` confidence-ranked EAGLE-2 tree in ONE `M=16` pass (`6.40` / `5.49 tok/step`, **100% `exact=YES`**!) |
+| **Hybrid Suffix+Tree (`--spec-hybrid`)** (`tok/s`) | N/A | N/A | **433.1** (`code-edit`) / **332.2** (`json`) / **521.5** (`long-summ` peak, `488.4` full) | **3.61x–4.35x** vs `llama.cpp` MTP | Lossless O(1) N-gram suffix lookup (`<0.01 ms`) + `16k10` dynamic MTP-Tree fallback (**100% `exact=YES`**!) |
+| **Batched Multi-Agent (`B=4 / 8 / 16`)** (`agg tok/s`) | N/A | N/A | **269.3 / 531.7 / 930.2** *(sustained `253.6 / 495.0 / 878.8`)* | **3.98x / 7.86x / 13.75x** vs `B=1` | Fused QKV + Zero-Logits Argmax TC (`67.3 / 66.5 / 58.1 tok/s/seq`, **4/4 `seq0_exact=YES`**!) |
+| **Vision Encode (`gemma4v`, `224x224`)** | 298 ms | 298 ms | **34.1–34.8 ms** *(best `33.6 ms`)* | **8.56x–8.87x faster** | Native BF16 cuBLAS TC ViT (49 tokens × 2560) |
+| **Audio Encode (`gemma4a`, `2.0s 16kHz`)** | 452 ms | 452 ms | **15.0–16.3 ms** *(best `14.9 ms`)* | **27.7x–30.3x faster** | GPU Conv2D subsampling + BF16 TC Conformer (50 tokens × 2560) |
+| **3-Tier NVMe Streaming (`GPU_NVME` / `GPU_RAM_NVME`)** | N/A | N/A | **`tg32 = 61.95 / 61.52 tok/s`** (`0 MiB` RAM) | — | `QD=8`/`QD=16` overlapped `FILE_FLAG_NO_BUFFERING` direct NVMe (`2.76–2.96 GB/s`) |
+| **KV Prefix NVMe Save / Restore** | N/A | N/A | **71.9 ms / 111.3 ms** (`145 MiB` F16) | — | `4.8 ms / 3.0 ms` for `FP8_E4M3` prefix (`2.5 MiB`) |
 
-### 0.1 Sonic 3-Tier Memory Architecture Comparison (`sonic-bench`, Gemma 4 E4B `Q4_K`, Iter 15)
+### 0.1 Sonic 3-Tier Memory Architecture Comparison (`sonic-bench`, Gemma 4 E4B `Q4_K`, Iter 19)
 All 4 explicit memory tier policies verified live on the RTX 4060 (8,188 MiB) with `pp128` / `tg32`:
 
 | Tier Mode | `pp128` (tok/s) | `tg32` (tok/s) | Weight VRAM (MiB) | Pinned RAM (MiB) | NVMe Read (MiB) | Placement Policy |
 |---|---:|---:|---:|---:|---:|---|
-| `GPU_ONLY` | 1,026.0 | 10.52 *(WDDM spill on 8 GB)* | 5,101 | 0 | 0.00 | All tensors including 2.2 GiB PLE table in GDDR6 (exceeds 8 GB desktop headroom -> demonstrates need for tiering!) |
-| `GPU_RAM` *(default `AUTO` on 8 GB)* | **2,671.4** | **61.55** | **2,896** | 2,205 | 0.00 | All 42 repacked compute layers in VRAM; PLE table in pinned host RAM (zero-copy async DMA) |
-| `GPU_NVME` | 2,200.1 | **61.10** | **2,896** | **0** | 3.48 | Repacked compute layers in VRAM; PLE rows streamed via `QD=16` overlapped 4 KiB direct NVMe |
-| `GPU_RAM_NVME` | 2,155.1 | **60.49** | **2,896** | **0** | 3.48 | Repacked compute layers in VRAM + dynamic L2 RAM LRU + `QD=16` overlapped 4 KiB direct NVMe |
+| `GPU_ONLY` | 1,037.6 | 10.67 *(WDDM spill on 8 GB)* | 5,101 | 0 | 0.00 | All tensors including 2.2 GiB PLE table in GDDR6 (exceeds 8 GB desktop headroom -> demonstrates need for tiering!) |
+| `GPU_RAM` *(default `AUTO` on 8 GB)* | **2,696.1** | **62.39** | **2,896** | 2,205 | 0.00 | All 42 repacked compute layers in VRAM; PLE table in pinned host RAM (zero-copy async DMA) |
+| `GPU_NVME` | 2,204.8 | **61.95** | **2,896** | **0** | 3.48 | Repacked compute layers in VRAM; PLE rows streamed via `QD=16` overlapped 4 KiB direct NVMe |
+| `GPU_RAM_NVME` | 2,168.6 | **61.52** | **2,896** | **0** | 3.48 | Repacked compute layers in VRAM + dynamic L2 RAM LRU + `QD=16` overlapped 4 KiB direct NVMe |
 
 ### 0.2 Continuous Batched Multi-Agent Throughput (`B = 1, 4, 8, 16`, 64 Steps, `F16` KV)
-Verified end-to-end with independent paged KV sequences, batched `argmax_batch_gpu`, and sequence-0 exact greedy parity check against `B = 1`:
+Verified end-to-end with independent paged KV sequences, fused `Q+K(+V)`, zero-logits argmax LM head, and sequence-0 exact greedy parity check against `B = 1`:
 
-| Batch Size (`B`) | Aggregate Throughput (tok/s) | Per-Sequence Throughput (tok/s/seq) | Scaling vs `B=1` | Seq-0 Exact Match vs `B=1` |
-|---:|---:|---:|---:|---|
-| `B = 1` | 64.38 | 64.38 | 1.00x | **YES** |
-| `B = 4` | **242.55** | 60.64 | **3.77x** (94.2% linear) | **YES** |
-| `B = 8` | **465.54** | 58.19 | **7.23x** (90.4% linear) | **YES** |
-| `B = 16` | **847.03** | 52.94 | **13.16x** (82.2% linear) | **YES** |
+| Batch Size (`B`) | Peak Aggregate (tok/s) | Sustained Full-Run (tok/s) | Peak Per-Seq (tok/s/seq) | Scaling vs `B=1` | Seq-0 Exact Match vs `B=1` |
+|---:|---:|---:|---:|---:|---|
+| `B = 1` | 67.68 | 64.97 | 67.68 | 1.00x | **YES** |
+| `B = 4` | **269.32** | 253.61 | **67.33** | **3.98x** (99.5% linear) | **YES** |
+| `B = 8` | **531.71** | 495.03 | **66.46** | **7.86x** (98.2% linear) | **YES** |
+| `B = 16` | **930.24** | 878.75 | **58.14** | **13.75x** (85.9% linear) | **YES** |
 
 ### 0.3 Speculative Decoding & Lossless Hybrid Throughput Breakdown (RTX 4060, `temp=0`)
 Every speculative mode verified 100% lossless character-for-character against non-speculative greedy decoding:
 
 | Mode | Workload | Throughput (tok/s) | Avg Tok/Step | Acceptance | Exact Greedy Parity |
 |---|---|---:|---:|---:|---|
-| Single-Token CUDA Graph (`tg128`) | Synthetic `d=0` | 63.89 | 1.00 | — | Reference (`6/6` exact vs `llama.cpp`) |
-| Pure MTP Linear (`K=4`) | `reasoning` / `coding` | **221.47 / 182.54** | 4.00 / 3.37 | 75.0% / 59.2% | **EXACT MATCH** (`6/6`) |
-| Pure MTP Linear (`K=8`) | `reasoning` / `coding` | **244.25 / 230.53** | 5.12 / 4.80 | 51.5% / 47.5% | **EXACT MATCH** |
-| Pure MTP 16-Node Tree (`--spec-tree`) | `reasoning` / `coding` | **263.91 / 221.25** | 5.82 / 5.19 | 60.2% / 52.4% | **EXACT MATCH (`YES`)** |
-| Hybrid Suffix+Tree (`--spec-hybrid`) | `code-edit` (C++20 refactor) | **388.25** | 9.42 | — | **EXACT MATCH (`YES`)** |
-| Hybrid Suffix+Tree (`--spec-hybrid`) | `json-schema` (structured) | **289.81** | 6.67 | — | **EXACT MATCH (`YES`)** |
-| Hybrid Suffix+Tree (`--spec-hybrid`) | `long-summ` (summarization) | **484.72** | 11.36 | — | **EXACT MATCH (`YES`)** |
+| Single-Token CUDA Graph (`tg128`) | Synthetic `d=0` | **67.43** *(sustained `64.0`)* | 1.00 | — | Reference (`6/6` exact vs `llama.cpp`) |
+| Pure MTP Linear (`K=4`) | `reasoning` / `coding` | **238.20 / 197.77** | 4.00 / 3.37 | 75.0% / 59.2% | **EXACT MATCH** (`6/6`) |
+| Pure MTP Linear (`K=8`) | `reasoning` / `coding` | **267.48 / 246.43** | 5.12 / 4.80 | 51.5% / 47.5% | **EXACT MATCH** |
+| Pure MTP Dynamic `16k10` Tree (`--spec-tree`) | `reasoning` / `coding` | **283.89 / 237.10** *(`244.93` FP8-LM)* | **6.40 / 5.49** | 54.0% / 44.9% | **EXACT MATCH (`YES`)** |
+| Hybrid Suffix+Tree (`--spec-hybrid`) | `code-edit` (C++20 refactor) | **433.06** | **9.94** | — | **EXACT MATCH (`YES`)** |
+| Hybrid Suffix+Tree (`--spec-hybrid`) | `json-schema` (structured) | **332.20** | **7.69** | — | **EXACT MATCH (`YES`)** |
+| Hybrid Suffix+Tree (`--spec-hybrid`) | `long-summ` (summarization) | **521.47** *(full run `488.40`)* | **11.36** | — | **EXACT MATCH (`YES`)** |
 
 ---
 

@@ -360,6 +360,11 @@ __global__ void kernel_gelu_tanh(const float* x, float* out, int64_t n) {
     if (i < n) out[i] = gelu_tanh_fn(x[i]);
 }
 
+__global__ void kernel_gelu_mul_f32(float* __restrict__ x_inout, const float* __restrict__ mul_src, int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) x_inout[i] = gelu_tanh_fn(x_inout[i]) * __ldg(mul_src + i);
+}
+
 __global__ void kernel_silu(const float* x, float* out, int64_t n) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = silu_fn(x[i]);
@@ -674,6 +679,11 @@ void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaS
 void gelu_tanh_f32(const float* x, float* out, int64_t n, cudaStream_t stream) {
     if (n <= 0) return;
     kernel_gelu_tanh<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x, out, n);
+}
+
+void gelu_mul_f32(float* x_inout, const float* mul_src, int64_t n, cudaStream_t stream) {
+    if (n <= 0) return;
+    kernel_gelu_mul_f32<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(x_inout, mul_src, n);
 }
 
 void silu_f32(const float* x, float* out, int64_t n, cudaStream_t stream) {
