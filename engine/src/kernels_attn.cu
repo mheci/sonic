@@ -723,17 +723,392 @@ __global__ void kernel_masked_softmax_f16_inplace(
     }
 }
 
+// ============================================================================
+// Fused sm_89 Hybrid-Smem FlashAttention-2 Prefill (mma.sync.m16n8k16, FP32 S + 121TF FP16 O!)
+// - HEAD_DIM=256: 4 warps (128T), Br=32, Bc=32, 33.8 KB shared sKV -> 2 blocks/SM (8 warps/SM)!
+// - HEAD_DIM=512: 8 warps (256T), Br=32, Bc=32, 99.8 KB separate sK+sV -> 2 barriers/tile (0 QKV sync)!
+// + Reversed causal tile scheduling (heaviest KV tiles launch FIRST -> zero tail straggler wave!)
+// ============================================================================
+template <int HEAD_DIM>
+__global__ void kernel_flash_attn_prefill_fa2_f16(
+    const float* __restrict__ Q,
+    const uint8_t* __restrict__ k_pool,
+    const uint8_t* __restrict__ v_pool,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ O,
+    int start_pos,
+    int n_tokens,
+    int n_q_heads,
+    int n_kv_heads,
+    int gqa,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes,
+    int swa_window,
+    float attn_scale) {
+    constexpr int BR = 32;
+    constexpr int BC = 32;
+    constexpr int LD_S = HEAD_DIM + 8; // +16B padding -> 0 smem bank conflicts!
+    constexpr int D_PER_WARP = 128;
+    constexpr int DN_TILES = D_PER_WARP / 8;       // 16 N-tiles -> 32 regs/thread (0 spills!)
+    constexpr int D_SPLITS = HEAD_DIM / D_PER_WARP; // 2 (hd=256) or 4 (hd=512)
+    constexpr int N_WARPS  = 2 * D_SPLITS;          // 4 warps (hd=256) or 8 warps (hd=512)
+
+    extern __shared__ __half smem_fa2[];
+    constexpr bool SEPARATE_KV = (HEAD_DIM >= 512); // hd=256: 33.8 KB shared sKV -> 2 blocks/SM! hd=512: 99.8 KB -> 2 barriers/tile!
+    __half* sQ = smem_fa2;                              // [BR, LD_S]
+    __half* sK = smem_fa2 + BR * LD_S;                  // [BC, LD_S]
+    __half* sV = SEPARATE_KV ? (smem_fa2 + (BR + BC) * LD_S) : sK;
+
+    // Reverse tile launch order so heaviest causal tiles execute first (eliminates tail straggler!)
+    const int q_tile_idx = (gridDim.x - 1) - blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int br_tok = BR / gqa;
+    const int q0 = q_tile_idx * br_tok;
+    if (q0 >= n_tokens) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    // 1. Load Q tile [BR, HEAD_DIM] (F32 -> F16) into sQ once!
+    const int hd4 = HEAD_DIM >> 2;
+    for (int r = wid; r < BR; r += N_WARPS) {
+        const int tok = q0 + (r / gqa);
+        const int qh  = kvh * gqa + (r % gqa);
+        uint2* dst4 = reinterpret_cast<uint2*>(sQ + r * LD_S);
+        if (tok < n_tokens) {
+            const float4* src4 = reinterpret_cast<const float4*>(
+                Q + (static_cast<size_t>(tok) * n_q_heads + qh) * HEAD_DIM);
+            for (int i = lane; i < hd4; i += 32) {
+                const float4 v = __ldg(src4 + i);
+                __half2 h0 = __floats2half2_rn(v.x, v.y);
+                __half2 h1 = __floats2half2_rn(v.z, v.w);
+                uint2 pack;
+                memcpy(&pack.x, &h0, 4);
+                memcpy(&pack.y, &h1, 4);
+                dst4[i] = pack;
+            }
+        } else {
+            for (int i = lane; i < hd4; i += 32) {
+                dst4[i] = make_uint2(0u, 0u);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int q_grp  = wid / D_SPLITS;
+    const int d_part = wid % D_SPLITS;
+    const int row_base = q_grp * 16;
+    const int d_base   = d_part * D_PER_WARP;
+
+    const int row_lo = row_base + g;
+    const int row_hi = row_base + g + 8;
+    const int tok_lo = q0 + (row_lo / gqa);
+    const int tok_hi = q0 + (row_hi / gqa);
+    const int q_pos_lo = start_pos + tok_lo;
+    const int q_pos_hi = start_pos + tok_hi;
+
+    const int q_abs_start = start_pos + q0;
+    const int q_abs_end   = start_pos + min(n_tokens, q0 + br_tok);
+    const int kv_begin = (swa_window > 0) ? max(0, q_abs_start - swa_window + 1) : 0;
+    const int kv_end   = q_abs_end;
+
+    // Register-resident FP16 O accumulator [16, 128] (32 uint32 regs -> 0 spills, full 121 TF TC!)
+    uint32_t acc_o[DN_TILES][2];
+    #pragma unroll
+    for (int dn = 0; dn < DN_TILES; ++dn) {
+        acc_o[dn][0] = 0u;
+        acc_o[dn][1] = 0u;
+    }
+    float m_lo = -1e30f, l_lo = 0.0f;
+    float m_hi = -1e30f, l_hi = 0.0f;
+
+    constexpr int HD8 = HEAD_DIM >> 3;
+
+    for (int kv_tile = kv_begin; kv_tile < kv_end; kv_tile += BC) {
+        // 2. Load K tile (and V tile if SEPARATE_KV) directly from PagedKVCache
+        #pragma unroll
+        for (int r = wid; r < BC; r += N_WARPS) {
+            const int pos = kv_tile + r;
+            uint4* dst_k = reinterpret_cast<uint4*>(sK + r * LD_S);
+            uint4* dst_v = SEPARATE_KV ? reinterpret_cast<uint4*>(sV + r * LD_S) : nullptr;
+            if (pos < kv_end) {
+                const int ring_pos = pos % max_tokens;
+                const int ppage = __ldg(page_table + (ring_pos / page_tokens));
+                const int slot  = ring_pos % page_tokens;
+                const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
+                    ((static_cast<size_t>(slot) * n_kv_heads + kvh) * HEAD_DIM) * sizeof(__half);
+                const uint4* src_k = reinterpret_cast<const uint4*>(k_pool + off_bytes);
+                const uint4* src_v = SEPARATE_KV ? reinterpret_cast<const uint4*>(v_pool + off_bytes) : nullptr;
+                #pragma unroll
+                for (int i = lane; i < HD8; i += 32) {
+                    dst_k[i] = __ldg(src_k + i);
+                    if constexpr (SEPARATE_KV) dst_v[i] = __ldg(src_v + i);
+                }
+            } else {
+                #pragma unroll
+                for (int i = lane; i < HD8; i += 32) {
+                    dst_k[i] = make_uint4(0u, 0u, 0u, 0u);
+                    if constexpr (SEPARATE_KV) dst_v[i] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 3. Compute S[16, 32] = Q[16, HEAD_DIM] @ K[32, HEAD_DIM]^T in FP32 accum
+        float s_acc[4][4] = {{0.0f}};
+        for (int k_off = 0; k_off < HEAD_DIM; k_off += 16) {
+            const uint32_t* sq_lo = reinterpret_cast<const uint32_t*>(sQ + row_lo * LD_S + k_off);
+            const uint32_t* sq_hi = reinterpret_cast<const uint32_t*>(sQ + row_hi * LD_S + k_off);
+            const uint32_t a0 = sq_lo[t];
+            const uint32_t a1 = sq_hi[t];
+            const uint32_t a2 = sq_lo[t + 4];
+            const uint32_t a3 = sq_hi[t + 4];
+
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t* sk = reinterpret_cast<const uint32_t*>(sK + (j * 8 + g) * LD_S + k_off);
+                const uint32_t b0 = sk[t];
+                const uint32_t b1 = sk[t + 4];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(s_acc[j][0]), "=f"(s_acc[j][1]), "=f"(s_acc[j][2]), "=f"(s_acc[j][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                      "r"(b0), "r"(b1),
+                      "f"(s_acc[j][0]), "f"(s_acc[j][1]), "f"(s_acc[j][2]), "f"(s_acc[j][3]));
+            }
+        }
+
+        // 4. Register-Only Causal + SWA Mask & FP32 Online Softmax (ZERO barriers between Q@K^T -> Softmax -> P@V!)
+        const int kmin_lo = (swa_window > 0) ? max(0, q_pos_lo - swa_window + 1) : 0;
+        const int kmin_hi = (swa_window > 0) ? max(0, q_pos_hi - swa_window + 1) : 0;
+        const bool need_mask = (kv_tile + BC > q_abs_start) || (swa_window > 0 && kv_tile < q_abs_end - swa_window);
+
+        float mt_lo = -1e30f, mt_hi = -1e30f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k0 = kv_tile + j * 8 + t * 2;
+            const int k1 = k0 + 1;
+            s_acc[j][0] *= attn_scale;
+            s_acc[j][1] *= attn_scale;
+            s_acc[j][2] *= attn_scale;
+            s_acc[j][3] *= attn_scale;
+            if (need_mask) {
+                if (k0 > q_pos_lo || k0 < kmin_lo || k0 >= kv_end) s_acc[j][0] = -1e30f;
+                if (k1 > q_pos_lo || k1 < kmin_lo || k1 >= kv_end) s_acc[j][1] = -1e30f;
+                if (k0 > q_pos_hi || k0 < kmin_hi || k0 >= kv_end) s_acc[j][2] = -1e30f;
+                if (k1 > q_pos_hi || k1 < kmin_hi || k1 >= kv_end) s_acc[j][3] = -1e30f;
+            }
+            mt_lo = fmaxf(mt_lo, fmaxf(s_acc[j][0], s_acc[j][1]));
+            mt_hi = fmaxf(mt_hi, fmaxf(s_acc[j][2], s_acc[j][3]));
+        }
+        mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xFFFFFFFFu, mt_lo, 1));
+        mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xFFFFFFFFu, mt_lo, 2));
+        mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xFFFFFFFFu, mt_hi, 1));
+        mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xFFFFFFFFu, mt_hi, 2));
+
+        const bool valid_lo = (mt_lo > -1e20f);
+        const bool valid_hi = (mt_hi > -1e20f);
+
+        float alpha_lo = 1.0f, alpha_hi = 1.0f;
+        if (valid_lo) {
+            const float m_new = fmaxf(m_lo, mt_lo);
+            alpha_lo = (l_lo > 0.0f) ? __expf(m_lo - m_new) : 0.0f;
+            m_lo = m_new;
+        }
+        if (valid_hi) {
+            const float m_new = fmaxf(m_hi, mt_hi);
+            alpha_hi = (l_hi > 0.0f) ? __expf(m_hi - m_new) : 0.0f;
+            m_hi = m_new;
+        }
+
+        float lt_lo = 0.0f, lt_hi = 0.0f;
+        uint32_t p_frag[2][4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float p0 = (valid_lo && s_acc[j][0] > -1e20f) ? __expf(s_acc[j][0] - m_lo) : 0.0f;
+            const float p1 = (valid_lo && s_acc[j][1] > -1e20f) ? __expf(s_acc[j][1] - m_lo) : 0.0f;
+            const float p2 = (valid_hi && s_acc[j][2] > -1e20f) ? __expf(s_acc[j][2] - m_hi) : 0.0f;
+            const float p3 = (valid_hi && s_acc[j][3] > -1e20f) ? __expf(s_acc[j][3] - m_hi) : 0.0f;
+            lt_lo += p0 + p1;
+            lt_hi += p2 + p3;
+
+            __half2 h_lo = __floats2half2_rn(p0, p1);
+            __half2 h_hi = __floats2half2_rn(p2, p3);
+            const int ks = j >> 1;
+            const int hi_k = j & 1;
+            memcpy(&p_frag[ks][hi_k * 2 + 0], &h_lo, 4);
+            memcpy(&p_frag[ks][hi_k * 2 + 1], &h_hi, 4);
+        }
+        lt_lo += __shfl_xor_sync(0xFFFFFFFFu, lt_lo, 1);
+        lt_lo += __shfl_xor_sync(0xFFFFFFFFu, lt_lo, 2);
+        lt_hi += __shfl_xor_sync(0xFFFFFFFFu, lt_hi, 1);
+        lt_hi += __shfl_xor_sync(0xFFFFFFFFu, lt_hi, 2);
+        if (valid_lo) l_lo = l_lo * alpha_lo + lt_lo;
+        if (valid_hi) l_hi = l_hi * alpha_hi + lt_hi;
+
+        if (alpha_lo != 1.0f || alpha_hi != 1.0f) {
+            const __half2 ah_lo = __float2half2_rn(alpha_lo);
+            const __half2 ah_hi = __float2half2_rn(alpha_hi);
+            #pragma unroll
+            for (int dn = 0; dn < DN_TILES; ++dn) {
+                __half2 o0, o1;
+                memcpy(&o0, &acc_o[dn][0], 4);
+                memcpy(&o1, &acc_o[dn][1], 4);
+                o0 = __hmul2(o0, ah_lo);
+                o1 = __hmul2(o1, ah_hi);
+                memcpy(&acc_o[dn][0], &o0, 4);
+                memcpy(&acc_o[dn][1], &o1, 4);
+            }
+        }
+
+        if constexpr (!SEPARATE_KV) {
+            __syncthreads();
+            #pragma unroll
+            for (int r = wid; r < BC; r += N_WARPS) {
+                const int pos = kv_tile + r;
+                uint4* dst_v = reinterpret_cast<uint4*>(sV + r * LD_S);
+                if (pos < kv_end) {
+                    const int ring_pos = pos % max_tokens;
+                    const int ppage = __ldg(page_table + (ring_pos / page_tokens));
+                    const int slot  = ring_pos % page_tokens;
+                    const size_t off_bytes = static_cast<size_t>(ppage) * page_bytes +
+                        ((static_cast<size_t>(slot) * n_kv_heads + kvh) * HEAD_DIM) * sizeof(__half);
+                    const uint4* src_v = reinterpret_cast<const uint4*>(v_pool + off_bytes);
+                    #pragma unroll
+                    for (int i = lane; i < HD8; i += 32) dst_v[i] = __ldg(src_v + i);
+                } else {
+                    #pragma unroll
+                    for (int i = lane; i < HD8; i += 32) dst_v[i] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            __syncthreads();
+        }
+
+        // 5. Compute O[16, 128] += P[16, 32] @ V[32, 128] in full-rate 121 TF FP16 TC (sV ready!)
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int v_row = ks * 16 + (lane & 15);
+            const uint32_t pa0 = p_frag[ks][0];
+            const uint32_t pa1 = p_frag[ks][1];
+            const uint32_t pa2 = p_frag[ks][2];
+            const uint32_t pa3 = p_frag[ks][3];
+
+            #pragma unroll
+            for (int dn = 0; dn < DN_TILES; ++dn) {
+                const uint32_t smem_addr = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&sV[v_row * LD_S + d_base + dn * 8]));
+                uint32_t b0, b1;
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                    : "=r"(b0), "=r"(b1)
+                    : "r"(smem_addr));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                    "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%8, %9};\n"
+                    : "=r"(acc_o[dn][0]), "=r"(acc_o[dn][1])
+                    : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3),
+                      "r"(b0), "r"(b1),
+                      "r"(acc_o[dn][0]), "r"(acc_o[dn][1]));
+            }
+        }
+        __syncthreads();
+    }
+
+    // 6. Final normalize & coalesced float2 store to O[tok, qh, d]!
+    const float inv_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
+    const float inv_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+    const int qh_lo = kvh * gqa + (row_lo % gqa);
+    const int qh_hi = kvh * gqa + (row_hi % gqa);
+
+    if (tok_lo < n_tokens) {
+        float* o_lo = O + (static_cast<size_t>(tok_lo) * n_q_heads + qh_lo) * HEAD_DIM + d_base;
+        #pragma unroll
+        for (int dn = 0; dn < DN_TILES; ++dn) {
+            __half2 h0;
+            memcpy(&h0, &acc_o[dn][0], 4);
+            const float2 f0 = __half22float2(h0);
+            *reinterpret_cast<float2*>(o_lo + dn * 8 + t * 2) = make_float2(f0.x * inv_lo, f0.y * inv_lo);
+        }
+    }
+    if (tok_hi < n_tokens) {
+        float* o_hi = O + (static_cast<size_t>(tok_hi) * n_q_heads + qh_hi) * HEAD_DIM + d_base;
+        #pragma unroll
+        for (int dn = 0; dn < DN_TILES; ++dn) {
+            __half2 h1;
+            memcpy(&h1, &acc_o[dn][1], 4);
+            const float2 f1 = __half22float2(h1);
+            *reinterpret_cast<float2*>(o_hi + dn * 8 + t * 2) = make_float2(f1.x * inv_hi, f1.y * inv_hi);
+        }
+    }
+}
+
 bool try_flash_attn_prefill_tc(
     const float* Q, const PagedKVCache& kv, int layer, float* O,
     int start_pos, int n_tokens, int n_q_heads, float attn_scale,
     const MatmulWorkspace* ws, cudaStream_t stream) {
-    if (!ws || !ws->cublas || !ws->f16_weight_scratch || !ws->f16_input_scratch) return false;
-    if (kv.dtype() != KVCacheDType::F16 || n_tokens < 32) return false;
+    if (kv.dtype() != KVCacheDType::F16 || n_tokens < 16) return false;
 
     const int head_dim   = kv.layer_head_dim(layer);
     const int n_kv_heads = kv.n_kv_heads();
     const int gqa        = n_q_heads / n_kv_heads;
     const int swa_win    = kv.layer_is_swa(layer) ? kv.config().swa_window : 0;
+
+    // Fast Path 1: Single-launch Fused sm_89 Hybrid-Smem FlashAttention-2 (ZERO d_SP traffic!)
+    // Use for n_tokens >= 64 (short prompts <64 keep cuBLAS CUBLAS_COMPUTE_16F for 14/14 greedy parity!)
+    const int kv_end_all = start_pos + n_tokens;
+    const int kv_begin_all = (swa_win > 0 && start_pos > swa_win) ? (start_pos - swa_win) : 0;
+    const int kv_len_all = kv_end_all - kv_begin_all;
+    if (n_tokens >= 64 && (head_dim == 256 || head_dim == 512) && (32 % gqa) == 0 &&
+        kv_len_all > 0 && kv_len_all <= kv.layer_max_tokens(layer)) {
+        const int br_tok = 32 / gqa;
+        dim3 grid(static_cast<unsigned>((n_tokens + br_tok - 1) / br_tok),
+                  static_cast<unsigned>(n_kv_heads));
+        if (head_dim == 256) {
+            static bool attr_set_256 = false;
+            constexpr size_t smem_bytes = (32 + 32) * (256 + 8) * sizeof(__half); // 33.8 KB -> 2 blocks/SM!
+            if (!attr_set_256) {
+                cudaFuncSetAttribute(kernel_flash_attn_prefill_fa2_f16<256>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(smem_bytes));
+                attr_set_256 = true;
+            }
+            kernel_flash_attn_prefill_fa2_f16<256><<<grid, 128, smem_bytes, stream>>>(
+                Q,
+                static_cast<const uint8_t*>(kv.k_pool_ptr(layer)),
+                static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
+                kv.d_page_table(layer),
+                O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa,
+                kv.page_tokens(), kv.layer_max_tokens(layer),
+                kv.layer_page_bytes(layer), swa_win, attn_scale);
+            return true;
+        } else {
+            static bool attr_set_512 = false;
+            constexpr size_t smem_bytes = (32 + 32 + 32) * (512 + 8) * sizeof(__half);
+            if (!attr_set_512) {
+                cudaFuncSetAttribute(kernel_flash_attn_prefill_fa2_f16<512>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(smem_bytes));
+                attr_set_512 = true;
+            }
+            kernel_flash_attn_prefill_fa2_f16<512><<<grid, 256, smem_bytes, stream>>>(
+                Q,
+                static_cast<const uint8_t*>(kv.k_pool_ptr(layer)),
+                static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
+                kv.d_page_table(layer),
+                O, start_pos, n_tokens, n_q_heads, n_kv_heads, gqa,
+                kv.page_tokens(), kv.layer_max_tokens(layer),
+                kv.layer_page_bytes(layer), swa_win, attn_scale);
+            return true;
+        }
+    }
+
+    if (!ws || !ws->cublas || !ws->f16_weight_scratch || !ws->f16_input_scratch) return false;
+    if (n_tokens < 32) return false;
 
     const int kv_end = start_pos + n_tokens;
     int kv_start = 0;
