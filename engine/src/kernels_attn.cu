@@ -86,7 +86,7 @@ __global__ void kernel_flash_attn_prefill(
     const int kv_end = d_tree_mask ? (base_pos + n_tokens) : (base_pos + tok + 1);
     int kv_start = 0;
     if (swa_window > 0) {
-        const int ref_end = base_pos + tok + 1;
+        const int ref_end = d_tree_mask ? (base_pos + __popc(tree_mask)) : (base_pos + tok + 1);
         if (ref_end > swa_window) kv_start = ref_end - swa_window;
     }
 

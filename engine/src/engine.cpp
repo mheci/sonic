@@ -477,7 +477,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
     while (keep_going && !cancel_.load(std::memory_order_relaxed) &&
            cur_pos + 1 < kv_.config().max_context) {
         const int rem_toks = req.max_tokens - static_cast<int>(out.generated_tokens.size());
-        const bool can_spec = (rem_toks > 1 && cur_pos + 18 < kv_.config().max_context);
+        const bool can_spec = (rem_toks > 1 && cur_pos + 34 < kv_.config().max_context);
 
         // Path A: Lossless O(1) Suffix-Automaton / Prompt-Lookup Draft (0.005 ms CPU, up to K=15 in ONE verify pass!)
         std::vector<int32_t> suffix_drafts;
@@ -496,6 +496,7 @@ Status SonicEngine::generate(const GenerateRequest& req,
             vreq.n_tokens = static_cast<int>(verify_batch.size());
             vreq.start_pos = cur_pos;
             vreq.return_all_logits = true;
+            vreq.greedy_argmax_only = greedy_mode;
             st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
             if (!st) break;
 
@@ -503,13 +504,19 @@ Status SonicEngine::generate(const GenerateRequest& req,
             int32_t bonus_tok = 0;
             std::vector<int32_t> target_preds(verify_batch.size(), 0);
             if (greedy_mode) {
-                int32_t* d_ids = reinterpret_cast<int32_t*>(
-                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
-                kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
-                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
-                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
-                                                 verify_batch.size() * sizeof(int32_t),
-                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                if (fwd.d_greedy_ids) {
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), fwd.d_greedy_ids,
+                                                     verify_batch.size() * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                } else {
+                    int32_t* d_ids = reinterpret_cast<int32_t*>(
+                        static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                    kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
+                                              d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
+                                                     verify_batch.size() * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                }
                 SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
             }
             for (int j = 0; j < static_cast<int>(suffix_drafts.size()); ++j) {
@@ -549,93 +556,227 @@ Status SonicEngine::generate(const GenerateRequest& req,
             continue;
         }
 
-        // Path B: 16-Node Spine+Sibling Tree Speculation (1 root + 8 spine + 7 top-2 siblings in ONE M=16 pass!)
+        // Path B: Confidence-Allocated Dynamic EAGLE-2 Tree Speculation (M=16 roofline sweet-spot + M=24/32 modes!)
+        // Configurable via SONIC_TREE_MODE env var:
+        //   "16" (1+8+7 static), "16k10" (1+10+5 dyn-sib), "16k11" (1+11+4 dyn-sib),
+        //   "16k9d2" (1+9+4 dyn-sib + 2x1 depth-2), "16k8d2" (1+8+5 dyn-sib + 2x1 depth-2),
+        //   "16k9d3" (1+9+3 dyn-sib + 3x1 depth-2), "24" (1+8+7+4x2), "32" (1+10+9+4x3)
         if (use_tree && fwd.d_h_nextn != nullptr && can_spec) {
-            constexpr int K_SPINE = 8;
-            constexpr int N_SIB = 7;
-            constexpr int M_TREE = 1 + K_SPINE + N_SIB; // 16 nodes
+            struct TreeCfg { int k_spine; int n_sib; int b_br; int d_br; bool dyn_sib; };
+            static const TreeCfg tcfg = []() -> TreeCfg {
+                char* v = nullptr;
+                size_t len = 0;
+                std::string m = "16k10";
+#ifdef _WIN32
+                if (_dupenv_s(&v, &len, "SONIC_TREE_MODE") == 0 && v) { m = v; std::free(v); }
+#else
+                if (const char* e = std::getenv("SONIC_TREE_MODE")) m = e;
+#endif
+                if (m == "16")     return {8,  7, 0, 0, false};
+                if (m == "16k10")  return {10, 5, 0, 0, true};
+                if (m == "16k11")  return {11, 4, 0, 0, true};
+                if (m == "16k9d2") return {9,  4, 2, 1, true};
+                if (m == "16k8d2") return {8,  5, 2, 1, true};
+                if (m == "16k9d3") return {9,  3, 3, 1, true};
+                if (m == "24")     return {8,  7, 4, 2, false};
+                if (m == "32")     return {10, 9, 4, 3, false};
+                return {10, 5, 0, 0, true};
+            }();
+            const int K_SPINE = tcfg.k_spine;
+            const int N_SIB   = tcfg.n_sib;
+            const int B_BR    = tcfg.b_br;
+            const int D_BR    = tcfg.d_br;
+
+            static const bool prof_tree = []() {
+                char* v = nullptr;
+                size_t len = 0;
+                bool on = false;
+#ifdef _WIN32
+                if (_dupenv_s(&v, &len, "SONIC_PROFILE") == 0 && v) { on = (v[0] == '1'); std::free(v); }
+#else
+                if (const char* e = std::getenv("SONIC_PROFILE")) on = (e[0] == '1');
+#endif
+                return on;
+            }();
+            const auto tp0 = std::chrono::steady_clock::now();
             std::vector<int32_t> top1, top2;
             std::vector<float> margins;
             Status dst = mtp_.draft_tokens_top2(model_->token_embd_tensor(), next_tok,
                                                 fwd.d_h_nextn, kv_, cur_pos, K_SPINE,
                                                 compute_stream_.get(), top1, top2, margins);
             if (dst && static_cast<int>(top1.size()) == K_SPINE) {
-                int32_t tree_toks[M_TREE];
-                int32_t tree_depths[M_TREE];
-                uint32_t tree_masks[M_TREE];
+                int32_t tree_toks[32]{};
+                int32_t tree_parent[32]{};
+                int32_t tree_depths[32]{};
+                uint32_t tree_masks[32]{};
 
+                // Node 0: root (next_tok)
                 tree_toks[0] = next_tok;
+                tree_parent[0] = -1;
                 tree_depths[0] = 0;
                 tree_masks[0] = 1u;
+                // Nodes 1..K_SPINE: top-1 spine
                 for (int i = 0; i < K_SPINE; ++i) {
                     const int idx = 1 + i;
                     tree_toks[idx] = top1[i];
+                    tree_parent[idx] = i;
                     tree_depths[idx] = idx;
-                    tree_masks[idx] = (1u << (idx + 1)) - 1u;
+                    tree_masks[idx] = tree_masks[i] | (1u << idx);
                 }
-                for (int p = 0; p < N_SIB; ++p) {
-                    const int idx = 1 + K_SPINE + p; // 9..15
+
+                // Select N_SIB depth-1 siblings: either confidence-ranked (lowest margin + early-step bias!) or static 0..N_SIB-1
+                std::vector<int> sib_steps;
+                sib_steps.reserve(static_cast<size_t>(N_SIB));
+                if (tcfg.dyn_sib) {
+                    std::vector<std::pair<float, int>> cand;
+                    cand.reserve(static_cast<size_t>(K_SPINE));
+                    for (int p = 0; p < K_SPINE - 1; ++p) {
+                        // Lower margin = higher chance of top1 rejection; slight +0.25*p bias favors earlier steps
+                        cand.push_back({margins[p] + 0.25f * static_cast<float>(p), p});
+                    }
+                    std::sort(cand.begin(), cand.end());
+                    for (int i = 0; i < N_SIB && i < static_cast<int>(cand.size()); ++i) {
+                        sib_steps.push_back(cand[i].second);
+                    }
+                } else {
+                    for (int p = 0; p < N_SIB && p < K_SPINE; ++p) sib_steps.push_back(p);
+                }
+
+                int actual_m = 1 + K_SPINE;
+                int sib_node_idx[16]{};
+                for (int i = 0; i < static_cast<int>(sib_steps.size()); ++i) {
+                    const int p = sib_steps[i];
+                    const int idx = actual_m++;
+                    sib_node_idx[i] = idx;
                     tree_toks[idx] = top2[p];
+                    tree_parent[idx] = p;
                     tree_depths[idx] = p + 1;
-                    tree_masks[idx] = ((1u << (p + 1)) - 1u) | (1u << idx);
+                    tree_masks[idx] = tree_masks[p] | (1u << idx);
                 }
+
+                // Confidence-guided 2-level sibling expansion via ONE batched B_BR-wide assistant pass!
+                if (B_BR > 0 && D_BR > 0) {
+                    int32_t br_seeds[8]{}, br_steps[8]{}, br_pos[8]{}, br_parent_node[8]{};
+                    int n_sel = 0;
+                    if (tcfg.dyn_sib) {
+                        // sib_steps is ALREADY sorted by lowest-margin-first!
+                        for (int b = 0; b < B_BR && b < static_cast<int>(sib_steps.size()); ++b) {
+                            const int p = sib_steps[b];
+                            br_seeds[n_sel] = top2[p];
+                            br_steps[n_sel] = p;
+                            br_pos[n_sel] = cur_pos + p + 1;
+                            br_parent_node[n_sel] = sib_node_idx[b];
+                            ++n_sel;
+                        }
+                    } else {
+                        std::vector<std::pair<float, int>> cand;
+                        for (int i = 0; i < static_cast<int>(sib_steps.size()); ++i) {
+                            const int p = sib_steps[i];
+                            if (p < K_SPINE - 1) cand.push_back({margins[p] + 0.35f * static_cast<float>(p), i});
+                        }
+                        std::sort(cand.begin(), cand.end());
+                        for (int b = 0; b < B_BR && b < static_cast<int>(cand.size()); ++b) {
+                            const int si = cand[b].second;
+                            const int p = sib_steps[si];
+                            br_seeds[n_sel] = top2[p];
+                            br_steps[n_sel] = p;
+                            br_pos[n_sel] = cur_pos + p + 1;
+                            br_parent_node[n_sel] = sib_node_idx[si];
+                            ++n_sel;
+                        }
+                    }
+                    std::vector<int32_t> br_toks;
+                    if (n_sel == B_BR &&
+                        mtp_.draft_branches_batched(model_->token_embd_tensor(),
+                                                    br_seeds, br_steps, br_pos,
+                                                    B_BR, D_BR, kv_, compute_stream_.get(), br_toks) &&
+                        static_cast<int>(br_toks.size()) == B_BR * D_BR) {
+                        for (int s = 0; s < D_BR; ++s) {
+                            for (int b = 0; b < B_BR; ++b) {
+                                const int idx = actual_m++;
+                                const int par = br_parent_node[b];
+                                tree_toks[idx] = br_toks[static_cast<size_t>(s) * B_BR + b];
+                                tree_parent[idx] = par;
+                                tree_depths[idx] = tree_depths[par] + 1;
+                                tree_masks[idx] = tree_masks[par] | (1u << idx);
+                                br_parent_node[b] = idx;
+                            }
+                        }
+                    }
+                }
+                const auto tp1 = std::chrono::steady_clock::now();
 
                 ForwardRequest vreq;
                 vreq.tokens = tree_toks;
                 vreq.tree_depths = tree_depths;
                 vreq.tree_masks = tree_masks;
-                vreq.n_tokens = M_TREE;
+                vreq.n_tokens = actual_m;
                 vreq.start_pos = cur_pos;
                 vreq.return_all_logits = true;
+                vreq.greedy_argmax_only = true;
                 st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
                 if (!st) break;
+                if (prof_tree) SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+                const auto tp2 = std::chrono::steady_clock::now();
 
-                int32_t target_preds[M_TREE]{};
-                int32_t* d_ids = reinterpret_cast<int32_t*>(
-                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
-                kernels::argmax_batch_gpu(fwd.d_logits, M_TREE, vocab_size,
-                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
-                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds, d_ids,
-                                                 M_TREE * sizeof(int32_t),
-                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                int32_t target_preds[32]{};
+                if (fwd.d_greedy_ids) {
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds, fwd.d_greedy_ids,
+                                                     static_cast<size_t>(actual_m) * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                } else {
+                    int32_t* d_ids = reinterpret_cast<int32_t*>(
+                        static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                    kernels::argmax_batch_gpu(fwd.d_logits, actual_m, vocab_size,
+                                              d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds, d_ids,
+                                                     static_cast<size_t>(actual_m) * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                }
                 SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+                const auto tp3 = std::chrono::steady_clock::now();
+                if (prof_tree) {
+                    std::printf("[TREE M=%d STEP] draft=%.2fms verify=%.2fms argmax=%.2fms | total=%.2fms\n",
+                                actual_m,
+                                std::chrono::duration<double, std::milli>(tp1 - tp0).count(),
+                                std::chrono::duration<double, std::milli>(tp2 - tp1).count(),
+                                std::chrono::duration<double, std::milli>(tp3 - tp2).count(),
+                                std::chrono::duration<double, std::milli>(tp3 - tp0).count());
+                }
 
+                // General lossless greedy tree walk + ascending KV compaction (handles arbitrary depth & branching!)
+                int accepted_nodes[32]{};
                 int n_accepted = 0;
                 int last_node = 0;
-                int32_t bonus_tok = 0;
-                bool hit_sibling = false;
-                int sib_step = 0;
-
-                for (int j = 0; j < K_SPINE; ++j) {
+                int32_t bonus_tok = target_preds[0];
+                while (true) {
                     const int32_t pred = target_preds[last_node];
-                    if (pred == top1[j]) {
-                        ++n_accepted;
-                        last_node = 1 + j;
-                        keep_going = emit_token(pred);
-                        if (!keep_going) break;
-                    } else if (j < N_SIB && pred == top2[j]) {
-                        ++n_accepted;
-                        last_node = 1 + K_SPINE + j;
-                        hit_sibling = true;
-                        sib_step = j;
-                        keep_going = emit_token(pred);
-                        if (keep_going) {
-                            bonus_tok = target_preds[last_node];
+                    int matched_child = -1;
+                    for (int c = last_node + 1; c < actual_m; ++c) {
+                        if (tree_parent[c] == last_node && tree_toks[c] == pred) {
+                            matched_child = c;
+                            break;
                         }
-                        break;
-                    } else {
+                    }
+                    if (matched_child < 0) {
                         bonus_tok = pred;
                         break;
                     }
-                }
-                if (keep_going && !hit_sibling && n_accepted == K_SPINE) {
-                    bonus_tok = target_preds[K_SPINE];
+                    accepted_nodes[n_accepted++] = matched_child;
+                    last_node = matched_child;
+                    keep_going = emit_token(pred);
+                    if (!keep_going) break;
                 }
 
                 mtp_.record_verification(K_SPINE, n_accepted);
 
-                if (hit_sibling) {
-                    kv_.copy_kv_slot(cur_pos + sib_step + 1, cur_pos + last_node, compute_stream_.get());
+                // Ascending KV compaction: since accepted_nodes[i] >= i + 1 strictly, src >= dst always!
+                for (int i = 0; i < n_accepted; ++i) {
+                    const int dst_slot = cur_pos + 1 + i;
+                    const int src_slot = cur_pos + accepted_nodes[i];
+                    if (src_slot != dst_slot) {
+                        kv_.copy_kv_slot(dst_slot, src_slot, compute_stream_.get());
+                    }
                 }
                 cur_pos += (n_accepted + 1);
                 kv_.truncate(cur_pos, compute_stream_.get());
@@ -684,27 +825,34 @@ Status SonicEngine::generate(const GenerateRequest& req,
             verify_batch.push_back(next_tok);
             verify_batch.insert(verify_batch.end(), draft_toks.begin(), draft_toks.end());
 
+            const bool greedy_verify = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
             ForwardRequest vreq;
             vreq.tokens = verify_batch.data();
             vreq.n_tokens = static_cast<int>(verify_batch.size());
             vreq.start_pos = cur_pos;
             vreq.return_all_logits = true;
+            vreq.greedy_argmax_only = greedy_verify;
             st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
             if (!st) break;
 
-            // Step C: Verify each draft token against target logits (single batched GPU argmax when greedy!)
+            // Step C: Verify each draft token against target logits (fused zero-logits argmax when greedy!)
             int n_accepted = 0;
             int32_t bonus_tok = 0;
-            const bool greedy_verify = (req.sampling.temperature <= 1e-5f && req.sampling.repeat_penalty <= 1.0f);
             std::vector<int32_t> target_preds(verify_batch.size(), 0);
             if (greedy_verify) {
-                int32_t* d_ids = reinterpret_cast<int32_t*>(
-                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
-                kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
-                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
-                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
-                                                 verify_batch.size() * sizeof(int32_t),
-                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                if (fwd.d_greedy_ids) {
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), fwd.d_greedy_ids,
+                                                     verify_batch.size() * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                } else {
+                    int32_t* d_ids = reinterpret_cast<int32_t*>(
+                        static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                    kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(verify_batch.size()), vocab_size,
+                                              d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
+                                                     verify_batch.size() * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                }
                 SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
             }
             for (int j = 0; j < static_cast<int>(draft_toks.size()); ++j) {
@@ -754,13 +902,20 @@ Status SonicEngine::generate(const GenerateRequest& req,
             dreq.tokens = &next_tok;
             dreq.n_tokens = 1;
             dreq.start_pos = cur_pos;
+            dreq.greedy_argmax_only = greedy_mode;
             st = model_->forward(dreq, kv_, compute_stream_.get(), fwd);
             if (!st) { active_seqs_.store(0); return st; }
             cur_pos += 1;
 
-            next_tok = kernels::sample_token_gpu(
-                fwd.d_logits, vocab_size, req.sampling, recent,
-                d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+            if (fwd.d_greedy_ids) {
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(&next_tok, fwd.d_greedy_ids, sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+            } else {
+                next_tok = kernels::sample_token_gpu(
+                    fwd.d_logits, vocab_size, req.sampling, recent,
+                    d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+            }
             keep_going = emit_token(next_tok);
         }
     }
@@ -922,6 +1077,7 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
             wreq.tokens = &cur_tok;
             wreq.n_tokens = 1;
             wreq.start_pos = base_kv_len;
+            wreq.greedy_argmax_only = true;
             ForwardResult wfwd{};
             model_->forward(wreq, kv_, compute_stream_.get(), wfwd);
             SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
@@ -949,19 +1105,26 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
                 vreq.n_tokens = static_cast<int>(batch.size());
                 vreq.start_pos = cur_pos;
                 vreq.return_all_logits = true;
+                vreq.greedy_argmax_only = true;
                 Status st = model_->forward(vreq, kv_, compute_stream_.get(), fwd);
                 if (!st) return st;
 
                 int n_acc = 0;
                 int32_t bonus = 0;
                 std::vector<int32_t> target_preds(batch.size(), 0);
-                int32_t* d_ids = reinterpret_cast<int32_t*>(
-                    static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
-                kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(batch.size()), vocab,
-                                          d_ids, d_sample_scratch_.data(), compute_stream_.get());
-                SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
-                                                 batch.size() * sizeof(int32_t),
-                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                if (fwd.d_greedy_ids) {
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), fwd.d_greedy_ids,
+                                                     batch.size() * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                } else {
+                    int32_t* d_ids = reinterpret_cast<int32_t*>(
+                        static_cast<uint8_t*>(d_sample_scratch_.data()) + 4096);
+                    kernels::argmax_batch_gpu(fwd.d_logits, static_cast<int>(batch.size()), vocab,
+                                              d_ids, d_sample_scratch_.data(), compute_stream_.get());
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), d_ids,
+                                                     batch.size() * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                }
                 SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
                 for (int j = 0; j < static_cast<int>(drafts.size()); ++j) {
                     if (target_preds[j] == drafts[j]) {
@@ -987,12 +1150,19 @@ Status SonicEngine::benchmark_tokens(int n_prompt,
                 req.tokens = &cur_tok;
                 req.n_tokens = 1;
                 req.start_pos = cur_pos;
+                req.greedy_argmax_only = true;
                 Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
                 if (!st) return st;
                 cur_pos += 1;
-                cur_tok = kernels::sample_token_gpu(
-                    fwd.d_logits, vocab, greedy, {},
-                    d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                if (fwd.d_greedy_ids) {
+                    SONIC_CUDA_CHECK(cudaMemcpyAsync(&cur_tok, fwd.d_greedy_ids, sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, compute_stream_.get()));
+                    SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+                } else {
+                    cur_tok = kernels::sample_token_gpu(
+                        fwd.d_logits, vocab, greedy, {},
+                        d_sample_scratch_.data(), d_sample_scratch_.size(), compute_stream_.get());
+                }
                 ++produced;
             }
         }
@@ -1079,12 +1249,19 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
             req.tokens = &tok;
             req.n_tokens = 1;
             req.start_pos = pre_len + s;
+            req.greedy_argmax_only = true;
             ForwardResult fwd{};
             Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
             if (!st) return st;
-            tok = kernels::sample_token_gpu(fwd.d_logits, vocab, greedy, {},
-                                            d_sample_scratch_.data(), d_sample_scratch_.size(),
-                                            compute_stream_.get());
+            if (fwd.d_greedy_ids) {
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(&tok, fwd.d_greedy_ids, sizeof(int32_t),
+                                                 cudaMemcpyDeviceToHost, compute_stream_.get()));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
+            } else {
+                tok = kernels::sample_token_gpu(fwd.d_logits, vocab, greedy, {},
+                                                d_sample_scratch_.data(), d_sample_scratch_.size(),
+                                                compute_stream_.get());
+            }
         }
         SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
         const auto t1 = std::chrono::steady_clock::now();
@@ -1117,6 +1294,7 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
         req.n_tokens = batch_size;
         req.start_pos = 0;
         req.return_all_logits = true;
+        req.greedy_argmax_only = true;
         req.is_batched_decode = true;
         req.batch_positions = pos;
         req.batch_kv_starts = kv_starts;
@@ -1124,11 +1302,17 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
         ForwardResult fwd{};
         Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
         if (!st) { active_seqs_.store(0); return st; }
-        kernels::argmax_batch_gpu(fwd.d_logits, batch_size, vocab,
-                                  d_ids, d_sample_scratch_.data(), compute_stream_.get());
-        SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, d_ids,
-                                         static_cast<size_t>(batch_size) * sizeof(int32_t),
-                                         cudaMemcpyDeviceToHost, compute_stream_.get()));
+        if (fwd.d_greedy_ids) {
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, fwd.d_greedy_ids,
+                                             static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                             cudaMemcpyDeviceToHost, compute_stream_.get()));
+        } else {
+            kernels::argmax_batch_gpu(fwd.d_logits, batch_size, vocab,
+                                      d_ids, d_sample_scratch_.data(), compute_stream_.get());
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, d_ids,
+                                             static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                             cudaMemcpyDeviceToHost, compute_stream_.get()));
+        }
         SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
     }
     got_seq0.push_back(toks[0]);
@@ -1145,6 +1329,7 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
         req.n_tokens = batch_size;
         req.start_pos = 0;
         req.return_all_logits = true;
+        req.greedy_argmax_only = true;
         req.is_batched_decode = true;
         req.batch_positions = pos;
         req.batch_kv_starts = kv_starts;
@@ -1153,11 +1338,17 @@ Status SonicEngine::benchmark_batched_decode(int batch_size,
         Status st = model_->forward(req, kv_, compute_stream_.get(), fwd);
         if (!st) { active_seqs_.store(0); return st; }
 
-        kernels::argmax_batch_gpu(fwd.d_logits, batch_size, vocab,
-                                  d_ids, d_sample_scratch_.data(), compute_stream_.get());
-        SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, d_ids,
-                                         static_cast<size_t>(batch_size) * sizeof(int32_t),
-                                         cudaMemcpyDeviceToHost, compute_stream_.get()));
+        if (fwd.d_greedy_ids) {
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, fwd.d_greedy_ids,
+                                             static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                             cudaMemcpyDeviceToHost, compute_stream_.get()));
+        } else {
+            kernels::argmax_batch_gpu(fwd.d_logits, batch_size, vocab,
+                                      d_ids, d_sample_scratch_.data(), compute_stream_.get());
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(toks, d_ids,
+                                             static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                             cudaMemcpyDeviceToHost, compute_stream_.get()));
+        }
         SONIC_CUDA_CHECK(cudaStreamSynchronize(compute_stream_.get()));
         if (static_cast<int>(got_seq0.size()) < steps) got_seq0.push_back(toks[0]);
     }

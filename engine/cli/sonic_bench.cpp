@@ -213,7 +213,9 @@ int main(int argc, char** argv) {
         d_q8k.zero();
         sonic::CudaBuffer d_lt_ws(32ULL * 1024 * 1024);
 
-        for (int M : {1, 5, 8, 16, 512}) {
+        sonic::CudaBuffer d_argmax_ids(32 * sizeof(int32_t));
+        sonic::CudaBuffer d_argmax_sc(64ULL * 1024);
+        for (int M : {1, 5, 8, 16, 24, 32, 512}) {
             if (M == 512) {
                 report_gemm("RepackedQ4K Q8_K TC ffn_gate", M, 10240, 2560, d_rep_q4k.size(), [&]() {
                     sonic::kernels::matmul_repacked_q4_k_q8_k(d_rep_q4k.data(), d_q8k.as<sonic::kernels::BlockQ8_K>(), d_fy.data(), true, M, 10240, 2560, stream.get());
@@ -237,7 +239,7 @@ int main(int argc, char** argv) {
                     sonic::kernels::matmul_repacked_q4_k_q8_1(d_rep_q4k.data(), ws.q8_1_scratch, d_y.data(), false, M, 10240, 2560, stream.get());
                 });
             }
-            if (M <= 16) {
+            if (M <= 32) {
                 report_gemm("RepackedQ4K Gate+Up+GeGLU", M, 10240, 2560, d_rep_q4k.size() * 2, [&]() {
                     sonic::kernels::matmul_repacked_q4_k_gate_up_geglu_q8_1(d_rep_q4k.data(), d_rep_q4k_b.data(), ws.q8_1_scratch, d_y.as<float>(), nullptr, M, 10240, 2560, stream.get());
                 });
@@ -246,16 +248,24 @@ int main(int argc, char** argv) {
                 report_gemm("RepackedQ6K DP4A ffn_down", 1, 2560, 10240, d_rep_q6k_down.size(), [&]() {
                     sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6k_down.data(), ws.q8_1_scratch, d_y.as<float>(), 2560, 10240, 0.0f, stream.get());
                 });
-                report_gemm("RepackedQ6K DP4A LM Head 262k", 1, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                report_gemm("RepackedQ6K LM Head + argmax", 1, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
                     sonic::kernels::matmul_repacked_q6_k_q8_1_m1(d_rep_q6k_lm.data(), ws.q8_1_scratch, d_y.as<float>(), 262144, 2560, 30.0f, stream.get());
+                    sonic::kernels::argmax_batch_gpu(d_y.as<float>(), 1, 262144, d_argmax_ids.as<int32_t>(), d_argmax_sc.data(), stream.get());
+                });
+                report_gemm("RepackedQ6K FUSED ZeroLogit Argmax", 1, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                    sonic::kernels::matmul_repacked_q6_k_q8_1_m1_argmax(d_rep_q6k_lm.data(), ws.q8_1_scratch, d_argmax_ids.as<int32_t>(), d_argmax_sc.data(), 262144, 2560, stream.get());
                 });
             } else {
                 report_gemm("RepackedQ6K TC ffn_down", M, 2560, 10240, d_rep_q6k_down.size(), [&]() {
                     sonic::kernels::matmul_repacked_q6_k_f16(d_rep_q6k_down.data(), d_fx.data(), d_y.data(), false, M, 2560, 10240, 0.0f, stream.get());
                 });
-                if (M <= 16) {
-                    report_gemm("RepackedQ6K TC LM Head 262k", M, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                if (M <= 32) {
+                    report_gemm("RepackedQ6K LM Head + argmax", M, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
                         sonic::kernels::matmul_repacked_q6_k_f16(d_rep_q6k_lm.data(), d_fx.data(), d_y.data(), false, M, 262144, 2560, 30.0f, stream.get());
+                        sonic::kernels::argmax_batch_gpu(d_y.as<float>(), M, 262144, d_argmax_ids.as<int32_t>(), d_argmax_sc.data(), stream.get());
+                    });
+                    report_gemm("RepackedQ6K FUSED ZeroLogit Argmax", M, 262144, 2560, d_rep_q6k_lm.size(), [&]() {
+                        sonic::kernels::matmul_repacked_q6_k_f16_argmax(d_rep_q6k_lm.data(), d_fx.data(), d_argmax_ids.as<int32_t>(), d_argmax_sc.data(), M, 262144, 2560, stream.get());
                     });
                 }
             }

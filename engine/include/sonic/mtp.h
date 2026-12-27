@@ -48,6 +48,19 @@ public:
                              std::vector<int32_t>& out_top2,
                              std::vector<float>& out_margins);
 
+    // Batched B-wide (B <= 8) multi-step continuation off saved spine hidden states for 2-level EAGLE-2 trees!
+    // Reads the L2-pinned 10.9 MiB FP8 layers + 37.7 MiB Q4_G32 LM head ONCE per step for ALL B branches!
+    // out_tokens has layout [step * B + b] for step in [0..n_steps-1], b in [0..B-1].
+    Status draft_branches_batched(const ManagedTensor* target_tok_embd,
+                                  const int32_t* branch_seed_toks,
+                                  const int32_t* branch_spine_steps,
+                                  const int32_t* branch_positions,
+                                  int B,
+                                  int n_steps,
+                                  const PagedKVCache& target_kv,
+                                  cudaStream_t stream,
+                                  std::vector<int32_t>& out_tokens);
+
     // Telemetry
     void record_verification(int n_drafted, int n_accepted);
     void reset_stats();
@@ -133,9 +146,9 @@ private:
     CudaBuffer d_tok_id_;
     CudaBuffer d_pos_;
     CudaBuffer d_kv_pos_;
-    CudaBuffer d_draft_out_;  // [16] top-1 int32_t on GPU
-    CudaBuffer d_top2_out_;   // [16] top-2 int32_t on GPU
-    CudaBuffer d_margin_out_; // [16] top1-top2 margin float on GPU
+    CudaBuffer d_draft_pack_; // [48 * 4 B]: [0..15] top1, [16..31] top2, [32..47] margins (1 pinned D2H copy!)
+    int32_t* h_draft_pinned_ = nullptr; // Pinned host staging [48 * 4 B] for zero-bounce-buffer D2H!
+    cudaStream_t l2_pinned_stream_ = nullptr;
     CudaBuffer d_x_target_;   // [2560]
     CudaBuffer d_h_state_;    // [2560]
     CudaBuffer d_xh_;         // [5120]
@@ -148,16 +161,40 @@ private:
     CudaBuffer d_ffn_up_;     // [2048]
     CudaBuffer d_logits_;     // [262144] (only allocated if Q4 fused LM head unused)
     CudaBuffer d_split_kv_;   // [n_heads * 8 * (max_hd + 2)]
-    CudaBuffer d_argmax_scratch_; // 8 KB (holds 256 Top2Pair = 4 KB)
+    CudaBuffer d_argmax_scratch_; // 32 KB (holds up to 8 x 240 (val, idx) pairs for batched LM head)
+
+    // Saved spine hidden states + batched B-wide (B <= 8) branch expansion scratch (~500 KB)
+    CudaBuffer d_h_spine_;      // [16, d_backbone] saved post_proj states from spine steps
+    CudaBuffer d_br_tok_ids_;   // [8]
+    CudaBuffer d_br_pos_;       // [8]
+    CudaBuffer d_br_out_;       // [32] (up to 4 steps x 8 branches)
+    CudaBuffer d_br_x_target_;  // [8, d_backbone]
+    CudaBuffer d_br_h_state_;   // [8, d_backbone]
+    CudaBuffer d_br_xh_;        // [8, 2 * d_backbone]
+    CudaBuffer d_br_hidden_;    // [8, d_assist]
+    CudaBuffer d_br_norm_;      // [8, d_assist]
+    CudaBuffer d_br_q_;         // [8, max_q_dim]
+    CudaBuffer d_br_attn_out_;  // [8, max_q_dim]
+    CudaBuffer d_br_proj_;      // [8, d_assist]
+    CudaBuffer d_br_ffn_gate_;  // [8, n_ff]
 
     void destroy_draft_graph();
     void run_draft_steps_body(const ManagedTensor* target_tok_embd,
                               const PagedKVCache& target_kv,
                               int n_draft,
                               cudaStream_t stream);
+    void run_branch_steps_body(const ManagedTensor* target_tok_embd,
+                               const PagedKVCache& target_kv,
+                               int B,
+                               int n_steps,
+                               cudaStream_t stream);
 
     cudaGraph_t draft_graph_ = nullptr;
     cudaGraphExec_t draft_graph_exec_ = nullptr;
+    cudaGraph_t branch_graph_ = nullptr;
+    cudaGraphExec_t branch_graph_exec_ = nullptr;
+    int graph_br_b_ = 0;
+    int graph_br_steps_ = 0;
     const PagedKVCache* graph_kv_ptr_ = nullptr;
     const void* graph_target_embd_ptr_ = nullptr;
     int graph_n_draft_ = 0;
