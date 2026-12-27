@@ -36,6 +36,18 @@ public:
                         cudaStream_t stream,
                         std::vector<int32_t>& out_draft_tokens);
 
+    // Same single-graph draft pass, ALSO returning top-2 sibling token IDs & logit margins for Tree Speculation!
+    Status draft_tokens_top2(const ManagedTensor* target_tok_embd,
+                             int32_t seed_token,
+                             const float* d_h_nextn_target,
+                             const PagedKVCache& target_kv,
+                             int start_pos,
+                             int n_draft,
+                             cudaStream_t stream,
+                             std::vector<int32_t>& out_top1,
+                             std::vector<int32_t>& out_top2,
+                             std::vector<float>& out_margins);
+
     // Telemetry
     void record_verification(int n_drafted, int n_accepted);
     void reset_stats();
@@ -45,6 +57,11 @@ public:
     uint64_t total_accepted() const { return total_accepted_; }
 
 private:
+    struct Fp8Slice {
+        void*  data = nullptr;   // Points into contiguous L2-pinned w_fp8_pool_!
+        float* scales = nullptr; // Points into contiguous w_fp8_scales_pool_!
+    };
+
     struct LayerWeights {
         CudaBuffer attn_norm;
         CudaBuffer wq;
@@ -63,6 +80,12 @@ private:
         DType gate_dt = DType::BF16;
         DType up_dt = DType::BF16;
         DType down_dt = DType::BF16;
+
+        Fp8Slice wq_fp8;
+        Fp8Slice wo_fp8;
+        Fp8Slice gate_fp8;
+        Fp8Slice up_fp8;
+        Fp8Slice down_fp8;
     };
 
     bool loaded_ = false;
@@ -83,8 +106,18 @@ private:
     int target_swa_kv_layer_ = 22;
     int target_global_kv_layer_ = 23;
 
+    // Contiguous ~11 MiB FP8 pool for ALL 4 assistant layers + pre/post projections (pinned in Ada 24 MB L2!)
+    CudaBuffer w_fp8_pool_;
+    CudaBuffer w_fp8_scales_pool_;
+    bool use_fp8_layers_ = false;
+    Fp8Slice w_pre_proj_fp8_;
+    Fp8Slice w_post_proj_fp8_;
+
     CudaBuffer w_tok_embd_;
     DType w_tok_embd_dt_ = DType::BF16;
+    CudaBuffer w_tok_q4_qs_;
+    CudaBuffer w_tok_q4_scales_;
+    bool use_q4_lm_head_ = false;
     CudaBuffer w_tok_embd_fp8_;
     CudaBuffer w_tok_embd_fp8_scales_;
     bool use_fp8_lm_head_ = false;
@@ -100,7 +133,9 @@ private:
     CudaBuffer d_tok_id_;
     CudaBuffer d_pos_;
     CudaBuffer d_kv_pos_;
-    CudaBuffer d_draft_out_;  // [max_draft] int32_t on GPU
+    CudaBuffer d_draft_out_;  // [16] top-1 int32_t on GPU
+    CudaBuffer d_top2_out_;   // [16] top-2 int32_t on GPU
+    CudaBuffer d_margin_out_; // [16] top1-top2 margin float on GPU
     CudaBuffer d_x_target_;   // [2560]
     CudaBuffer d_h_state_;    // [2560]
     CudaBuffer d_xh_;         // [5120]
@@ -111,9 +146,9 @@ private:
     CudaBuffer d_proj_;       // [256]
     CudaBuffer d_ffn_gate_;   // [2048]
     CudaBuffer d_ffn_up_;     // [2048]
-    CudaBuffer d_logits_;     // [262144]
+    CudaBuffer d_logits_;     // [262144] (only allocated if Q4 fused LM head unused)
     CudaBuffer d_split_kv_;   // [n_heads * 8 * (max_hd + 2)]
-    CudaBuffer d_argmax_scratch_;
+    CudaBuffer d_argmax_scratch_; // 8 KB (holds 256 Top2Pair = 4 KB)
 
     void destroy_draft_graph();
     void run_draft_steps_body(const ManagedTensor* target_tok_embd,

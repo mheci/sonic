@@ -66,6 +66,7 @@ __global__ void kernel_flash_attn_prefill(
     float* __restrict__ O,
     int start_pos,
     const int32_t* __restrict__ d_start_pos,
+    const uint32_t* __restrict__ d_tree_mask,
     int n_tokens,
     int n_q_heads,
     int n_kv_heads,
@@ -81,11 +82,12 @@ __global__ void kernel_flash_attn_prefill(
 
     const int kv_head = qh / (n_q_heads / n_kv_heads);
     const int base_pos = d_start_pos ? *d_start_pos : start_pos;
-    const int q_pos = base_pos + tok;
-    const int kv_end = q_pos + 1;
+    const uint32_t tree_mask = d_tree_mask ? __ldg(d_tree_mask + tok) : 0u;
+    const int kv_end = d_tree_mask ? (base_pos + n_tokens) : (base_pos + tok + 1);
     int kv_start = 0;
-    if (swa_window > 0 && kv_end > swa_window) {
-        kv_start = kv_end - swa_window;
+    if (swa_window > 0) {
+        const int ref_end = base_pos + tok + 1;
+        if (ref_end > swa_window) kv_start = ref_end - swa_window;
     }
 
     const int warp_id = threadIdx.x >> 5; // 0..7
@@ -114,6 +116,7 @@ __global__ void kernel_flash_attn_prefill(
     if constexpr (KV_DTYPE == 0) {
         const int n_half2 = head_dim >> 6; // number of (32 lanes * 2 halfs = 64 elements) chunks!
         for (int pos = kv_start + warp_id; pos < kv_end; pos += 8) {
+            if (d_tree_mask && pos >= base_pos && (((tree_mask >> (pos - base_pos)) & 1u) == 0u)) continue;
             const int ring_pos = pos % max_tokens;
             const int lpage = ring_pos / page_tokens;
             const int slot  = ring_pos % page_tokens;
@@ -176,6 +179,7 @@ __global__ void kernel_flash_attn_prefill(
         }
     } else {
     for (int pos = kv_start + warp_id; pos < kv_end; pos += 8) {
+        if (d_tree_mask && pos >= base_pos && (((tree_mask >> (pos - base_pos)) & 1u) == 0u)) continue;
         const int ring_pos = pos % max_tokens;
         const int lpage = ring_pos / page_tokens;
         const int slot  = ring_pos % page_tokens;
@@ -497,7 +501,8 @@ __global__ void kernel_flash_decode_reduce(
 
 template <int KV_DTYPE>
 void dispatch_prefill(const float* Q, const PagedKVCache& kv, int layer, float* O,
-                      int start_pos, const int32_t* d_start_pos, int n_tokens, int n_q_heads, float attn_scale,
+                      int start_pos, const int32_t* d_start_pos, const uint32_t* d_tree_mask,
+                      int n_tokens, int n_q_heads, float attn_scale,
                       cudaStream_t stream) {
     const int head_dim = kv.layer_head_dim(layer);
     const int swa_win  = kv.layer_is_swa(layer) ? kv.config().swa_window : 0;
@@ -511,7 +516,7 @@ void dispatch_prefill(const float* Q, const PagedKVCache& kv, int layer, float* 
             kv.k_scale_pool_ptr(layer),
             kv.v_scale_pool_ptr(layer),
             kv.d_page_table(layer),
-            O, start_pos, d_start_pos, n_tokens, n_q_heads, kv.n_kv_heads(),
+            O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, kv.n_kv_heads(),
             head_dim, kv.page_tokens(), kv.layer_max_tokens(layer),
             kv.layer_page_bytes(layer), swa_win, attn_scale);
     } else {
@@ -522,7 +527,7 @@ void dispatch_prefill(const float* Q, const PagedKVCache& kv, int layer, float* 
             kv.k_scale_pool_ptr(layer),
             kv.v_scale_pool_ptr(layer),
             kv.d_page_table(layer),
-            O, start_pos, d_start_pos, n_tokens, n_q_heads, kv.n_kv_heads(),
+            O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, kv.n_kv_heads(),
             head_dim, kv.page_tokens(), kv.layer_max_tokens(layer),
             kv.layer_page_bytes(layer), swa_win, attn_scale);
     }
@@ -841,20 +846,219 @@ bool try_flash_attn_prefill_tc(
 void flash_attention_prefill(const float* Q, const PagedKVCache& kv, int layer, float* O,
                              int start_pos, int n_tokens, int n_q_heads,
                              float attn_scale, cudaStream_t stream,
-                             const MatmulWorkspace* ws, const int32_t* d_start_pos) {
+                             const MatmulWorkspace* ws, const int32_t* d_start_pos,
+                             const uint32_t* d_tree_mask) {
     if (n_tokens <= 0) return;
-    if (!d_start_pos && try_flash_attn_prefill_tc(Q, kv, layer, O, start_pos, n_tokens, n_q_heads, attn_scale, ws, stream)) {
+    if (!d_start_pos && !d_tree_mask && try_flash_attn_prefill_tc(Q, kv, layer, O, start_pos, n_tokens, n_q_heads, attn_scale, ws, stream)) {
         return;
     }
     switch (kv.dtype()) {
         case KVCacheDType::FP8_E4M3:
-            dispatch_prefill<1>(Q, kv, layer, O, start_pos, d_start_pos, n_tokens, n_q_heads, attn_scale, stream);
+            dispatch_prefill<1>(Q, kv, layer, O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, attn_scale, stream);
             break;
         case KVCacheDType::Q8_0:
-            dispatch_prefill<2>(Q, kv, layer, O, start_pos, d_start_pos, n_tokens, n_q_heads, attn_scale, stream);
+            dispatch_prefill<2>(Q, kv, layer, O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, attn_scale, stream);
             break;
         default:
-            dispatch_prefill<0>(Q, kv, layer, O, start_pos, d_start_pos, n_tokens, n_q_heads, attn_scale, stream);
+            dispatch_prefill<0>(Q, kv, layer, O, start_pos, d_start_pos, d_tree_mask, n_tokens, n_q_heads, attn_scale, stream);
+            break;
+    }
+}
+
+// ============================================================================
+// Batched Multi-Sequence Paged FlashDecoding (B = 1..16 independent sequences!)
+// Grid: (n_q_heads, batch_size), Block: 256 (8 warps)
+// Sequence `b` attends to [d_kv_starts[b], d_kv_starts[b] + d_kv_lens[b]) (with SWA clamp).
+// ============================================================================
+template <int KV_DTYPE, int MAX_HEAD_DIM>
+__global__ void kernel_flash_decode_batched(
+    const float* __restrict__ Q,
+    const uint8_t* __restrict__ k_pool,
+    const uint8_t* __restrict__ v_pool,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    const int32_t* __restrict__ page_table,
+    float* __restrict__ O,
+    const int32_t* __restrict__ d_kv_starts,
+    const int32_t* __restrict__ d_kv_lens,
+    int batch_size,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int page_tokens,
+    int max_tokens,
+    size_t page_bytes,
+    int swa_window,
+    float attn_scale) {
+    const int qh = blockIdx.x;
+    const int b  = blockIdx.y;
+    if (qh >= n_q_heads || b >= batch_size) return;
+
+    const int kv_head = qh / (n_q_heads / n_kv_heads);
+    const int base_slot = d_kv_starts[b];
+    const int seq_len = d_kv_lens[b];
+    const int kv_end = base_slot + seq_len;
+    int kv_start = base_slot;
+    if (swa_window > 0 && seq_len > swa_window) {
+        kv_start = kv_end - swa_window;
+    }
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    __shared__ float sq[MAX_HEAD_DIM];
+    const float* q_ptr = Q + (static_cast<size_t>(b) * n_q_heads + qh) * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) sq[d] = q_ptr[d];
+    __syncthreads();
+
+    constexpr int PER_LANE = MAX_HEAD_DIM / 32;
+    float acc[PER_LANE];
+    #pragma unroll
+    for (int r = 0; r < PER_LANE; ++r) acc[r] = 0.0f;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    const int n_chunks = head_dim >> 5;
+
+    if constexpr (KV_DTYPE == 0) {
+        const int n_half2 = head_dim >> 6;
+        const float2* q2_ptr = reinterpret_cast<const float2*>(sq);
+        for (int pos = kv_start + warp_id; pos < kv_end; pos += 8) {
+            const int ring_pos = pos % max_tokens;
+            const int ppage = page_table[ring_pos / page_tokens];
+            const int slot  = ring_pos % page_tokens;
+            const size_t base = static_cast<size_t>(ppage) * page_bytes;
+            const size_t row_off = (static_cast<size_t>(slot) * n_kv_heads + kv_head) * head_dim;
+            const __half2* k2_ptr = reinterpret_cast<const __half2*>(k_pool + base) + (row_off >> 1);
+            const __half2* v2_ptr = reinterpret_cast<const __half2*>(v_pool + base) + (row_off >> 1);
+
+            float dot = 0.0f;
+            for (int r = 0; r < n_half2; ++r) {
+                const int idx2 = (r << 5) + lane;
+                const float2 kf = __half22float2(__ldg(k2_ptr + idx2));
+                const float2 qf = q2_ptr[idx2];
+                dot += qf.x * kf.x + qf.y * kf.y;
+            }
+            dot = warp_sum_attn(dot) * attn_scale;
+
+            const float m_new = fmaxf(m_w, dot);
+            const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+            const float p     = expf(dot - m_new);
+            l_w = l_w * alpha + p;
+            m_w = m_new;
+
+            for (int r = 0; r < n_half2; ++r) {
+                const int idx2 = (r << 5) + lane;
+                const float2 vf = __half22float2(__ldg(v2_ptr + idx2));
+                acc[2 * r]     = acc[2 * r]     * alpha + p * vf.x;
+                acc[2 * r + 1] = acc[2 * r + 1] * alpha + p * vf.y;
+            }
+        }
+        __shared__ float s_m[8], s_l[8], s_o[8 * MAX_HEAD_DIM];
+        if (lane == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+        for (int r = 0; r < n_half2; ++r) {
+            const int d0 = ((r << 5) + lane) << 1;
+            s_o[warp_id * MAX_HEAD_DIM + d0]     = acc[2 * r];
+            s_o[warp_id * MAX_HEAD_DIM + d0 + 1] = acc[2 * r + 1];
+        }
+        __syncthreads();
+        float* out_ptr = O + (static_cast<size_t>(b) * n_q_heads + qh) * head_dim;
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            float m_all = -1e30f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+            float l_all = 0.0f, o_all = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (s_l[w] > 0.0f) {
+                    const float sw = expf(s_m[w] - m_all);
+                    l_all += s_l[w] * sw;
+                    o_all += s_o[w * MAX_HEAD_DIM + d] * sw;
+                }
+            }
+            out_ptr[d] = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+        }
+    } else {
+        for (int pos = kv_start + warp_id; pos < kv_end; pos += 8) {
+            const int ring_pos = pos % max_tokens;
+            const int ppage = page_table[ring_pos / page_tokens];
+            const int slot  = ring_pos % page_tokens;
+            float dot = 0.0f;
+            for (int r = 0; r < n_chunks; ++r) {
+                const int d = (r << 5) + lane;
+                dot += sq[d] * load_kv_elem<KV_DTYPE>(k_pool, k_scales, ppage, slot, kv_head, d,
+                                                      n_kv_heads, head_dim, page_tokens, page_bytes);
+            }
+            dot = warp_sum_attn(dot) * attn_scale;
+            const float m_new = fmaxf(m_w, dot);
+            const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+            const float p     = expf(dot - m_new);
+            l_w = l_w * alpha + p;
+            m_w = m_new;
+            for (int r = 0; r < n_chunks; ++r) {
+                const int d = (r << 5) + lane;
+                acc[r] = acc[r] * alpha + p * load_kv_elem<KV_DTYPE>(v_pool, v_scales, ppage, slot, kv_head, d,
+                                                                      n_kv_heads, head_dim, page_tokens, page_bytes);
+            }
+        }
+        __shared__ float s_m[8], s_l[8], s_o[8 * MAX_HEAD_DIM];
+        if (lane == 0) { s_m[warp_id] = m_w; s_l[warp_id] = l_w; }
+        for (int r = 0; r < n_chunks; ++r) s_o[warp_id * MAX_HEAD_DIM + (r << 5) + lane] = acc[r];
+        __syncthreads();
+        float* out_ptr = O + (static_cast<size_t>(b) * n_q_heads + qh) * head_dim;
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            float m_all = -1e30f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+            float l_all = 0.0f, o_all = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (s_l[w] > 0.0f) {
+                    const float sw = expf(s_m[w] - m_all);
+                    l_all += s_l[w] * sw;
+                    o_all += s_o[w * MAX_HEAD_DIM + d] * sw;
+                }
+            }
+            out_ptr[d] = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+        }
+    }
+}
+
+template <int KV_DTYPE>
+void dispatch_decode_batched(const float* Q, const PagedKVCache& kv, int layer, float* O,
+                             const int32_t* d_kv_starts, const int32_t* d_kv_lens,
+                             int batch_size, int n_q_heads, float attn_scale, cudaStream_t stream) {
+    const int head_dim = kv.layer_head_dim(layer);
+    const int swa_win  = kv.layer_is_swa(layer) ? kv.config().swa_window : 0;
+    dim3 grid(static_cast<unsigned>(n_q_heads), static_cast<unsigned>(batch_size));
+    if (head_dim <= 256) {
+        kernel_flash_decode_batched<KV_DTYPE, 256><<<grid, 256, 0, stream>>>(
+            Q, static_cast<const uint8_t*>(kv.k_pool_ptr(layer)), static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
+            kv.k_scale_pool_ptr(layer), kv.v_scale_pool_ptr(layer), kv.d_page_table(layer),
+            O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, kv.n_kv_heads(),
+            head_dim, kv.page_tokens(), kv.layer_max_tokens(layer), kv.layer_page_bytes(layer), swa_win, attn_scale);
+    } else {
+        kernel_flash_decode_batched<KV_DTYPE, 512><<<grid, 256, 0, stream>>>(
+            Q, static_cast<const uint8_t*>(kv.k_pool_ptr(layer)), static_cast<const uint8_t*>(kv.v_pool_ptr(layer)),
+            kv.k_scale_pool_ptr(layer), kv.v_scale_pool_ptr(layer), kv.d_page_table(layer),
+            O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, kv.n_kv_heads(),
+            head_dim, kv.page_tokens(), kv.layer_max_tokens(layer), kv.layer_page_bytes(layer), swa_win, attn_scale);
+    }
+}
+
+void flash_decoding_batched(const float* Q, const PagedKVCache& kv, int layer, float* O,
+                            const int32_t* d_kv_starts, const int32_t* d_kv_lens,
+                            int batch_size, int n_q_heads, float attn_scale, cudaStream_t stream) {
+    if (batch_size <= 0) return;
+    switch (kv.dtype()) {
+        case KVCacheDType::FP8_E4M3:
+            dispatch_decode_batched<1>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);
+            break;
+        case KVCacheDType::Q8_0:
+            dispatch_decode_batched<2>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);
+            break;
+        default:
+            dispatch_decode_batched<0>(Q, kv, layer, O, d_kv_starts, d_kv_lens, batch_size, n_q_heads, attn_scale, stream);
             break;
     }
 }
