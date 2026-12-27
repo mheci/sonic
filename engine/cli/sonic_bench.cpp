@@ -821,14 +821,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16, 32, 64 independent KV sequences!)
+        // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16, 32, 64, 128 independent KV sequences!)
         if (!quick) {
-            std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16, 32, 64) ---\n");
-            for (int bs : {1, 4, 8, 16, 32, 64}) {
+            std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16, 32, 64, 128) ---\n");
+            for (int bs : {1, 4, 8, 16, 32, 64, 128}) {
                 double agg = 0.0, per_seq = 0.0;
                 bool exact = false;
                 if (engine.benchmark_batched_decode(bs, 64, agg, per_seq, exact)) {
-                    std::printf("Batched Multi-Agent (B=%2d, 64 steps): %6.2f agg tok/s (%5.2f tok/s/seq) | seq0_exact=%s\n",
+                    std::printf("Batched Multi-Agent (B=%3d, 64 steps): %7.2f agg tok/s (%5.2f tok/s/seq) | seq0_exact=%s\n",
                                 bs, agg, per_seq, exact ? "YES" : "NO");
                     report[std::string("batch_") + std::to_string(bs) + "_agg_tok_per_s"] = agg;
                 }
