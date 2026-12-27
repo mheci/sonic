@@ -6,15 +6,15 @@
 
     <Grid x:Name="RootGrid" Background="{StaticResource SonicBgBrush}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="44" />
+            <RowDefinition Height="46" />
             <RowDefinition Height="*" />
             <RowDefinition Height="34" />
         </Grid.RowDefinitions>
 
-        <!-- Custom Native Windows 11 Title Bar -->
+        <!-- Custom Native Windows 11 Title Bar with SONIC Geometric Mark -->
         <Grid x:Name="AppTitleBar"
               Grid.Row="0"
-              Padding="16,0,140,0"
+              Padding="16,0,144,0"
               Background="{StaticResource SonicSurfaceBrush}"
               BorderBrush="{StaticResource SonicBorderBrush}"
               BorderThickness="0,0,0,1">
@@ -25,21 +25,47 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <Border Width="10" Height="10" CornerRadius="5" Background="{StaticResource SonicAccentBrush}" />
-                <TextBlock Text="SONIC STUDIO"
-                           FontSize="13.5"
+                <!-- Geometric SONIC Brand Mark -->
+                <Border Width="24"
+                        Height="24"
+                        CornerRadius="6"
+                        Background="{StaticResource SonicCodeBgBrush}"
+                        BorderBrush="{StaticResource SonicAccentBrush}"
+                        BorderThickness="1.2">
+                    <Path Data="M 5,12 L 11,5 L 14,9 L 19,12 L 13,19 L 10,15 Z"
+                          Fill="{StaticResource SonicAccentBrush}"
+                          Stretch="Uniform"
+                          Margin="4" />
+                </Border>
+                <TextBlock x:Name="TitleBrandText"
+                           Text="SONIC"
+                           FontSize="14.5"
                            FontWeight="Bold"
-                           CharacterSpacing="80"
+                           CharacterSpacing="120"
+                           VerticalAlignment="Center"
                            Foreground="{StaticResource SonicTextBrush}" />
-                <TextBlock Text="WinUI 3 · RTX 4060 Native"
+                <TextBlock x:Name="TitleSubtitleText"
+                           Text="Desktop Harness · WinUI 3"
                            FontSize="11.5"
                            VerticalAlignment="Center"
                            Foreground="{StaticResource SonicTextMutedBrush}" />
             </StackPanel>
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="CommandPaletteBtn"
+                        Content="Ctrl+K Search"
+                        FontSize="12"
+                        Padding="10,4,10,4"
+                        CornerRadius="6"
+                        Click="OnCommandPaletteClick" />
+                <Button x:Name="LanguageToggleBtn"
+                        Content="EN / العربية"
+                        FontSize="12"
+                        Padding="10,4,10,4"
+                        CornerRadius="6"
+                        Click="OnLanguageToggleClick" />
                 <ComboBox x:Name="TitleThemePicker"
-                          Width="154"
+                          Width="180"
                           FontSize="12"
                           SelectionChanged="OnTitleThemeChanged" />
                 <Button x:Name="InspectorToggleBtn"
@@ -63,21 +89,27 @@
                             IsBackButtonVisible="Collapsed"
                             IsSettingsVisible="False"
                             PaneDisplayMode="Left"
-                            OpenPaneLength="228"
+                            OpenPaneLength="236"
                             SelectionChanged="OnNavSelectionChanged">
                 <NavigationView.MenuItems>
-                    <NavigationViewItem Content="Model Browser" Tag="models" Icon="Download" />
-                    <NavigationViewItem Content="Chat &amp; Agent" Tag="chat" Icon="Message" />
-                    <NavigationViewItem Content="Worktrees &amp; Diff" Tag="worktrees" Icon="Remote" />
-                    <NavigationViewItem Content="Context Manager" Tag="context" Icon="Library" />
-                    <NavigationViewItem Content="Hermes Memory" Tag="memory" Icon="Bookmarks" />
-                    <NavigationViewItem Content="Skills (SKILL.md)" Tag="skills" Icon="Page2" />
-                    <NavigationViewItem Content="MCP &amp; Sandbox" Tag="mcp" Icon="Permissions" />
-                    <NavigationViewItem Content="Automations" Tag="cron" Icon="Clock" />
+                    <NavigationViewItem x:Name="NavInbox" Content="Inbox" Tag="inbox" Icon="Mail" />
+                    <NavigationViewItem x:Name="NavChat" Content="Thread Timeline" Tag="chat" Icon="Message" />
+                    <NavigationViewItem x:Name="NavSwarm" Content="Sub-Agent Swarm" Tag="swarm" Icon="People" />
+                    <NavigationViewItem x:Name="NavDiagnostics" Content="LSP &amp; Diagnostics" Tag="diagnostics" Icon="Repair" />
+                    <NavigationViewItem x:Name="NavSkills" Content="Skills (skills.sh)" Tag="skills" Icon="Page2" />
+                    <NavigationViewItem x:Name="NavSandbox" Content="Sandbox &amp; MCP" Tag="mcp" Icon="Permissions" />
+                    <NavigationViewItem x:Name="NavTerminal" Content="Terminal" Tag="terminal" Icon="CommandPrompt" />
                     <NavigationViewItemSeparator />
-                    <NavigationViewItem Content="Engine Telemetry" Tag="telemetry" Icon="FourBars" />
-                    <NavigationViewItem Content="Benchmark Arena" Tag="benchmarks" Icon="Flag" />
-                    <NavigationViewItem Content="Malleable Studio" Tag="studio" Icon="Setting" />
+                    <NavigationViewItem x:Name="NavModels" Content="Model Browser" Tag="models" Icon="Download" />
+                    <NavigationViewItem x:Name="NavWorktrees" Content="Worktrees &amp; Diff" Tag="worktrees" Icon="Remote" />
+                    <NavigationViewItem x:Name="NavContext" Content="Context Manager" Tag="context" Icon="Library" />
+                    <NavigationViewItem x:Name="NavMemory" Content="Hermes Memory" Tag="memory" Icon="Bookmarks" />
+                    <NavigationViewItem x:Name="NavCron" Content="Automations" Tag="cron" Icon="Clock" />
+                    <NavigationViewItemSeparator />
+                    <NavigationViewItem x:Name="NavTelemetry" Content="Engine Telemetry" Tag="telemetry" Icon="FourBars" />
+                    <NavigationViewItem x:Name="NavBenchmarks" Content="Benchmark Arena" Tag="benchmarks" Icon="Flag" />
+                    <NavigationViewItem x:Name="NavStudio" Content="Malleable Studio" Tag="studio" Icon="Edit" />
+                    <NavigationViewItem x:Name="NavSettings" Content="Settings" Tag="settings" Icon="Setting" />
                 </NavigationView.MenuItems>
 
                 <ContentControl x:Name="ActiveViewHost"
@@ -188,7 +220,7 @@
 
                 <TextBlock x:Name="StatusSandboxText"
                            Grid.Column="5"
-                           Text="Sandbox: AutoSafe"
+                           Text="Sandbox: Standard"
                            FontSize="11.5"
                            VerticalAlignment="Center"
                            Foreground="{StaticResource SonicAccentSecondaryBrush}" />

@@ -91,7 +91,8 @@ public sealed class ThemeManager
                 (byte)((argb >> 8) & 0xFF),
                 (byte)(argb & 0xFF));
         }
-        return Color.FromArgb(255, 56, 189, 248);
+        // Electric cyan Sonic brand fallback (#00D4FF)
+        return Color.FromArgb(255, 0, 212, 255);
     }
 
     private void SetBrush(string key, Color color)
