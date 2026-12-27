@@ -1,0 +1,156 @@
+name: CUDA Engine Build & Benchmark (Self-Hosted GPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Self-hosted GPU runner target"
+        required: true
+        default: "windows-cuda"
+        type: choice
+        options:
+          - windows-cuda
+          - linux-cuda
+      cuda_arch:
+        description: "CMAKE_CUDA_ARCHITECTURES target (for example 89 for RTX 40-series)"
+        required: true
+        default: "89"
+        type: string
+      target:
+        description: "Benchmark comparison target"
+        required: true
+        default: "sonic"
+        type: choice
+        options:
+          - sonic
+          - llama
+          - both
+      quick:
+        description: "Run quick single-repetition benchmark pass"
+        required: false
+        default: true
+        type: boolean
+      model_dir:
+        description: "Optional local GGUF model directory override (falls back to SONIC_MODEL_DIR)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-bench-windows:
+    name: Windows CUDA Build & Benchmark
+    if: inputs.runner_label == 'windows-cuda'
+    runs-on:
+      - self-hosted
+      - windows
+      - gpu
+      - cuda
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify NVIDIA GPU availability
+        shell: pwsh
+        run: nvidia-smi
+
+      - name: Build Sonic CUDA engine
+        shell: pwsh
+        run: |
+          & scripts/build-engine.ps1 -BuildDir build -Config Release -CudaArch "${{ inputs.cuda_arch }}"
+
+      - name: Run CUDA engine unit tests
+        shell: pwsh
+        run: |
+          if (Test-Path "build/sonic_tests.exe") {
+            ctest --test-dir build --output-on-failure
+          } else {
+            Write-Host "sonic_tests.exe not built in this configuration; skipping ctest."
+          }
+
+      - name: Run CUDA benchmark suite
+        shell: pwsh
+        env:
+          INPUT_MODEL_DIR: ${{ inputs.model_dir }}
+        run: |
+          $modelDir = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_MODEL_DIR)) { $env:INPUT_MODEL_DIR } else { $env:SONIC_MODEL_DIR }
+          if ([string]::IsNullOrWhiteSpace($modelDir) -or -not (Test-Path $modelDir)) {
+            Write-Host "No local GGUF model directory configured (inputs.model_dir / SONIC_MODEL_DIR); skipping model benchmark run."
+            exit 0
+          }
+          New-Item -ItemType Directory -Force -Path dist/cuda-bench | Out-Null
+          $benchArgs = @(
+            "-Target", "${{ inputs.target }}",
+            "-ModelDir", $modelDir,
+            "-SonicBinDir", (Resolve-Path "build").Path,
+            "-OutJson", "dist/cuda-bench/cuda-benchmark.json",
+            "-OutMarkdown", "dist/cuda-bench/cuda-benchmark.md"
+          )
+          if ("${{ inputs.quick }}" -eq "true") {
+            $benchArgs += "-Quick"
+          }
+          & scripts/run-benchmarks.ps1 @benchArgs
+
+      - name: Upload CUDA benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-bench-windows-results
+          path: dist/cuda-bench/
+          if-no-files-found: ignore
+
+  cuda-bench-linux:
+    name: Linux CUDA Build & Benchmark
+    if: inputs.runner_label == 'linux-cuda'
+    runs-on:
+      - self-hosted
+      - linux
+      - gpu
+      - cuda
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify NVIDIA GPU availability
+        run: nvidia-smi
+
+      - name: Build Sonic CUDA engine
+        env:
+          CUDA_ARCH: ${{ inputs.cuda_arch }}
+        run: bash scripts/build-engine.sh build
+
+      - name: Run CUDA engine unit tests
+        run: |
+          if [[ -x build/sonic_tests ]]; then
+            ctest --test-dir build --output-on-failure
+          else
+            echo "sonic_tests not built in this configuration; skipping ctest."
+          fi
+
+      - name: Run sonic-bench (if model configured)
+        env:
+          INPUT_MODEL_DIR: ${{ inputs.model_dir }}
+        run: |
+          set -euo pipefail
+          MODEL_DIR="${INPUT_MODEL_DIR:-${SONIC_MODEL_DIR:-}}"
+          if [[ -z "$MODEL_DIR" || ! -d "$MODEL_DIR" ]]; then
+            echo "No local GGUF model directory configured; skipping model benchmark run."
+            exit 0
+          fi
+          MAIN_MODEL="$(find "$MODEL_DIR" -maxdepth 1 -name '*.gguf' ! -name 'mmproj*' ! -name 'mtp*' | head -n 1)"
+          if [[ -z "$MAIN_MODEL" ]]; then
+            echo "No main GGUF model found in $MODEL_DIR"
+            exit 1
+          fi
+          mkdir -p dist/cuda-bench
+          ./build/sonic-bench --model "$MAIN_MODEL" --json-out dist/cuda-bench/cuda-benchmark.json
+
+      - name: Upload CUDA benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-bench-linux-results
+          path: dist/cuda-bench/
+          if-no-files-found: ignore

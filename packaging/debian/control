@@ -1,0 +1,44 @@
+Source: sonic
+Section: devel
+Priority: optional
+Maintainer: Sonic Contributors <maintainers@sonic.dev>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo,
+ rustc,
+ pkg-config,
+ libwayland-dev,
+ libxkbcommon-dev,
+ libx11-dev,
+ libxcursor-dev,
+ libxi-dev,
+ libxrandr-dev,
+ libvulkan-dev,
+ libfontconfig1-dev,
+ libfreetype6-dev,
+ libasound2-dev,
+ libudev-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/mheci/sonic
+Vcs-Browser: https://github.com/mheci/sonic
+Vcs-Git: https://github.com/mheci/sonic.git
+Rules-Requires-Root: no
+
+Package: sonic
+Architecture: amd64 arm64
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ ca-certificates
+Recommends:
+ bubblewrap,
+ libvulkan1,
+ libwayland-client0,
+ libxkbcommon0,
+ libx11-6,
+ libfontconfig1
+Description: Local-first native desktop agentic coding harness
+ Sonic combines a high-performance Rust core (sonic CLI, sonic-agentd local
+ daemon, built-in LSP engine, parallel code checkers, and per-session Linux
+ namespace/seccomp sandbox) with a native GPU-rendered Rune desktop shell
+ (sonic-linux) featuring the Inbox Sidebar V2 workflow.

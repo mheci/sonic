@@ -1,0 +1,85 @@
+.TH SONIC 1 "December 2026" "Sonic 0.1.0" "User Commands"
+.SH NAME
+sonic \- local-first native desktop agentic coding harness CLI
+.SH SYNOPSIS
+.B sonic
+[\fIGLOBAL OPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR...]
+.SH DESCRIPTION
+.B sonic
+is the command-line interface for the Sonic desktop agentic coding harness.
+It pairs with the local background daemon
+.BR sonic-agentd (1)
+and the native GPU desktop shell
+.BR sonic-linux (1)
+(or
+.B SonicStudio.WinUI.exe
+on Windows) to manage inbox threads, sub-agent swarms, skills, built-in LSP
+servers, parallel code checkers, and per-session OS sandboxes.
+.SH COMMANDS
+.TP
+.B doctor \fR[\fB--json\fR]
+Inspect host toolchain, sandbox confinement capabilities (bubblewrap,
+namespaces, seccomp, AppContainer), LSP servers, and local daemon health.
+.TP
+.B bench \fR[\fB--json\fR] [\fB--check-budgets\fR]
+Run performance benchmarks and optionally fail with a non-zero exit code if
+configured latency or throughput budgets regress.
+.TP
+.B skills \fI<find|add|list|use|check|update|remove|init|sync>\fR
+Manage \fBSKILL.md\fR packages compatible with agentskills.io and skills.sh,
+including SHA-256 lockfile verification (\fBskills-lock.json\fR).
+.TP
+.B sandbox \fI<status|capabilities|profile|audit>\fR
+Inspect or configure per-session sandbox profiles (\fBStrict\fR,
+\fBStandard\fR, \fBRelaxed\fR, \fBCustom\fR) and verify the tamper-evident
+hash-chained audit log.
+.TP
+.B lsp \fI<list|status|check>\fR
+Manage built-in language servers and workspace root discovery.
+.TP
+.B check \fR[\fB--delta\fR] [\fB--fix\fR]
+Run parallel linters, formatters, and security checkers across the workspace.
+.TP
+.B swarm \fI<roster|run|status>\fR
+Inspect and orchestrate Sonic's 15 built-in named sub-agents.
+.TP
+.B inbox \fI<list|settle|unsettle|snooze|search>\fR
+Query and triage Inbox Sidebar V2 threads from the terminal.
+.SH OPTIONS
+.TP
+.B \-V, \-\-version
+Print version information and exit.
+.TP
+.B \-h, \-\-help
+Print help information and exit.
+.SH ENVIRONMENT
+.TP
+.B SONIC_AGENTD_URL
+Override the local \fBsonic-agentd\fR HTTP endpoint (default:
+\fIhttp://127.0.0.1:11436\fR).
+.TP
+.B SONIC_SERVER_URL
+Override the local \fBsonic-server\fR CUDA inference endpoint (default:
+\fIhttp://127.0.0.1:11435\fR).
+.TP
+.B SONIC_SANDBOX_PROFILE
+Default per-session sandbox profile (\fBstrict\fR, \fBstandard\fR,
+\fBrelaxed\fR, or \fBcustom\fR).
+.SH FILES
+.TP
+.I ~/.sonic/skills/
+User-level installed skills directory.
+.TP
+.I .sonic/sandbox.toml
+Per-project sandbox profile and policy overrides.
+.TP
+.I .sonic/lsp.toml
+Per-project LSP server configuration overrides.
+.SH SEE ALSO
+.BR sonic-agentd (1),
+.BR sonic-linux (1),
+.BR bwrap (1)
+.SH HOMEPAGE
+https://github.com/mheci/sonic
+.SH LICENSE
+MIT License. Copyright (c) 2026 Sonic Contributors.
