@@ -30,6 +30,16 @@ public:
         return true;
     }
 
+    template <typename T>
+    bool read_array(T* dst, uint64_t count) {
+        if (count == 0) return true;
+        if (count > (size_ - pos_) / sizeof(T)) return false;
+        const size_t nbytes = static_cast<size_t>(count * sizeof(T));
+        std::memcpy(dst, base_ + pos_, nbytes);
+        pos_ += nbytes;
+        return true;
+    }
+
     bool read_string(std::string& out) {
         uint64_t len = 0;
         if (!read(len)) return false;
@@ -143,22 +153,13 @@ bool read_gguf_value(ByteCursor& cur, GGUFValueType vt, GGUFValue& out) {
     switch (et) {
         case GGUFValueType::UINT32:
             out.arr_u32.resize(static_cast<size_t>(count));
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!cur.read(out.arr_u32[static_cast<size_t>(i)])) return false;
-            }
-            return true;
+            return cur.read_array(out.arr_u32.data(), count);
         case GGUFValueType::INT32:
             out.arr_i32.resize(static_cast<size_t>(count));
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!cur.read(out.arr_i32[static_cast<size_t>(i)])) return false;
-            }
-            return true;
+            return cur.read_array(out.arr_i32.data(), count);
         case GGUFValueType::FLOAT32:
             out.arr_f32.resize(static_cast<size_t>(count));
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!cur.read(out.arr_f32[static_cast<size_t>(i)])) return false;
-            }
-            return true;
+            return cur.read_array(out.arr_f32.data(), count);
         case GGUFValueType::BOOL:
             out.arr_bool.resize(static_cast<size_t>(count));
             for (uint64_t i = 0; i < count; ++i) {
@@ -168,9 +169,10 @@ bool read_gguf_value(ByteCursor& cur, GGUFValueType vt, GGUFValue& out) {
             }
             return true;
         case GGUFValueType::STRING:
-            out.arr_str.resize(static_cast<size_t>(count));
+            out.arr_str.reserve(static_cast<size_t>(count));
             for (uint64_t i = 0; i < count; ++i) {
-                if (!cur.read_string(out.arr_str[static_cast<size_t>(i)])) return false;
+                out.arr_str.emplace_back();
+                if (!cur.read_string(out.arr_str.back())) return false;
             }
             return true;
         default: {
@@ -298,7 +300,7 @@ Status GGUFFile::open(const std::string& path) {
 
 #ifdef _WIN32
     HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (fh == INVALID_HANDLE_VALUE) {
         return Status::Error(1, "Failed to open GGUF file: " + path);
     }

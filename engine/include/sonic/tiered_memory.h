@@ -42,6 +42,8 @@ struct ManagedTensor {
 // - Linux: O_DIRECT + pread
 class DirectNvmeReader {
 public:
+    static constexpr int MAX_NVME_QD = 32;
+
     DirectNvmeReader() = default;
     ~DirectNvmeReader();
 
@@ -53,17 +55,24 @@ public:
     bool is_open() const;
 
     // Reads [offset, offset + nbytes) from disk using 4 KiB aligned direct IO into a
-    // 4 KiB-aligned staging buffer, then writes exact unaligned slice to `dst` (or returns
-    // pointer into caller's aligned staging buffer).
+    // 4 KiB-aligned staging buffer, then writes exact unaligned slice to `dst` (or leaves
+    // it in `aligned_staging` when `dst == nullptr`).
     Status read_exact(uint64_t offset, size_t nbytes, void* dst,
                       void* aligned_staging, size_t staging_cap);
 
-    // Concurrent multi-chunk overlapped direct NVMe reader (QD=8 on Windows 11 OVERLAPPED IO)
+    // Zero-copy single-slice direct NVMe read: reads aligned sectors directly into
+    // `aligned_staging` and sets `out_slice_ptr` to the exact unaligned start offset inside
+    // `aligned_staging`. Caller must ensure `align_up_4k(lead_pad + nbytes) <= staging_cap`.
+    Status read_aligned_inplace(uint64_t offset, size_t nbytes,
+                                void* aligned_staging, size_t staging_cap,
+                                const uint8_t*& out_slice_ptr);
+
+    // Concurrent multi-chunk overlapped direct NVMe reader (up to QD=32 on Windows 11 OVERLAPPED IO)
     // Used for high-bandwidth streaming & sustained NVMe throughput measurement.
     Status read_concurrent(uint64_t offset, size_t total_bytes, void* aligned_buf,
-                           size_t buf_bytes, int queue_depth = 8);
+                           size_t buf_bytes, int queue_depth = 16);
 
-    // Concurrent batch scatter-gather of `n_items` random 4 KiB-aligned slices (QD=16 on Windows 11!)
+    // Concurrent batch scatter-gather of `n_items` random 4 KiB-aligned slices (continuous QD=32 on Windows 11!)
     Status read_batch_exact(const uint64_t* offsets, size_t item_bytes, int n_items,
                             uint8_t* dst_contiguous, void* aligned_staging, size_t staging_cap);
 
@@ -76,7 +85,8 @@ private:
     uint64_t file_size_ = 0;
 #ifdef _WIN32
     void* handle_ = nullptr;
-    void* io_event_ = nullptr;
+    void* iocp_ = nullptr;
+    bool skip_iocp_on_success_ = false;
 #else
     int fd_ = -1;
     bool direct_io_ = false;
@@ -151,6 +161,7 @@ public:
 private:
     TensorTier choose_tier(size_t nbytes, bool prefer_sparse_offload) const;
     Status load_to_ram_lru(ManagedTensor* t, void*& out_ram_ptr);
+    void flush_pending_uploads();
 
     MemoryTierMode mode_ = MemoryTierMode::AUTO;
     size_t vram_budget_ = 0;
@@ -160,13 +171,25 @@ private:
 
     CudaStream dma_stream_;
     CudaEvent  dma_done_[STAGING_SLOTS];
+    CudaEvent  upload_done_[STAGING_SLOTS];
+    bool       upload_pending_[STAGING_SLOTS] = {false, false};
+    size_t     upload_cursor_[STAGING_SLOTS] = {0, 0};
+    int        upload_slot_ = 0;
     PinnedBuffer host_staging_[STAGING_SLOTS];
     CudaBuffer   gpu_scratch_[STAGING_SLOTS];
     ManagedTensor* scratch_resident_[STAGING_SLOTS] = {nullptr, nullptr};
     int next_slot_ = 0;
 
-    // Small pinned buffer for row gathers
+    // Small pinned buffer for row gathers (with ring cursor for zero-copy single-row NVMe reads)
     PinnedBuffer row_staging_;
+    int row_ring_slot_ = 0;
+
+    // O(1) pinned-RAM hot-token LRU cache for sparse NVMe lookup tables in GPU_RAM_NVME mode
+    struct RowLruCache;
+    struct RowLruCacheDeleter {
+        void operator()(RowLruCache* p) const noexcept;
+    };
+    std::unordered_map<ManagedTensor*, std::unique_ptr<RowLruCache, RowLruCacheDeleter>> row_caches_;
 
     std::vector<std::unique_ptr<DirectNvmeReader>> files_;
     std::vector<std::unique_ptr<ManagedTensor>> tensors_;
