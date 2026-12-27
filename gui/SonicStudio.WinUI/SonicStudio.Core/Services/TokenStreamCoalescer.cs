@@ -10,9 +10,12 @@ namespace SonicStudio.Core.Services;
 /// </summary>
 public sealed class TokenStreamCoalescer
 {
+    private const int DefaultScratchCapacity = 256;
+    private const int MaxRetainedScratchCapacity = 8192;
+
     private readonly Channel<string> _channel = Channel.CreateUnbounded<string>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-    private readonly StringBuilder _scratch = new(256);
+    private readonly StringBuilder _scratch = new(DefaultScratchCapacity);
 
     public void Enqueue(string delta)
     {
@@ -24,12 +27,31 @@ public sealed class TokenStreamCoalescer
 
     public string? DrainBatch()
     {
+        if (!_channel.Reader.TryRead(out string? first))
+        {
+            return null;
+        }
+
+        if (!_channel.Reader.TryRead(out string? second))
+        {
+            return first;
+        }
+
         _scratch.Clear();
+        _scratch.Append(first);
+        _scratch.Append(second);
         while (_channel.Reader.TryRead(out string? part))
         {
             _scratch.Append(part);
         }
-        return _scratch.Length > 0 ? _scratch.ToString() : null;
+
+        string batch = _scratch.ToString();
+        if (_scratch.Capacity > MaxRetainedScratchCapacity)
+        {
+            _scratch.Clear();
+            _scratch.Capacity = DefaultScratchCapacity;
+        }
+        return batch;
     }
 
     public void Clear()

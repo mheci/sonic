@@ -11,6 +11,7 @@ public sealed class ThemeAndDslService
         PropertyNameCaseInsensitive = true,
         WriteIndented = true
     };
+    private static readonly Dictionary<string, string> EmptyState = new(0, StringComparer.OrdinalIgnoreCase);
 
     private readonly string _repoRoot;
     private readonly Dictionary<string, ThemeSheet> _themes = new(StringComparer.OrdinalIgnoreCase);
@@ -44,12 +45,12 @@ public sealed class ThemeAndDslService
                 if (plugin is { Enabled: false }) continue;
             }
 
-            Dictionary<string, string> state = _panelStates.TryGetValue(panel.PanelId, out Dictionary<string, string>? s)
+            IReadOnlyDictionary<string, string> state = _panelStates.TryGetValue(panel.PanelId, out Dictionary<string, string>? s)
                 ? s
-                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                : EmptyState;
 
             UiNodeSpec resolved = ResolveNode(panel.Root, telemetry, ActiveTheme, state);
-            result.Add(panel with { Root = resolved });
+            result.Add(ReferenceEquals(resolved, panel.Root) ? panel : panel with { Root = resolved });
         }
         return result;
     }
@@ -253,7 +254,7 @@ public sealed class ThemeAndDslService
             try
             {
                 UiNodeSpec? parsed = JsonSerializer.Deserialize<UiNodeSpec>(trimmed, JsonOpts);
-                if (parsed is not null) return ResolveNode(parsed, tel, ActiveTheme, new Dictionary<string, string>());
+                if (parsed is not null) return ResolveNode(parsed, tel, ActiveTheme, EmptyState);
             }
             catch (JsonException)
             {
@@ -313,33 +314,91 @@ public sealed class ThemeAndDslService
         ThemeSheet theme,
         IReadOnlyDictionary<string, string> state)
     {
-        string Interp(string? input)
-        {
-            if (string.IsNullOrEmpty(input) || !input.Contains("{{", StringComparison.Ordinal)) return input ?? string.Empty;
-            string s = input
-                .Replace("{{theme.name}}", theme.Name, StringComparison.OrdinalIgnoreCase)
-                .Replace("{{theme.id}}", theme.Id, StringComparison.OrdinalIgnoreCase)
-                .Replace("{{telemetry.tier_mode}}", tel.TierMode.ToString(), StringComparison.OrdinalIgnoreCase)
-                .Replace("{{telemetry.kv_dtype}}", tel.KvDType.ToString(), StringComparison.OrdinalIgnoreCase)
-                .Replace("{{telemetry.decode_tok_per_sec}}", tel.DecodeTokPerSec.ToString("0.1", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
-                .Replace("{{telemetry.vram_used_gb}}", tel.VramUsedGiB.ToString("0.2", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase);
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(tel);
+        ArgumentNullException.ThrowIfNull(theme);
+        ArgumentNullException.ThrowIfNull(state);
 
-            foreach ((string k, string v) in state)
+        string? Interp(string? input)
+        {
+            if (string.IsNullOrEmpty(input) || !input.Contains("{{", StringComparison.Ordinal)) return input;
+            string s = input;
+            if (s.Contains("{{theme.", StringComparison.OrdinalIgnoreCase))
             {
-                s = s.Replace($"{{{{state.{k}}}}}", v, StringComparison.OrdinalIgnoreCase);
+                s = s
+                    .Replace("{{theme.name}}", theme.Name, StringComparison.OrdinalIgnoreCase)
+                    .Replace("{{theme.id}}", theme.Id, StringComparison.OrdinalIgnoreCase);
             }
-            return s.Replace("{{state.last_selected}}", "Ready", StringComparison.OrdinalIgnoreCase);
+            if (s.Contains("{{telemetry.", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s
+                    .Replace("{{telemetry.tier_mode}}", tel.TierMode.ToString(), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{{telemetry.kv_dtype}}", tel.KvDType.ToString(), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{{telemetry.decode_tok_per_sec}}", tel.DecodeTokPerSec.ToString("0.1", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+                    .Replace("{{telemetry.vram_used_gb}}", tel.VramUsedGiB.ToString("0.2", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase);
+            }
+            if (s.Contains("{{state.", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach ((string k, string v) in state)
+                {
+                    s = s.Replace($"{{{{state.{k}}}}}", v, StringComparison.OrdinalIgnoreCase);
+                }
+                s = s.Replace("{{state.last_selected}}", "Ready", StringComparison.OrdinalIgnoreCase);
+            }
+            return s == input ? input : s;
         }
 
-        List<UiNodeSpec>? resolvedChildren = node.Children?.Select(c => ResolveNode(c, tel, theme, state)).ToList();
+        string? title = Interp(node.Title);
+        string? subtitle = Interp(node.Subtitle);
+        string? text = Interp(node.Text);
+        string? label = Interp(node.Label);
+        string? unit = Interp(node.Unit);
+        string? delta = Interp(node.Delta);
+
+        List<UiNodeSpec>? resolvedChildren = node.Children;
+        bool childrenChanged = false;
+        if (node.Children is { Count: > 0 } children)
+        {
+            List<UiNodeSpec>? mutated = null;
+            for (int i = 0; i < children.Count; i++)
+            {
+                UiNodeSpec resolvedChild = ResolveNode(children[i], tel, theme, state);
+                if (!ReferenceEquals(resolvedChild, children[i]) && mutated is null)
+                {
+                    mutated = new List<UiNodeSpec>(children.Count);
+                    for (int j = 0; j < i; j++)
+                    {
+                        mutated.Add(children[j]);
+                    }
+                }
+                mutated?.Add(resolvedChild);
+            }
+            if (mutated is not null)
+            {
+                resolvedChildren = mutated;
+                childrenChanged = true;
+            }
+        }
+
+        if (!childrenChanged
+            && ReferenceEquals(title, node.Title)
+            && ReferenceEquals(subtitle, node.Subtitle)
+            && ReferenceEquals(text, node.Text)
+            && ReferenceEquals(label, node.Label)
+            && ReferenceEquals(unit, node.Unit)
+            && ReferenceEquals(delta, node.Delta))
+        {
+            return node;
+        }
+
         return node with
         {
-            Title = node.Title is null ? null : Interp(node.Title),
-            Subtitle = node.Subtitle is null ? null : Interp(node.Subtitle),
-            Text = node.Text is null ? null : Interp(node.Text),
-            Label = node.Label is null ? null : Interp(node.Label),
-            Unit = node.Unit is null ? null : Interp(node.Unit),
-            Delta = node.Delta is null ? null : Interp(node.Delta),
+            Title = title,
+            Subtitle = subtitle,
+            Text = text,
+            Label = label,
+            Unit = unit,
+            Delta = delta,
             Children = resolvedChildren
         };
     }
