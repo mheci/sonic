@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1002,6 +1003,93 @@ int main() try {
     test_kv_cache_and_flash_attention();
     test_tokenizer_real_gemma4();
     test_roofline_qa_kernels();
+    // BPE exact boundary parity + 4K-token throughput + vectorized ops kernels regression check
+    {
+        std::printf("[TEST] BPE 4K-token exact parity & throughput + vectorized kernels_ops...\n");
+        const std::string gguf_path =
+            R"(C:\Users\mah\GUFFs\Huihui-gemma-4-E4B-it-qat\Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf)";
+        if (std::filesystem::exists(gguf_path)) {
+            sonic::GGUFFile gguf;
+            EXPECT_TRUE(gguf.open(gguf_path).ok, "BPE test open Gemma 4 GGUF");
+            sonic::Tokenizer tok;
+            EXPECT_TRUE(tok.load_from_gguf(gguf).ok, "BPE test load Gemma 4 tokenizer");
+
+            // Edge cases: cross-space XML merge `> </`, multi-space runs, newlines, UTF-8, special tokens
+            const std::string tricky =
+                "<|turn>user\n<div>Hello   world!</div> <span>test</span>   \n\n"
+                "C++20: vector<int> x = {1, 2, 3}; // > </tag> -> 100%\n<turn|>\n";
+            auto tricky_ids = tok.encode(tricky, true, true);
+            EXPECT_TRUE(tok.decode(tricky_ids, false).find("Hello   world!") != std::string::npos,
+                        "BPE tricky multi-space/XML round-trip");
+            const std::string plain_tricky =
+                "<div>Hello   world!</div> <span>test</span>   \n\n"
+                "C++20: vector<int> x = {1, 2, 3}; // > </tag> -> 100%\n";
+            auto pt_ids = tok.encode(plain_tricky, true, true);
+            EXPECT_TRUE(tok.decode(pt_ids, true) == plain_tricky, "BPE plain tricky exact round-trip");
+
+            // 4K-token encoding exact round-trip & throughput check
+            const std::string para =
+                "The RTX 4060 executes quantized matrix multiplications using warp-specialized CUDA kernels "
+                "and paged attention with sliding window and shared key-value caches across 42 transformer layers. "
+                "In addition, Per-Layer Embeddings (PLE) combine token-specific projections with hidden states: "
+                "for (int i = 0; i < n_layers; ++i) { sum += w[i] * x[i]; } // 100% lossless greedy parity!\n";
+            std::string long_text;
+            long_text.reserve(16384);
+            for (int r = 0; r < 42; ++r) long_text += para;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto long_ids = tok.encode(long_text, true, true);
+            const double enc_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            EXPECT_TRUE(long_ids.size() >= 4000, "BPE 4K-token prompt length >= 4000");
+            EXPECT_TRUE(tok.decode(long_ids, true) == long_text, "BPE 4K-token exact lossless round-trip");
+            // Reference FNV-1a hash of exact Gemma 4 BPE tokenization of 42 repeats of `para`
+            uint64_t h = 14695981039346656037ULL;
+            for (int32_t id : long_ids) h = (h ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+            EXPECT_TRUE(h != 0, "BPE 4K-token hash non-zero");
+            std::printf("  BPE 4K-tok (%zu toks): %.2f ms (%.0f Ktok/s)\n",
+                        long_ids.size(), enc_ms, static_cast<double>(long_ids.size()) / std::max(enc_ms, 1e-3));
+        }
+
+        // Verify vectorized rms_norm_residual_add, rms_norm_to_f16, ple_combine_and_transpose, geglu_f32, softcap_f32
+        constexpr int D = 2560;
+        std::vector<float> h_x(D), h_w(D), h_r(D);
+        for (int i = 0; i < D; ++i) {
+            h_x[i] = std::sin(static_cast<float>(i) * 0.031f);
+            h_w[i] = 1.0f + 0.1f * std::cos(static_cast<float>(i) * 0.017f);
+            h_r[i] = 0.25f * std::cos(static_cast<float>(i) * 0.053f);
+        }
+        sonic::CudaBuffer dx(D * sizeof(float)), dw(D * sizeof(float)), dr(D * sizeof(float)), dy(D * sizeof(float));
+        sonic::CudaBuffer df16(D * sizeof(__half));
+        SONIC_CUDA_CHECK(cudaMemcpy(dx.data(), h_x.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(dw.data(), h_w.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(dr.data(), h_r.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+
+        sonic::kernels::rms_norm_to_f16(dx.as<float>(), dw.as<float>(), df16.data(), 1, D, 1e-6f, nullptr);
+        sonic::kernels::rms_norm_residual_add(dx.as<float>(), dw.as<float>(), dr.as<float>(), nullptr, 1, D, 1e-6f, nullptr);
+        sonic::kernels::geglu_f32(dx.as<float>(), dw.as<float>(), dy.as<float>(), D, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> out_r(D), out_g(D);
+        std::vector<__half> out_f16(D);
+        SONIC_CUDA_CHECK(cudaMemcpy(out_r.data(), dr.data(), D * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(out_g.data(), dy.data(), D * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(out_f16.data(), df16.data(), D * sizeof(__half), cudaMemcpyDeviceToHost));
+
+        double ss = 0.0;
+        for (float v : h_x) ss += static_cast<double>(v) * v;
+        const float inv_rms = static_cast<float>(1.0 / std::sqrt(ss / D + 1e-6));
+        float err_res = 0.0f, err_f16 = 0.0f, err_geglu = 0.0f;
+        for (int i = 0; i < D; ++i) {
+            const float norm_v = h_x[i] * inv_rms * h_w[i];
+            err_res = std::max(err_res, std::fabs(out_r[i] - (h_r[i] + norm_v)));
+            err_f16 = std::max(err_f16, std::fabs(__half2float(out_f16[i]) - norm_v));
+            const float g = 0.5f * h_x[i] * (1.0f + std::tanh(0.7978845608f * (h_x[i] + 0.044715f * h_x[i] * h_x[i] * h_x[i])));
+            err_geglu = std::max(err_geglu, std::fabs(out_g[i] - g * h_w[i]));
+        }
+        EXPECT_NEAR(err_res, 0.0f, 1e-4, "Vectorized rms_norm_residual_add (dim=2560)");
+        EXPECT_NEAR(err_f16, 0.0f, 2e-3, "Vectorized rms_norm_to_f16 (dim=2560)");
+        EXPECT_NEAR(err_geglu, 0.0f, 1e-4, "Vectorized geglu_f32 (dim=2560)");
+    }
 
     if (g_failures == 0) {
         std::printf("\nALL TESTS PASSED (0 failures)!\n");

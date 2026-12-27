@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
-#include <queue>
 #include <sstream>
 
 namespace sonic {
@@ -11,6 +11,7 @@ namespace sonic {
 namespace {
 
 constexpr const char* SP_SPACE = "\xE2\x96\x81"; // U+2581 '▁'
+constexpr uint64_t MERGE_META_MAGIC = 0x534F4E49434D4554ULL;
 
 bool parse_hex_byte_token(std::string_view tok, unsigned int& out_byte) {
     if (tok.size() != 6 || tok[0] != '<' || tok[1] != '0' || tok[2] != 'x' || tok[5] != '>') {
@@ -29,29 +30,73 @@ bool parse_hex_byte_token(std::string_view tok, unsigned int& out_byte) {
     return true;
 }
 
+inline void hash_chunk_mix(const char* p, size_t len, uint64_t& x, uint64_t& y) {
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, 8);
+        x = (x ^ v) * 0x9e3779b97f4a7c15ULL;
+        y = (y ^ (v + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
+        i += 8;
+    }
+    if (i < len) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, len - i);
+        tail |= (static_cast<uint64_t>(len - i) << 56);
+        x = (x ^ tail) * 0x9e3779b97f4a7c15ULL;
+        y = (y ^ (tail + 0x94d049bb133111ebULL)) * 0xbf58476d1ce4e5b9ULL;
+    }
+}
+
 inline void hash_merge_pair(std::string_view a, std::string_view b, uint64_t& h1, uint64_t& h2) {
-    uint64_t x = 14695981039346656037ULL;
-    uint64_t y = 0x9e3779b97f4a7c15ULL;
-    for (unsigned char c : a) {
-        x = (x ^ c) * 1099511628211ULL;
-        y = (y ^ (static_cast<uint64_t>(c) + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
-    }
-    x = (x ^ 0xFFULL) * 1099511628211ULL;
-    y = (y ^ 0xA5A5A5A5ULL) * 0xbf58476d1ce4e5b9ULL;
-    for (unsigned char c : b) {
-        x = (x ^ c) * 1099511628211ULL;
-        y = (y ^ (static_cast<uint64_t>(c) + 0x94d049bb133111ebULL)) * 0xbf58476d1ce4e5b9ULL;
-    }
+    uint64_t x = 14695981039346656037ULL ^ (static_cast<uint64_t>(a.size()) * 0x9e3779b97f4a7c15ULL);
+    uint64_t y = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(b.size()) * 0xbf58476d1ce4e5b9ULL);
+    hash_chunk_mix(a.data(), a.size(), x, y);
+    x = (x ^ 0xFF00FF00FF00FF00ULL) * 0x94d049bb133111ebULL;
+    y = (y ^ 0xA5A5A5A5A5A5A5A5ULL) * 0xbf58476d1ce4e5b9ULL;
+    hash_chunk_mix(b.data(), b.size(), x, y);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    y ^= y >> 33;
+    y *= 0xc4ceb9fe1a85ec53ULL;
+    y ^= y >> 33;
     h1 = x ? x : 1ULL;
     h2 = y ? y : 1ULL;
 }
 
-size_t utf8_char_len(unsigned char c) {
+inline uint64_t hash_sv(std::string_view s) {
+    uint64_t x = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
+    uint64_t y = 0x9e3779b97f4a7c15ULL;
+    hash_chunk_mix(s.data(), s.size(), x, y);
+    x ^= y >> 29;
+    x *= 0xff51afd7ed558ccdULL;
+    return x ^ (x >> 32);
+}
+
+inline size_t utf8_char_len(unsigned char c) {
     if ((c & 0x80) == 0) return 1;
     if ((c & 0xE0) == 0xC0) return 2;
     if ((c & 0xF0) == 0xE0) return 3;
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
+}
+
+inline void replace_spaces_with_sp(std::string_view src, std::string& out) {
+    out.clear();
+    out.reserve(src.size() + (src.size() >> 2) + 16);
+    const char* p = src.data();
+    const char* end = p + src.size();
+    while (p < end) {
+        const char* sp = static_cast<const char*>(std::memchr(p, ' ', static_cast<size_t>(end - p)));
+        if (!sp) {
+            out.append(p, static_cast<size_t>(end - p));
+            break;
+        }
+        if (sp > p) out.append(p, static_cast<size_t>(sp - p));
+        out.append(SP_SPACE, 3);
+        p = sp + 1;
+    }
 }
 
 std::string replace_all(const std::string& src, const std::string& from, const std::string& to) {
@@ -71,6 +116,127 @@ std::string replace_all(const std::string& src, const std::string& from, const s
     }
     return out;
 }
+
+inline bool starts_with_sp(std::string_view s) {
+    return s.size() >= 3 &&
+           static_cast<unsigned char>(s[0]) == 0xE2 &&
+           static_cast<unsigned char>(s[1]) == 0x96 &&
+           static_cast<unsigned char>(s[2]) == 0x81;
+}
+
+inline void set_bit256(uint64_t bits[4], unsigned char b) {
+    bits[b >> 6] |= (1ULL << (b & 63));
+}
+
+inline bool test_bit256(const uint64_t bits[4], unsigned char b) {
+    return (bits[b >> 6] & (1ULL << (b & 63))) != 0;
+}
+
+struct BpeSymbol {
+    uint32_t off = 0;
+    uint32_t len = 0;
+    int32_t  prev = -1;
+    int32_t  next = -1;
+};
+
+struct BpeMergeCandidate {
+    int32_t  rank;
+    int32_t  left;
+    int32_t  right;
+    uint32_t left_len;
+    uint32_t right_len;
+};
+
+inline bool cand_less(const BpeMergeCandidate& a, const BpeMergeCandidate& b) {
+    return (a.rank != b.rank) ? (a.rank < b.rank) : (a.left < b.left);
+}
+
+inline void heap_push(std::vector<BpeMergeCandidate>& h, const BpeMergeCandidate& c) {
+    size_t idx = h.size();
+    h.push_back(c);
+    while (idx > 0) {
+        const size_t parent = (idx - 1) >> 1;
+        if (!cand_less(h[idx], h[parent])) break;
+        h[idx] = h[parent];
+        idx = parent;
+    }
+    h[idx] = c;
+}
+
+inline BpeMergeCandidate heap_pop(std::vector<BpeMergeCandidate>& h) {
+    BpeMergeCandidate top = h[0];
+    BpeMergeCandidate last = h.back();
+    h.pop_back();
+    const size_t n = h.size();
+    if (n > 0) {
+        size_t idx = 0;
+        while (true) {
+            size_t left = (idx << 1) + 1;
+            if (left >= n) break;
+            size_t right = left + 1;
+            size_t best = (right < n && cand_less(h[right], h[left])) ? right : left;
+            if (!cand_less(h[best], last)) break;
+            h[idx] = h[best];
+            idx = best;
+        }
+        h[idx] = last;
+    }
+    return top;
+}
+
+// Per-call flat open-addressing cache for provably isolated BPE word pieces
+struct WordBpeCache {
+    struct Entry {
+        uint64_t hash = 0;
+        uint32_t word_off = 0;
+        uint16_t word_len = 0;
+        uint16_t tok_count = 0;
+        uint32_t tok_off = 0;
+    };
+
+    std::vector<Entry> table;
+    std::vector<int32_t> tok_pool;
+    size_t mask = 0;
+    size_t used = 0;
+
+    void init(size_t expected_words) {
+        size_t cap = 512;
+        while (cap < expected_words * 2 && cap < 32768) cap <<= 1;
+        table.assign(cap, Entry{});
+        tok_pool.reserve(cap);
+        mask = cap - 1;
+        used = 0;
+    }
+
+    const Entry* find(const char* text_base, std::string_view word, uint64_t h) const {
+        if (mask == 0) return nullptr;
+        const uint64_t key_h = h ? h : 1ULL;
+        size_t idx = static_cast<size_t>(key_h) & mask;
+        while (table[idx].hash != 0) {
+            const Entry& e = table[idx];
+            if (e.hash == key_h && e.word_len == word.size() &&
+                std::memcmp(text_base + e.word_off, word.data(), word.size()) == 0) {
+                return &e;
+            }
+            idx = (idx + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    void insert(uint32_t word_off, uint16_t word_len, uint64_t h,
+                const int32_t* toks, size_t count) {
+        if (mask == 0 || count > 65535 || used * 2 >= table.size()) return;
+        const uint64_t key_h = h ? h : 1ULL;
+        size_t idx = static_cast<size_t>(key_h) & mask;
+        while (table[idx].hash != 0) {
+            idx = (idx + 1) & mask;
+        }
+        const uint32_t toff = static_cast<uint32_t>(tok_pool.size());
+        tok_pool.insert(tok_pool.end(), toks, toks + count);
+        table[idx] = Entry{key_h, word_off, word_len, static_cast<uint16_t>(count), toff};
+        ++used;
+    }
+};
 
 } // namespace
 
@@ -103,17 +269,32 @@ Status Tokenizer::load_from_gguf(const GGUFFile& gguf) {
     if (const auto* mg = gguf.find_kv("tokenizer.ggml.merges"); mg && !mg->arr_str.empty()) {
         size_t cap = 1;
         while (cap < mg->arr_str.size() * 2) cap <<= 1;
-        merge_table_.assign(cap, MergeSlot{});
+        merge_table_.assign(cap + 3, MergeSlot{});
         merge_mask_ = cap - 1;
         has_merges_ = true;
+
+        uint64_t can_before_sp[4] = {};
+        bool can_nl_other = false;
+
         for (size_t i = 0; i < mg->arr_str.size(); ++i) {
             const std::string& entry = mg->arr_str[i];
             size_t sp = entry.find(' ');
             if (sp == std::string::npos) continue;
+            std::string_view a(entry.data(), sp);
+            std::string_view b(entry.data() + sp + 1, entry.size() - sp - 1);
+
+            if (!a.empty() && starts_with_sp(b)) {
+                set_bit256(can_before_sp, static_cast<unsigned char>(a.back()));
+            }
+            if (!a.empty() && !b.empty()) {
+                if ((a.back() == '\n' && b.front() != '\n') ||
+                    (a.back() != '\n' && b.front() == '\n')) {
+                    can_nl_other = true;
+                }
+            }
+
             uint64_t h1 = 0, h2 = 0;
-            hash_merge_pair(std::string_view(entry.data(), sp),
-                            std::string_view(entry.data() + sp + 1, entry.size() - sp - 1),
-                            h1, h2);
+            hash_merge_pair(a, b, h1, h2);
             size_t idx = static_cast<size_t>(h1) & merge_mask_;
             while (merge_table_[idx].rank >= 0) {
                 if (merge_table_[idx].h1 == h1 && merge_table_[idx].h2 == h2) break;
@@ -123,6 +304,11 @@ Status Tokenizer::load_from_gguf(const GGUFFile& gguf) {
                 merge_table_[idx] = {h1, h2, static_cast<int32_t>(i)};
             }
         }
+
+        // Store provably-exact boundary metadata in 3 trailing slots past merge_mask_
+        merge_table_[cap + 0] = {can_before_sp[0], can_before_sp[1], 0};
+        merge_table_[cap + 1] = {can_before_sp[2], can_before_sp[3], 0};
+        merge_table_[cap + 2] = {MERGE_META_MAGIC, 0, can_nl_other ? 1 : 0};
     }
 
     bos_id_ = gguf.get_i32("tokenizer.ggml.bos_token_id", 2);
@@ -190,9 +376,13 @@ Status Tokenizer::load_from_tokenizer_json(const std::string& path) {
     if (!merges.empty()) {
         size_t cap = 1;
         while (cap < merges.size() * 2) cap <<= 1;
-        merge_table_.assign(cap, MergeSlot{});
+        merge_table_.assign(cap + 3, MergeSlot{});
         merge_mask_ = cap - 1;
         has_merges_ = true;
+
+        uint64_t can_before_sp[4] = {};
+        bool can_nl_other = false;
+
         for (size_t i = 0; i < merges.size(); ++i) {
             std::string_view a, b;
             std::string tmp_s;
@@ -208,6 +398,15 @@ Status Tokenizer::load_from_tokenizer_json(const std::string& path) {
             } else {
                 continue;
             }
+            if (!a.empty() && starts_with_sp(b)) {
+                set_bit256(can_before_sp, static_cast<unsigned char>(a.back()));
+            }
+            if (!a.empty() && !b.empty()) {
+                if ((a.back() == '\n' && b.front() != '\n') ||
+                    (a.back() != '\n' && b.front() == '\n')) {
+                    can_nl_other = true;
+                }
+            }
             uint64_t h1 = 0, h2 = 0;
             hash_merge_pair(a, b, h1, h2);
             size_t idx = static_cast<size_t>(h1) & merge_mask_;
@@ -219,6 +418,9 @@ Status Tokenizer::load_from_tokenizer_json(const std::string& path) {
                 merge_table_[idx] = {h1, h2, static_cast<int32_t>(i)};
             }
         }
+        merge_table_[cap + 0] = {can_before_sp[0], can_before_sp[1], 0};
+        merge_table_[cap + 1] = {can_before_sp[2], can_before_sp[3], 0};
+        merge_table_[cap + 2] = {MERGE_META_MAGIC, 0, can_nl_other ? 1 : 0};
     }
 
     model_type_ = model.at("type").as_string("BPE");
@@ -318,9 +520,10 @@ int32_t Tokenizer::find_merge_rank(std::string_view left, std::string_view right
     uint64_t h1 = 0, h2 = 0;
     hash_merge_pair(left, right, h1, h2);
     size_t idx = static_cast<size_t>(h1) & merge_mask_;
-    while (merge_table_[idx].rank >= 0) {
-        if (merge_table_[idx].h1 == h1 && merge_table_[idx].h2 == h2) {
-            return merge_table_[idx].rank;
+    const MergeSlot* tbl = merge_table_.data();
+    while (tbl[idx].rank >= 0) {
+        if (tbl[idx].h1 == h1 && tbl[idx].h2 == h2) {
+            return tbl[idx].rank;
         }
         idx = (idx + 1) & merge_mask_;
     }
@@ -330,84 +533,218 @@ int32_t Tokenizer::find_merge_rank(std::string_view left, std::string_view right
 void Tokenizer::encode_bpe(const std::string& text, std::vector<int32_t>& out) const {
     if (text.empty()) return;
 
-    struct Symbol {
-        std::string piece;
-        int prev = -1;
-        int next = -1;
-        bool alive = true;
-    };
+    const char* base = text.data();
+    const size_t n = text.size();
 
-    std::vector<Symbol> syms;
-    syms.reserve(text.size());
-    for (size_t i = 0; i < text.size();) {
-        size_t len = utf8_char_len(static_cast<unsigned char>(text[i]));
-        if (i + len > text.size()) len = 1;
-        Symbol s;
-        s.piece = text.substr(i, len);
-        int idx = static_cast<int>(syms.size());
-        s.prev = idx - 1;
-        s.next = -1;
-        if (idx > 0) syms[static_cast<size_t>(idx - 1)].next = idx;
-        syms.push_back(std::move(s));
-        i += len;
-    }
+    // Reusable lookup string & heap scratch (zero per-symbol string allocations!)
+    std::string lookup_tmp;
+    lookup_tmp.reserve(64);
+    std::vector<BpeSymbol> big_syms;
+    std::vector<BpeMergeCandidate> big_heap;
 
-    struct MergeCandidate {
-        int32_t rank;
-        int left;
-        int right;
-        size_t left_len;
-        size_t right_len;
-        bool operator>(const MergeCandidate& o) const {
-            if (rank != o.rank) return rank > o.rank;
-            return left > o.left;
-        }
-    };
-
-    std::priority_queue<MergeCandidate, std::vector<MergeCandidate>, std::greater<MergeCandidate>> pq;
-
-    auto try_push = [&](int l, int r) {
-        if (l < 0 || r < 0) return;
-        const int32_t rank = find_merge_rank(syms[static_cast<size_t>(l)].piece,
-                                             syms[static_cast<size_t>(r)].piece);
-        if (rank >= 0) {
-            pq.push({rank, l, r,
-                     syms[static_cast<size_t>(l)].piece.size(),
-                     syms[static_cast<size_t>(r)].piece.size()});
-        }
-    };
-
-    for (size_t i = 0; i + 1 < syms.size(); ++i) {
-        try_push(static_cast<int>(i), static_cast<int>(i + 1));
-    }
-
-    while (!pq.empty()) {
-        MergeCandidate c = pq.top();
-        pq.pop();
-        auto& sl = syms[static_cast<size_t>(c.left)];
-        auto& sr = syms[static_cast<size_t>(c.right)];
-        if (!sl.alive || !sr.alive || sl.next != c.right) continue;
-        if (sl.piece.size() != c.left_len || sr.piece.size() != c.right_len) continue;
-
-        sl.piece.append(sr.piece);
-        sr.alive = false;
-        sl.next = sr.next;
-        if (sl.next >= 0) {
-            syms[static_cast<size_t>(sl.next)].prev = c.left;
-        }
-        try_push(sl.prev, c.left);
-        try_push(c.left, sl.next);
-    }
-
-    for (int idx = 0; idx >= 0; idx = syms[static_cast<size_t>(idx)].next) {
-        const auto& piece = syms[static_cast<size_t>(idx)].piece;
-        auto it = token_to_id_.find(piece);
+    auto emit_piece = [&](const char* p, size_t len, std::vector<int32_t>& dst) {
+        lookup_tmp.assign(p, len);
+        auto it = token_to_id_.find(lookup_tmp);
         if (it != token_to_id_.end()) {
-            out.push_back(it->second);
+            dst.push_back(it->second);
         } else {
-            encode_utf8_bytes(piece, out);
+            for (size_t k = 0; k < len; ++k) {
+                const unsigned char b = static_cast<unsigned char>(p[k]);
+                if (byte_tokens_[b] >= 0) dst.push_back(byte_tokens_[b]);
+                else if (unk_id_ >= 0) dst.push_back(unk_id_);
+            }
         }
+    };
+
+    // Exact zero-copy BPE on a single isolated slice [seg_off, seg_off + seg_len)
+    auto encode_chunk = [&](size_t seg_off, size_t seg_len, std::vector<int32_t>& dst) {
+        if (seg_len == 0) return;
+
+        // Fast stack-allocated path for short chunks (<= 32 UTF-8 symbols, 99.9% of words!)
+        // Runs entirely in L1 cache with zero heap allocations and O(1) incremental pair rank updates.
+        if (seg_len <= 64) {
+            BpeSymbol syms[64];
+            int32_t pair_rank[64];
+            int n_syms = 0;
+            for (size_t i = 0; i < seg_len;) {
+                size_t clen = utf8_char_len(static_cast<unsigned char>(base[seg_off + i]));
+                if (i + clen > seg_len) clen = 1;
+                syms[n_syms].off = static_cast<uint32_t>(seg_off + i);
+                syms[n_syms].len = static_cast<uint32_t>(clen);
+                syms[n_syms].prev = n_syms - 1;
+                syms[n_syms].next = -1;
+                if (n_syms > 0) syms[n_syms - 1].next = n_syms;
+                ++n_syms;
+                i += clen;
+            }
+            if (n_syms == 1) {
+                emit_piece(base + syms[0].off, syms[0].len, dst);
+                return;
+            }
+
+            for (int i = 0; i + 1 < n_syms; ++i) {
+                pair_rank[i] = find_merge_rank(
+                    std::string_view(base + syms[i].off, syms[i].len),
+                    std::string_view(base + syms[i + 1].off, syms[i + 1].len));
+            }
+            pair_rank[n_syms - 1] = -1;
+
+            while (true) {
+                int best_l = -1;
+                int32_t best_rank = 0x7FFFFFFF;
+                for (int idx = 0; idx >= 0; idx = syms[idx].next) {
+                    const int32_t r = pair_rank[idx];
+                    if (r >= 0 && r < best_rank) {
+                        best_rank = r;
+                        best_l = idx;
+                    }
+                }
+                if (best_l < 0) break;
+
+                const int r_idx = syms[best_l].next;
+                syms[best_l].len += syms[r_idx].len;
+                const int nxt = syms[r_idx].next;
+                syms[best_l].next = nxt;
+                if (nxt >= 0) syms[nxt].prev = best_l;
+
+                const int prv = syms[best_l].prev;
+                if (prv >= 0) {
+                    pair_rank[prv] = find_merge_rank(
+                        std::string_view(base + syms[prv].off, syms[prv].len),
+                        std::string_view(base + syms[best_l].off, syms[best_l].len));
+                }
+                if (nxt >= 0) {
+                    pair_rank[best_l] = find_merge_rank(
+                        std::string_view(base + syms[best_l].off, syms[best_l].len),
+                        std::string_view(base + syms[nxt].off, syms[nxt].len));
+                } else {
+                    pair_rank[best_l] = -1;
+                }
+            }
+
+            for (int idx = 0; idx >= 0; idx = syms[idx].next) {
+                emit_piece(base + syms[idx].off, syms[idx].len, dst);
+            }
+            return;
+        }
+
+        // General O(N log N) zero-copy flat binary min-heap path for long unsplit spans
+        big_syms.clear();
+        big_syms.reserve(seg_len);
+        for (size_t i = 0; i < seg_len;) {
+            size_t clen = utf8_char_len(static_cast<unsigned char>(base[seg_off + i]));
+            if (i + clen > seg_len) clen = 1;
+            const int32_t idx = static_cast<int32_t>(big_syms.size());
+            if (idx > 0) big_syms[static_cast<size_t>(idx - 1)].next = idx;
+            big_syms.push_back(BpeSymbol{
+                static_cast<uint32_t>(seg_off + i), static_cast<uint32_t>(clen), idx - 1, -1});
+            i += clen;
+        }
+
+        big_heap.clear();
+        big_heap.reserve(big_syms.size() * 2);
+
+        auto try_push = [&](int32_t l, int32_t r) {
+            if (l < 0 || r < 0) return;
+            const auto& sl = big_syms[static_cast<size_t>(l)];
+            const auto& sr = big_syms[static_cast<size_t>(r)];
+            const int32_t rank = find_merge_rank(
+                std::string_view(base + sl.off, sl.len),
+                std::string_view(base + sr.off, sr.len));
+            if (rank >= 0) {
+                heap_push(big_heap, BpeMergeCandidate{rank, l, r, sl.len, sr.len});
+            }
+        };
+
+        for (size_t i = 0; i + 1 < big_syms.size(); ++i) {
+            try_push(static_cast<int32_t>(i), static_cast<int32_t>(i + 1));
+        }
+
+        while (!big_heap.empty()) {
+            const BpeMergeCandidate c = heap_pop(big_heap);
+            auto& sl = big_syms[static_cast<size_t>(c.left)];
+            auto& sr = big_syms[static_cast<size_t>(c.right)];
+            if (sl.len != c.left_len || sr.len != c.right_len || sl.next != c.right) continue;
+
+            sl.len += sr.len;
+            sr.len = 0;
+            sl.next = sr.next;
+            if (sl.next >= 0) {
+                big_syms[static_cast<size_t>(sl.next)].prev = c.left;
+            }
+            try_push(sl.prev, c.left);
+            try_push(c.left, sl.next);
+        }
+
+        for (int32_t idx = 0; idx >= 0; idx = big_syms[static_cast<size_t>(idx)].next) {
+            const auto& s = big_syms[static_cast<size_t>(idx)];
+            emit_piece(base + s.off, s.len, dst);
+        }
+    };
+
+    // Check provably-exact boundary metadata stored in trailing merge_table_ slots
+    const size_t cap = merge_mask_ + 1;
+    const bool has_meta = (merge_table_.size() >= cap + 3 &&
+                           merge_table_[cap + 2].h1 == MERGE_META_MAGIC);
+    if (!has_meta || n <= 64) {
+        encode_chunk(0, n, out);
+        return;
     }
+
+    const uint64_t can_before_sp[4] = {
+        merge_table_[cap + 0].h1, merge_table_[cap + 0].h2,
+        merge_table_[cap + 1].h1, merge_table_[cap + 1].h2
+    };
+    const bool split_nl = (merge_table_[cap + 2].rank == 0);
+
+    WordBpeCache cache;
+    cache.init(std::min<size_t>(n / 4 + 64, 16384));
+
+    auto flush_word = [&](size_t woff, size_t wlen) {
+        if (wlen == 0) return;
+        if (wlen <= 64) {
+            std::string_view wsv(base + woff, wlen);
+            const uint64_t h = hash_sv(wsv);
+            if (const auto* hit = cache.find(base, wsv, h)) {
+                const int32_t* p = cache.tok_pool.data() + hit->tok_off;
+                out.insert(out.end(), p, p + hit->tok_count);
+                return;
+            }
+            const size_t before = out.size();
+            encode_chunk(woff, wlen, out);
+            cache.insert(static_cast<uint32_t>(woff), static_cast<uint16_t>(wlen),
+                         h, out.data() + before, out.size() - before);
+        } else {
+            encode_chunk(woff, wlen, out);
+        }
+    };
+
+    // Split ONLY at mathematically provable zero-cross-merge boundaries!
+    size_t chunk_start = 0;
+    for (size_t i = 1; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(base[i]);
+        if (use_sp_space_ && c == 0xE2 && i + 2 < n &&
+            static_cast<unsigned char>(base[i + 1]) == 0x96 &&
+            static_cast<unsigned char>(base[i + 2]) == 0x81) {
+            const unsigned char prev_b = static_cast<unsigned char>(base[i - 1]);
+            if (!test_bit256(can_before_sp, prev_b)) {
+                flush_word(chunk_start, i - chunk_start);
+                chunk_start = i;
+            }
+            i += 3;
+            continue;
+        }
+        if (split_nl) {
+            const bool cur_nl = (c == '\n');
+            const bool prev_nl = (base[i - 1] == '\n');
+            if (cur_nl != prev_nl) {
+                flush_word(chunk_start, i - chunk_start);
+                chunk_start = i;
+            }
+        }
+        ++i;
+    }
+    flush_word(chunk_start, n - chunk_start);
 }
 
 void Tokenizer::encode_unigram(const std::string& text, std::vector<int32_t>& out) const {
@@ -419,12 +756,15 @@ void Tokenizer::encode_unigram(const std::string& text, std::vector<int32_t>& ou
     std::vector<size_t> best_prev(n + 1, 0);
     best_score[0] = 0.0f;
 
+    std::string sub;
+    sub.reserve(32);
+
     for (size_t i = 0; i < n; ++i) {
         if (best_score[i] < -1e29f) continue;
         const size_t max_len = std::min<size_t>(32, n - i);
         bool matched_any = false;
         for (size_t len = 1; len <= max_len; ++len) {
-            std::string sub = text.substr(i, len);
+            sub.assign(text.data() + i, len);
             auto it = token_to_id_.find(sub);
             if (it != token_to_id_.end()) {
                 matched_any = true;
@@ -468,11 +808,14 @@ void Tokenizer::encode_unigram(const std::string& text, std::vector<int32_t>& ou
 
 void Tokenizer::encode_segment(const std::string& segment, std::vector<int32_t>& out) const {
     if (segment.empty()) return;
-    std::string norm = use_sp_space_ ? replace_all(segment, " ", SP_SPACE) : segment;
-    if (has_merges_) {
-        encode_bpe(norm, out);
+    if (use_sp_space_) {
+        std::string norm;
+        replace_spaces_with_sp(segment, norm);
+        if (has_merges_) encode_bpe(norm, out);
+        else encode_unigram(norm, out);
     } else {
-        encode_unigram(norm, out);
+        if (has_merges_) encode_bpe(segment, out);
+        else encode_unigram(segment, out);
     }
 }
 
@@ -480,31 +823,54 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text,
                                        bool add_bos,
                                        bool parse_special) const {
     std::vector<int32_t> out;
+    out.reserve(text.size() / 3 + 8);
     if (add_bos && bos_id_ >= 0) {
         out.push_back(bos_id_);
     }
     if (text.empty()) return out;
 
     if (!parse_special || special_tokens_.empty()) {
-        std::string s = add_space_prefix_ ? (" " + text) : text;
-        encode_segment(s, out);
+        if (add_space_prefix_) {
+            std::string s;
+            s.reserve(text.size() + 1);
+            s.push_back(' ');
+            s.append(text);
+            encode_segment(s, out);
+        } else {
+            encode_segment(text, out);
+        }
         return out;
     }
 
-    size_t pos = 0;
-    std::string pending;
-    bool at_start = true;
+    // Build 256-bit lookup table for special token first bytes (avoids per-byte hash lookups!)
+    uint64_t special_first[4] = {};
+    for (const auto& [ch, _] : special_by_first_) {
+        set_bit256(special_first, static_cast<unsigned char>(ch));
+    }
 
-    while (pos < text.size()) {
+    const char* data = text.data();
+    const size_t n = text.size();
+    size_t pos = 0;
+    size_t seg_start = 0;
+    bool at_start = true;
+    bool any_special = false;
+    std::string seg_buf;
+
+    while (pos < n) {
+        const unsigned char c = static_cast<unsigned char>(data[pos]);
+        if (!test_bit256(special_first, c)) {
+            ++pos;
+            continue;
+        }
+
         int32_t matched_id = -1;
         size_t matched_len = 0;
-
-        auto it = special_by_first_.find(text[pos]);
+        auto it = special_by_first_.find(data[pos]);
         if (it != special_by_first_.end()) {
             for (size_t sidx : it->second) {
                 const auto& [st, sid] = special_tokens_[sidx];
-                if (pos + st.size() <= text.size() &&
-                    text.compare(pos, st.size(), st) == 0) {
+                if (pos + st.size() <= n &&
+                    std::memcmp(data + pos, st.data(), st.size()) == 0) {
                     matched_id = sid;
                     matched_len = st.size();
                     break; // sorted longest-first
@@ -513,26 +879,40 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text,
         }
 
         if (matched_id >= 0) {
-            if (!pending.empty()) {
-                if (at_start && add_space_prefix_) pending.insert(0, " ");
-                encode_segment(pending, out);
-                pending.clear();
+            any_special = true;
+            if (pos > seg_start) {
+                seg_buf.clear();
+                if (at_start && add_space_prefix_) seg_buf.push_back(' ');
+                seg_buf.append(data + seg_start, pos - seg_start);
+                encode_segment(seg_buf, out);
                 at_start = false;
             }
-            // Avoid duplicating <bos> if explicitly present at position 0
             if (!(matched_id == bos_id_ && out.size() == 1 && out[0] == bos_id_)) {
                 out.push_back(matched_id);
             }
             pos += matched_len;
+            seg_start = pos;
             at_start = false;
         } else {
-            pending.push_back(text[pos++]);
+            ++pos;
         }
     }
 
-    if (!pending.empty()) {
-        if (at_start && add_space_prefix_) pending.insert(0, " ");
-        encode_segment(pending, out);
+    if (!any_special) {
+        if (add_space_prefix_) {
+            seg_buf.clear();
+            seg_buf.reserve(n + 1);
+            seg_buf.push_back(' ');
+            seg_buf.append(data, n);
+            encode_segment(seg_buf, out);
+        } else {
+            encode_segment(text, out);
+        }
+    } else if (n > seg_start) {
+        seg_buf.clear();
+        if (at_start && add_space_prefix_) seg_buf.push_back(' ');
+        seg_buf.append(data + seg_start, n - seg_start);
+        encode_segment(seg_buf, out);
     }
 
     return out;
