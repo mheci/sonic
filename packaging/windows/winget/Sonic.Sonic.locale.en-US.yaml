@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: Sonic.Sonic
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Sonic Contributors
+PublisherUrl: https://github.com/mheci/sonic
+PublisherSupportUrl: https://github.com/mheci/sonic/issues
+PackageName: Sonic
+PackageUrl: https://github.com/mheci/sonic
+License: MIT
+LicenseUrl: https://github.com/mheci/sonic/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Sonic Contributors
+ShortDescription: Local-first native desktop agentic coding harness with WinUI 3, Rust core, per-session sandbox, LSP, and sub-agent swarms.
+Description: >-
+  Sonic is a local-first native desktop agentic coding harness combining a Rust
+  workspace core (sonic CLI, sonic-agentd daemon, LSP engine, parallel code
+  checkers, and per-session native OS sandbox) with a native Windows 11 WinUI 3
+  interface and Inbox Sidebar V2 workflow.
+Moniker: sonic
+Tags:
+  - ai
+  - agent
+  - coding
+  - developer-tools
+  - ide
+  - lsp
+  - rust
+  - sandbox
+  - winui3
+ReleaseNotesUrl: https://github.com/mheci/sonic/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

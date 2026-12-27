@@ -1,0 +1,297 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM_VERSION: "2.41.2"
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Compute release tag and semver
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows Release Artifacts (MSIX + MSI + Portable ZIP)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('gui/SonicStudio.WinUI/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Install WiX Toolset v4 CLI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version "4.*"
+          "$HOME\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Rust Windows release binaries
+        run: cargo build --release -p sonic-cli -p sonic-agentd
+
+      - name: Build SonicStudio.WinUI (Release | x64)
+        run: dotnet build gui/SonicStudio.WinUI/SonicStudio.sln -c Release -p:Platform=x64 --nologo
+
+      - name: Package MSIX, WiX v4 MSI, AppInstaller, and Portable ZIP
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: |
+          & packaging/windows/build-windows-packages.ps1 `
+            -Version "${{ needs.prepare.outputs.version }}" `
+            -Configuration Release `
+            -OutDir dist/release-windows
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/release-windows/Sonic-*.msix
+            dist/release-windows/Sonic-*.msi
+            dist/release-windows/Sonic-*-windows-x64-portable.zip
+            dist/release-windows/Sonic.appinstaller
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux Release Artifacts (.deb + .rpm + Tarball)
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      SONIC_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libasound2-dev \
+            libudev-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release binaries (sonic, sonic-agentd, sonic-linux)
+        run: cargo build --release -p sonic-cli -p sonic-agentd -p sonic-linux
+
+      - name: Install nFPM
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            -o /tmp/nfpm.tar.gz
+          sudo tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build Debian .deb, Fedora .rpm, and Linux portable tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-linux dist/tarball/sonic-${SONIC_VERSION}-linux-x86_64
+          nfpm package --config packaging/debian/nfpm-deb.yaml --packager deb --target dist/release-linux/
+          nfpm package --config packaging/fedora/nfpm-rpm.yaml --packager rpm --target dist/release-linux/
+          cp target/release/sonic target/release/sonic-agentd target/release/sonic-linux \
+            dist/tarball/sonic-${SONIC_VERSION}-linux-x86_64/
+          if [[ -f LICENSE ]]; then
+            cp LICENSE dist/tarball/sonic-${SONIC_VERSION}-linux-x86_64/
+          fi
+          tar -C dist/tarball -czf "dist/release-linux/sonic-${SONIC_VERSION}-linux-x86_64.tar.gz" \
+            "sonic-${SONIC_VERSION}-linux-x86_64"
+
+      - name: Smoke-test .deb in clean debian:stable container
+        run: |
+          docker run --rm -v "${PWD}/dist/release-linux:/pkg:ro" debian:stable bash -euo pipefail -c '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /pkg/sonic_*.deb
+            sonic --version
+            sonic doctor --json
+            sonic-agentd --version
+            sonic-linux --headless-check
+          '
+
+      - name: Smoke-test .rpm in clean fedora:latest container
+        run: |
+          docker run --rm -v "${PWD}/dist/release-linux:/pkg:ro" fedora:latest bash -euo pipefail -c '
+            dnf install -y /pkg/sonic-*.rpm
+            sonic --version
+            sonic doctor --json
+            sonic-agentd --version
+            sonic-linux --headless-check
+          '
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/release-linux/sonic_*.deb
+            dist/release-linux/sonic-*.rpm
+            dist/release-linux/sonic-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  verify-nix:
+    name: Verify NixOS Flake Build
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Check flake and build Sonic
+        run: |
+          nix flake check
+          nix build .#sonic
+          ./result/bin/sonic --version
+          ./result/bin/sonic-agentd --version
+
+  publish-release:
+    name: Attest & Publish GitHub Release
+    needs:
+      - prepare
+      - build-windows
+      - build-linux
+      - verify-nix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets
+
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: release-assets
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: release-assets/sonic-sbom.cdx.json
+          upload-artifact: false
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance for all release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            EXTRA_ARGS=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Sonic ${RELEASE_TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi

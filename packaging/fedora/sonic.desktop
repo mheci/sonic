@@ -1,0 +1,24 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Sonic
+GenericName=Agentic Coding Harness
+Comment=Local-first native desktop agentic coding harness
+Exec=/usr/bin/sonic-linux %u
+TryExec=/usr/bin/sonic-linux
+Icon=sonic
+Terminal=false
+Categories=Development;IDE;
+Keywords=ai;agent;coding;lsp;sandbox;rust;harness;
+MimeType=x-scheme-handler/sonic;application/x-sonic-workspace;
+StartupNotify=true
+StartupWMClass=sonic-linux
+Actions=NewThread;Doctor;
+
+[Desktop Action NewThread]
+Name=New Sonic Thread
+Exec=/usr/bin/sonic-linux sonic://thread/new
+
+[Desktop Action Doctor]
+Name=Run Sonic Doctor
+Exec=/usr/bin/sonic doctor
