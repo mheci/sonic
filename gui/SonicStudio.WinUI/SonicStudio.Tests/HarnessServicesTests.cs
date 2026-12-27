@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using SonicStudio.Core.Models;
 using SonicStudio.Core.Services;
 using Xunit;
@@ -308,5 +310,47 @@ public sealed class HarnessServicesTests
         Assert.Contains(themes.Themes, t => t.Id == "sonic-light");
         Assert.Contains(themes.Themes, t => t.Id == "sonic-high-contrast");
         Assert.Contains(themes.Themes, t => t.Id == "sonic-colorblind");
+    }
+
+    [Fact]
+    public void MainWindowXamlUsesOnlyValidWinUiSymbolsAndDefinedResources()
+    {
+        string repoRoot = RepoLocator.FindRepoRoot();
+        string appXamlPath = Path.Combine(repoRoot, "gui", "SonicStudio.WinUI", "SonicStudio.WinUI", "App.xaml");
+        string mainXamlPath = Path.Combine(repoRoot, "gui", "SonicStudio.WinUI", "SonicStudio.WinUI", "MainWindow.xaml");
+
+        string appXaml = File.ReadAllText(appXamlPath);
+        string mainXaml = File.ReadAllText(mainXamlPath);
+
+        HashSet<string> definedKeys = new(StringComparer.Ordinal);
+        foreach (Match m in Regex.Matches(appXaml, @"x:Key=""(\w+)"""))
+        {
+            definedKeys.Add(m.Groups[1].Value);
+        }
+
+        foreach (Match m in Regex.Matches(mainXaml, @"\{StaticResource\s+(\w+)\}"))
+        {
+            string key = m.Groups[1].Value;
+            Assert.Contains(key, definedKeys);
+        }
+
+        // Known valid Microsoft.UI.Xaml.Controls.Symbol values used by NavigationViewItem Icon="..."
+        HashSet<string> validSymbols = new(StringComparer.Ordinal)
+        {
+            "Mail", "Message", "People", "Repair", "Page2", "Permissions",
+            "Download", "Remote", "Library", "Bookmarks", "Clock",
+            "FourBars", "Flag", "Edit", "Setting", "Home", "Folder",
+            "Document", "Keyboard", "Find", "Play", "Refresh", "Globe"
+        };
+
+        XDocument doc = XDocument.Parse(mainXaml);
+        foreach (XElement item in doc.Descendants().Where(e => e.Name.LocalName == "NavigationViewItem"))
+        {
+            string? iconAttr = item.Attribute("Icon")?.Value;
+            if (!string.IsNullOrWhiteSpace(iconAttr))
+            {
+                Assert.Contains(iconAttr, validSymbols);
+            }
+        }
     }
 }
