@@ -1,0 +1,78 @@
+{
+  "kind": "card",
+  "title": "Quick Workflows",
+  "subtitle": "Active skin: {{theme.name}}",
+  "elevated": true,
+  "children": [
+    {
+      "kind": "col",
+      "gap": "sm",
+      "children": [
+        {
+          "kind": "row",
+          "gap": "xs",
+          "children": [
+            {
+              "kind": "badge",
+              "label": "{{state.last_selected}}",
+              "tone": "accent"
+            },
+            {
+              "kind": "badge",
+              "label": "{{telemetry.tier_mode}}",
+              "tone": "muted"
+            }
+          ]
+        },
+        {
+          "kind": "input",
+          "label": "Target Scope",
+          "placeholder": "Crate, module, or file path...",
+          "value": "",
+          "action_id": "set_focus_scope",
+          "bind": "state.custom_focus"
+        },
+        {
+          "kind": "toggle",
+          "label": "Attach git worktree diff",
+          "checked": true,
+          "action_id": "toggle_include_diff",
+          "bind": "state.include_diff"
+        },
+        {
+          "kind": "divider"
+        },
+        {
+          "kind": "button",
+          "label": "Two-Axis Code Review",
+          "action_id": "launch_code_review",
+          "variant": "primary",
+          "payload": {
+            "emit_prompt": "Run the code-review skill against the current worktree diff along Spec and Engineering Standards axes.",
+            "label": "Code Review"
+          }
+        },
+        {
+          "kind": "button",
+          "label": "Profile CUDA & KV Tiers",
+          "action_id": "launch_cuda_profile",
+          "variant": "secondary",
+          "payload": {
+            "emit_prompt": "Run sonic-bench across GPU_ONLY and GPU_RAM_NVME tiers and analyze decode bandwidth efficiency.",
+            "label": "CUDA Profile"
+          }
+        },
+        {
+          "kind": "button",
+          "label": "Compact Session Context",
+          "action_id": "launch_compact_context",
+          "variant": "ghost",
+          "payload": {
+            "emit_prompt": "Summarize older tool outputs and checkpoint the current conversation branch.",
+            "label": "Compact Context"
+          }
+        }
+      ]
+    }
+  ]
+}

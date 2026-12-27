@@ -1,0 +1,19 @@
+id = "vram-sparkline"
+name = "VRAM & Throughput Sparkline"
+version = "1.0.0"
+description = "Live 3-tier VRAM utilization, KV paging breakdown, and decode tok/s sparkline powered by Sonic's embedded Rhai engine."
+author = "Sonic Team"
+kind = "rhai"
+entry = "main.rhai"
+slot = "inspector"
+panel_title = "GPU & 3-Tier Memory"
+order = 10
+enabled = true
+
+[initial_state]
+vram_history = [5.1, 5.2, 5.3, 5.3, 5.4]
+tok_history = [82.0, 86.5, 88.0, 91.2, 90.4]
+peak_tok_s = 91.2
+show_kv_details = true
+session_tokens = 0
+last_session_id = "boot"
