@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability or enhancement for Sonic
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Roadmap Area
+      options:
+        - Skills & skills.sh Interop
+        - Sub-Agents & Swarm Orchestration
+        - Built-in LSP & Code Checkers
+        - Inbox Sidebar V2 & Composer
+        - Diff, Terminal & Git Workflows
+        - Per-Session Sandbox & Security
+        - Providers, MCP & Memory
+        - WinUI 3 / Linux Rune UI & RTL Localization
+        - Packaging, NixOS & CI/CD
+        - Performance & CUDA Engine
+    validations:
+      required: true
+  - type: input
+    id: roadmap_id
+    attributes:
+      label: Existing Roadmap ID (if applicable)
+      placeholder: "e.g. #214 from docs/ROADMAP.md (leave blank if new)"
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What developer workflow friction does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired UX, CLI flag, API, or architecture.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional trade-offs or workarounds you considered.
