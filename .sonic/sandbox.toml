@@ -1,0 +1,85 @@
+# Sonic Per-Session Project Sandbox Configuration (.sonic/sandbox.toml)
+schema_version = 1
+default_profile = "standard"
+local_only = false
+
+[overlay]
+enabled = true
+strategy = "copy_on_write"
+auto_discard_on_abort = true
+
+[audit]
+enabled = true
+hash_chained = true
+redact_secrets = true
+screen_prompt_injection = true
+sanitize_tool_output = true
+log_path = ".sonic/audit/sandbox-audit.jsonl"
+
+[profiles.strict]
+description = "Maximum confinement: OS container/namespaces, zero network, workspace-only CoW writes, no host secrets."
+os_backend = "auto"
+allow_workspace_write = true
+use_overlay = true
+network_mode = "disabled"
+network_allowlist = []
+env_passthrough = ["PATH", "LANG", "TERM", "RUST_BACKTRACE"]
+redact_secrets = true
+max_execution_ms = 60000
+max_memory_mb = 2048
+max_cpu_seconds = 60
+max_output_bytes = 1048576
+
+[profiles.standard]
+description = "Balanced local development: OS job/namespace confinement, workspace writes, curated network allowlist, secret redaction."
+os_backend = "auto"
+allow_workspace_write = true
+use_overlay = false
+network_mode = "allow_list"
+network_allowlist = [
+    "127.0.0.1",
+    "localhost",
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "api.nuget.org",
+    "registry.npmjs.org",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "github.com",
+    "api.github.com",
+]
+env_passthrough = ["PATH", "LANG", "TERM", "CARGO_HOME", "RUSTUP_HOME", "DOTNET_ROOT", "UV_CACHE_DIR"]
+redact_secrets = true
+max_execution_ms = 180000
+max_memory_mb = 4096
+max_cpu_seconds = 180
+max_output_bytes = 2097152
+
+[profiles.relaxed]
+description = "Trusted local iteration: Job Object/cgroup resource caps, outbound network enabled, full audit logging retained."
+os_backend = "job_object"
+allow_workspace_write = true
+use_overlay = false
+network_mode = "unrestricted"
+network_allowlist = []
+env_passthrough = ["*"]
+redact_secrets = true
+max_execution_ms = 300000
+max_memory_mb = 8192
+max_cpu_seconds = 300
+max_output_bytes = 4194304
+
+[profiles.custom]
+description = "Fine-grained capability overrides customized per session."
+os_backend = "auto"
+allow_workspace_write = true
+use_overlay = true
+network_mode = "localhost_only"
+network_allowlist = ["127.0.0.1", "localhost"]
+env_passthrough = ["PATH", "LANG", "TERM"]
+redact_secrets = true
+max_execution_ms = 120000
+max_memory_mb = 4096
+max_cpu_seconds = 120
+max_output_bytes = 1048576

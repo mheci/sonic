@@ -1,0 +1,78 @@
+# Sonic Per-Project LSP Configuration (.sonic/lsp.toml)
+schema_version = 1
+lazy_start = true
+restart_max_retries = 3
+restart_backoff_ms = 500
+request_timeout_ms = 10000
+
+[servers.rust]
+binary = "rust-analyzer"
+language_ids = ["rust"]
+extensions = ["rs"]
+root_markers = ["Cargo.toml", "Cargo.lock"]
+args = []
+enabled = true
+
+[servers.rust.initialization_options]
+cargo = { allFeatures = false, buildScripts = { enable = true } }
+check = { command = "clippy", extraArgs = ["--all-targets", "--", "-D", "warnings"] }
+procMacro = { enable = true }
+
+[servers.csharp]
+binary = "csharp-ls"
+fallback_binaries = ["OmniSharp"]
+language_ids = ["csharp"]
+extensions = ["cs", "csx"]
+root_markers = ["SonicStudio.sln", "*.sln", "*.csproj"]
+args = ["--solution", "gui/SonicStudio.WinUI/SonicStudio.sln"]
+enabled = true
+
+[servers.cpp]
+binary = "clangd"
+language_ids = ["c", "cpp", "cuda"]
+extensions = ["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cu", "cuh"]
+root_markers = ["compile_commands.json", "CMakeLists.txt"]
+args = [
+    "--background-index",
+    "--clang-tidy",
+    "--header-insertion=iwyu",
+    "--completion-style=detailed",
+    "--compile-commands-dir=build",
+]
+enabled = true
+
+[servers.typescript]
+binary = "typescript-language-server"
+language_ids = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
+extensions = ["ts", "tsx", "js", "jsx", "mjs", "cjs"]
+root_markers = ["tsconfig.json", "package.json", "bun.lock"]
+args = ["--stdio"]
+enabled = true
+
+[servers.nix]
+binary = "nixd"
+language_ids = ["nix"]
+extensions = ["nix"]
+root_markers = ["flake.nix", "flake.lock"]
+args = []
+enabled = true
+
+[servers.yaml]
+binary = "yaml-language-server"
+language_ids = ["yaml"]
+extensions = ["yml", "yaml"]
+root_markers = [".github", "Cargo.toml"]
+args = ["--stdio"]
+enabled = true
+
+[servers.yaml.initialization_options]
+yaml = { validate = true, hover = true, completion = true }
+
+[servers.json]
+binary = "vscode-json-languageserver"
+fallback_binaries = ["jsonls"]
+language_ids = ["json", "jsonc"]
+extensions = ["json", "jsonc"]
+root_markers = ["skills-lock.json", "package.json", "Cargo.toml"]
+args = ["--stdio"]
+enabled = true

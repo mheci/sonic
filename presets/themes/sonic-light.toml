@@ -1,0 +1,61 @@
+id = "sonic-light"
+name = "Sonic Light"
+author = "Sonic Contributors"
+variant = "light"
+version = "1.0.0"
+
+[palette]
+bg = "#F5F8FC"
+surface = "#FFFFFF"
+surface_elevated = "#EBF1F8"
+border = "#CBD6E4"
+text = "#0B1320"
+text_muted = "#4A5A70"
+accent = "#0077B6"
+accent_secondary = "#0284C7"
+success = "#15803D"
+warning = "#B45309"
+danger = "#B91C1C"
+code_bg = "#EEF3F9"
+diff_add = "#DCFCE7"
+diff_del = "#FEE2E2"
+
+[typography]
+font_sans = "Inter"
+font_mono = "Cascadia Code"
+xs = 11.0
+sm = 12.0
+base = 14.0
+md = 15.0
+lg = 18.0
+xl = 22.0
+xxl = 28.0
+display = 36.0
+line_height = 1.5
+mono_line_height = 1.42
+
+[radii]
+none = 0.0
+sm = 4.0
+md = 8.0
+lg = 12.0
+xl = 16.0
+pill = 999.0
+
+[spacing]
+xxs = 2.0
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+xxl = 32.0
+
+[effects]
+glass_opacity = 0.94
+backdrop_blur_px = 10.0
+glow_radius_px = 8.0
+glow_intensity = 0.06
+shadow_elevation = 6.0
+scanline_opacity = 0.0
+animation_speed = 1.0
