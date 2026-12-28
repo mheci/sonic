@@ -3927,6 +3927,25 @@ impl SonicLinuxApp {
                 attached_media_paths.push(p);
             }
         }
+        // Carry forward reference images/media attached earlier in this same session (newest first)
+        // so follow-up prompts like "lookup the reference image" or "find more of her" always work.
+        if let Some(thr) = self.inbox.selected() {
+            for entry in thr.timeline.iter().rev() {
+                if !matches!(entry.kind, TimelineEntryKind::UserPrompt) {
+                    continue;
+                }
+                for att in entry.attachments.iter().rev() {
+                    if att.path.is_empty() {
+                        continue;
+                    }
+                    let pb = PathBuf::from(&att.path);
+                    if pb.is_file() && !attached_media_paths.iter().any(|existing| existing == &pb)
+                    {
+                        attached_media_paths.push(pb);
+                    }
+                }
+            }
+        }
         let media_paths_hint: Vec<String> = attached_media_paths
             .iter()
             .map(|p| p.display().to_string())
@@ -4253,6 +4272,23 @@ impl SonicLinuxApp {
                         );
                         (m, p, default_thinking)
                     });
+                let mut pending_media = extract_media_paths_from_text(&prompt);
+                if let Some(thr) = self.inbox.threads.iter().find(|t| t.id == tid) {
+                    for entry in thr.timeline.iter().rev() {
+                        if !matches!(entry.kind, TimelineEntryKind::UserPrompt) {
+                            continue;
+                        }
+                        for att in entry.attachments.iter().rev() {
+                            if att.path.is_empty() {
+                                continue;
+                            }
+                            let pb = PathBuf::from(&att.path);
+                            if pb.is_file() && !pending_media.iter().any(|e| e == &pb) {
+                                pending_media.push(pb);
+                            }
+                        }
+                    }
+                }
                 Box::new(PendingChatTurn {
                     thread_id: tid,
                     messages,
@@ -4269,7 +4305,7 @@ impl SonicLinuxApp {
                     browseros_mcp_url: self.active_browseros_mcp_url(),
                     browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
                     mcp_servers: convert_desktop_mcp_configs(&self.config.mcp_servers),
-                    attached_media_paths: extract_media_paths_from_text(&prompt),
+                    attached_media_paths: pending_media,
                     blast_radius: self.config.sandbox.blast_radius.clone(),
                     auto_format_on_edit: self.config.auto_format_on_edit,
                     initial_todos: Vec::new(),
@@ -4974,8 +5010,18 @@ impl SonicLinuxApp {
         }
     }
 
-    /// Pastes a screenshot/image directly from the OS clipboard into composer attachments (`Ctrl+Shift+V`).
+    /// Pastes a screenshot/image OR copied file(s) from the OS clipboard into composer attachments
+    /// (`Ctrl+V` when clipboard holds media/files, or explicit `Ctrl+Shift+V`).
     pub fn paste_clipboard_image(&mut self) {
+        if !self.try_paste_clipboard_media(true) {
+            self.last_notice = Some("No image or copied file currently on clipboard.".to_owned());
+        }
+    }
+
+    /// Attempts to attach clipboard files (`CF_HDROP`) or bitmap images silently (`Ctrl+V`).
+    /// Returns `true` if media/file(s) were attached, or `false` if clipboard holds only text
+    /// (allowing normal text paste to proceed unimpeded).
+    pub fn try_paste_clipboard_media(&mut self, report_notice: bool) -> bool {
         let out_dir = dirs::home_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join(".sonic")
@@ -4984,13 +5030,25 @@ impl SonicLinuxApp {
         let _ = std::fs::create_dir_all(&out_dir);
         let dst = out_dir.join(format!("clip-{}.png", Utc::now().format("%Y%m%d-%H%M%S")));
         #[cfg(windows)]
-        let ok = {
+        {
             use std::os::windows::process::CommandExt;
+            let dst_ps = dst.display().to_string().replace('\'', "''");
             let ps_script = format!(
-                "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -ne $img) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} else {{ exit 1 }}",
-                dst.display().to_string().replace('\'', "''")
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {{ \
+                   $files = [System.Windows.Forms.Clipboard]::GetFileDropList(); \
+                   foreach ($f in $files) {{ Write-Output ('FILE:' + $f) }}; \
+                   exit 0 \
+                 }}; \
+                 $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+                 if ($null -ne $img) {{ \
+                   $img.Save('{dst_ps}', [System.Drawing.Imaging.ImageFormat]::Png); \
+                   Write-Output 'IMG'; \
+                   exit 0 \
+                 }}; \
+                 exit 1"
             );
-            std::process::Command::new("powershell")
+            let output = std::process::Command::new("powershell")
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -4999,29 +5057,70 @@ impl SonicLinuxApp {
                     &ps_script,
                 ])
                 .creation_flags(0x0800_0000)
+                .output();
+            if let Ok(out) = output
+                && out.status.success()
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut attached_files = 0usize;
+                for line in stdout.lines() {
+                    if let Some(file_str) = line.trim().strip_prefix("FILE:") {
+                        let p = PathBuf::from(file_str.trim());
+                        if p.is_file() {
+                            self.attach_local_file(&p);
+                            attached_files += 1;
+                        }
+                    }
+                }
+                if attached_files > 0 {
+                    let _ = std::fs::remove_file(&dst);
+                    if report_notice && attached_files > 1 {
+                        self.last_notice = Some(format!(
+                            "Attached {attached_files} copied file(s) from clipboard."
+                        ));
+                    }
+                    return true;
+                }
+                if dst.is_file() {
+                    let pill = format!("@{}", dst.display());
+                    if !self.context_pills.contains(&pill) {
+                        self.context_pills.push(pill);
+                    }
+                    self.last_notice =
+                        Some("Pasted clipboard image into composer attachments.".to_owned());
+                    return true;
+                }
+            }
+            let _ = std::fs::remove_file(&dst);
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = report_notice;
+            let ok = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "wl-paste -t image/png > '{}' || xclip -selection clipboard -t image/png -o > '{}'",
+                        dst.display(),
+                        dst.display()
+                    ),
+                ])
                 .status()
                 .map(|s| s.success())
-                .unwrap_or(false)
-        };
-        #[cfg(not(windows))]
-        let ok = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &format!("wl-paste -t image/png > '{}' || xclip -selection clipboard -t image/png -o > '{}'", dst.display(), dst.display()),
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if ok && dst.is_file() {
-            let pill = dst.display().to_string();
-            if !self.context_pills.contains(&pill) {
-                self.context_pills.push(pill);
+                .unwrap_or(false);
+            if ok && dst.is_file() {
+                let pill = format!("@{}", dst.display());
+                if !self.context_pills.contains(&pill) {
+                    self.context_pills.push(pill);
+                }
+                self.last_notice =
+                    Some("Pasted clipboard image into composer attachments.".to_owned());
+                true
+            } else {
+                let _ = std::fs::remove_file(&dst);
+                false
             }
-            self.last_notice = Some("Pasted clipboard image into composer attachments.".to_owned());
-        } else {
-            let _ = std::fs::remove_file(&dst);
-            self.last_notice = Some("No image currently on clipboard.".to_owned());
         }
     }
 

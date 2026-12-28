@@ -870,13 +870,29 @@ impl InboxState {
         let Ok(doc) = serde_json::from_str::<PersistedInboxSessions>(&raw) else {
             return inbox;
         };
-        for thr in &doc.threads {
+        let mut max_seq = doc.threads.len();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut deduped_threads = Vec::with_capacity(doc.threads.len());
+        for mut thr in doc.threads {
+            if let Some(num) = thr
+                .id
+                .strip_prefix("thr-local-")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                max_seq = max_seq.max(num);
+            }
+            if !seen_ids.insert(thr.id.clone()) {
+                max_seq += 1;
+                thr.id = format!("thr-local-{max_seq}");
+                seen_ids.insert(thr.id.clone());
+            }
             if !thr.project.is_empty() && !inbox.projects.iter().any(|p| p == &thr.project) {
                 inbox.projects.push(thr.project.clone());
             }
+            deduped_threads.push(thr);
         }
-        inbox.next_seq = doc.threads.len() + 1;
-        inbox.threads = doc.threads;
+        inbox.next_seq = max_seq + 1;
+        inbox.threads = deduped_threads;
         if inbox.threads.iter().any(|t| t.id == doc.selected_id) {
             inbox.selected_id = doc.selected_id;
         } else if let Some(first) = inbox.threads.first() {

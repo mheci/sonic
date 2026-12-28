@@ -166,6 +166,18 @@ fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.paste_clipboard_image();
                 return true;
             }
+            if ev.mods.ctrl
+                && !ev.mods.shift
+                && ch.eq_ignore_ascii_case("v")
+                && s.center_view == CenterView::Session
+                && !s.palette_open
+                && !s.onboarding.open
+                && !s.session_find_open
+                && !s.search_bar_open
+                && s.try_paste_clipboard_media(false)
+            {
+                return true;
+            }
             if ev.mods.ctrl && ev.mods.shift && ch.eq_ignore_ascii_case("s") {
                 let kind = s.split_pane.unwrap_or(SplitPaneKind::Files);
                 if s.center_view != CenterView::Session {

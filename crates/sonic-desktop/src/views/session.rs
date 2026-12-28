@@ -3444,6 +3444,13 @@ fn render_pending_question_card(s: &SonicLinuxApp, t: &SonicTokens, q: &PendingQ
             .center_y();
         for (idx, opt) in q.options.iter().enumerate() {
             let answer_val = opt.label.clone();
+            let low = answer_val.to_ascii_lowercase();
+            let is_attach_option = low.contains("attach")
+                || low.contains("upload")
+                || low.contains("select image")
+                || low.contains("pick image")
+                || low.contains("choose image")
+                || low.contains("choose file");
             opts_row = opts_row.child(
                 col()
                     .key(format!("question-opt-{idx}"))
@@ -3459,8 +3466,23 @@ fn render_pending_question_card(s: &SonicLinuxApp, t: &SonicTokens, q: &PendingQ
                     .fill(t.panel_subtle)
                     .border(t.hairline_width, t.accent.alpha(0.4))
                     .hover(t.hover)
-                    .on_press(move |app: &mut SonicLinuxApp| {
-                        app.answer_pending_question(&answer_val);
+                    .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                        if is_attach_option {
+                            let opts = FileDialogOptions {
+                                title: "Attach Reference Image or File".into(),
+                                ..Default::default()
+                            };
+                            tx.open_file(opts, |app: &mut SonicLinuxApp, res, _| {
+                                if let Ok(Some(path)) = res {
+                                    app.attach_local_file(&path);
+                                    app.answer_pending_question(
+                                        "Attached the reference image — please look it up now.",
+                                    );
+                                }
+                            });
+                        } else {
+                            app.answer_pending_question(&answer_val);
+                        }
                     })
                     .child(
                         text(opt.label.clone())
@@ -3518,6 +3540,42 @@ fn render_pending_question_card(s: &SonicLinuxApp, t: &SonicTokens, q: &PendingQ
                                     app.answer_pending_question(&ans);
                                 }),
                         ),
+                )
+                .child(
+                    row()
+                        .key("question-attach-file-btn")
+                        .role("button")
+                        .label("Attach image or file to answer")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(9.0)
+                        .py(6.0)
+                        .gap(4.0)
+                        .radius(8.0)
+                        .fill(t.panel_subtle)
+                        .border(t.hairline_width, t.border_strong)
+                        .hover(t.hover)
+                        .center_y()
+                        .on_press(|_app: &mut SonicLinuxApp, tx: &mut Tx| {
+                            let opts = FileDialogOptions {
+                                title: "Attach Reference Image or File".into(),
+                                ..Default::default()
+                            };
+                            tx.open_file(opts, |app: &mut SonicLinuxApp, res, _| {
+                                if let Ok(Some(path)) = res {
+                                    app.attach_local_file(&path);
+                                    let ans = if app.question_answer_input.text.trim().is_empty() {
+                                        "Attached the reference image — please look it up now."
+                                            .to_owned()
+                                    } else {
+                                        app.question_answer_input.text.clone()
+                                    };
+                                    app.answer_pending_question(&ans);
+                                }
+                            });
+                        })
+                        .child(svg_icon(&icons::PLUS, 12.0, t.accent))
+                        .child(text("Attach file").font(t.text_xs()).color(t.text).nowrap()),
                 )
                 .child(pill_button(
                     t,

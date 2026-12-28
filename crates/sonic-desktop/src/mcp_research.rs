@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sonic_agent::{
     McpClient, McpServerConfig, McpToolApprovalPolicy, McpTransportConfig, detect_browsers,
-    enrich_browseros_mcp_live, invoke_browseros_mcp_run,
+    enrich_browseros_mcp_live,
 };
 use tokio::sync::Mutex;
 
@@ -2745,6 +2745,46 @@ fn detect_raster_image_magic(data: &[u8]) -> Option<(&'static str, &'static str)
     None
 }
 
+/// Detects generic meta-queries that refer to an attached image rather than naming a visual subject
+/// (e.g. "visually similar to the provided image", "more pictures of this person").
+pub(crate) fn is_referential_image_query(q: &str) -> bool {
+    let low = q.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    const META_PHRASES: &[&str] = &[
+        "provided image",
+        "attached image",
+        "reference image",
+        "given image",
+        "uploaded image",
+        "this image",
+        "the image",
+        "this photo",
+        "the photo",
+        "this picture",
+        "this person",
+        "same person",
+        "this woman",
+        "same woman",
+        "this girl",
+        "same girl",
+        "this man",
+        "same man",
+        "more pictures of her",
+        "more pics of her",
+        "more photos of her",
+        "more pictures of him",
+        "more pics of him",
+        "visually similar to",
+        "similar to this",
+        "similar to the",
+        "image.jpg",
+        "image.png",
+    ];
+    META_PHRASES.iter().any(|p| low.contains(p))
+}
+
 async fn exec_find_similar_images(
     call: &ParsedToolCall,
     policy: &ThreadSandboxPolicy,
@@ -2784,31 +2824,63 @@ async fn exec_find_similar_images(
         .map(|n| n.clamp(1, 12) as usize)
         .unwrap_or(6);
 
-    // If neither path, url, nor query was supplied, auto-use the latest attached image if any!
-    let fallback_attached: Option<String> =
-        if raw_path.is_none() && raw_url.is_none() && raw_query.is_none() {
-            ctx.attached_media_paths
-                .first()
-                .map(|p| p.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-    let effective_path = raw_path.or(fallback_attached.as_deref());
+    let referential_query = raw_query.is_some_and(is_referential_image_query);
+    let clean_text_query = raw_query.filter(|q| !is_referential_image_query(q));
 
-    if effective_path.is_none() && raw_url.is_none() && raw_query.is_none() {
+    // Resolve path / url cleanly via shared validator, and auto-bind the session's reference image
+    // whenever no concrete text query was given OR the query refers to the attached image!
+    let mut resolved_local_owned: Option<String> = None;
+    let mut resolved_url_owned: Option<String> = None;
+    if raw_path.is_some() || raw_url.is_some() || clean_text_query.is_none() || referential_query {
+        match crate::reverse_image::resolve_reference_image_input(
+            raw_path,
+            raw_url,
+            workspace_root,
+            ctx,
+        ) {
+            Ok(crate::reverse_image::ResolvedImageInput::LocalPath(p)) => {
+                resolved_local_owned = Some(p);
+            }
+            Ok(crate::reverse_image::ResolvedImageInput::PublicUrl(u)) => {
+                resolved_url_owned = Some(u);
+            }
+            Err(err_msg) => {
+                // If we have NO concrete non-referential text query either, fail fast instead
+                // of searching Bing for literal words like "visually similar to the provided image"!
+                if clean_text_query.is_none() {
+                    return ToolExecutionOutcome {
+                        tool_name: call.name.clone(),
+                        target: raw_path
+                            .or(raw_url)
+                            .or(raw_query)
+                            .unwrap_or("<no image>")
+                            .to_owned(),
+                        allowed: false,
+                        exit_ok: false,
+                        output: err_msg,
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    };
+                }
+            }
+        }
+    }
+    let effective_path = resolved_local_owned.as_deref();
+    let effective_url = resolved_url_owned.as_deref();
+
+    if effective_path.is_none() && effective_url.is_none() && clean_text_query.is_none() {
         return ToolExecutionOutcome {
             tool_name: call.name.clone(),
             target: "<empty>".to_owned(),
             allowed: false,
             exit_ok: false,
-            output: "Provide `query` (style/subject description), `path` (local image), or `url` for `find_similar_images`.".to_owned(),
+            output: "Provide a descriptive `query` (style/subject/person name), `path` (local image), or `url` for `find_similar_images`.".to_owned(),
             duration_ms: t0.elapsed().as_millis() as u64,
         };
     }
 
-    let target_label = raw_query
-        .or(effective_path)
-        .or(raw_url)
+    let target_label = effective_path
+        .or(clean_text_query)
+        .or(effective_url)
         .unwrap_or("similar images")
         .to_owned();
 
@@ -2829,7 +2901,7 @@ async fn exec_find_similar_images(
     let mut candidates: Vec<SimilarImageCandidate> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    if let Some(q) = raw_query {
+    if let Some(q) = clean_text_query {
         query_terms.push(q.to_owned());
     }
 
@@ -2854,11 +2926,11 @@ async fn exec_find_similar_images(
         }
     }
 
-    // 1. Visual similarity search via live BrowserOS MCP (Google Lens Visual Matches + Yandex Similar Images)
-    if local_path.is_some() || raw_url.is_some() {
+    // 1. Visual similarity search via live BrowserOS MCP (parallel Google Lens + Yandex Similar + Bing Visual)
+    if local_path.is_some() || effective_url.is_some() {
         let query_jpeg: Option<Vec<u8>> = if let Some(ref lp) = local_path {
             prepare_compact_query_jpeg(lp).await
-        } else if let Some(u) = raw_url
+        } else if let Some(u) = effective_url
             && let Ok(parsed) = url::Url::parse(u)
             && parsed
                 .host_str()
@@ -2877,8 +2949,13 @@ async fn exec_find_similar_images(
         };
 
         if let Some(bos_url) = resolve_live_browseros_url(ctx).await {
-            let (bos_candidates, bos_tags) =
-                run_browseros_similar_images(&bos_url, query_jpeg.as_deref(), raw_url).await;
+            let (bos_candidates, bos_tags) = run_browseros_similar_images(
+                &ctx.mcp_pool,
+                &bos_url,
+                query_jpeg.as_deref(),
+                effective_url,
+            )
+            .await;
             discovered_tags.extend(bos_tags);
             candidates.extend(bos_candidates);
         }
@@ -3114,6 +3191,7 @@ pub(crate) async fn download_and_stage_candidate(
 }
 
 async fn run_browseros_similar_images(
+    pool: &McpSessionPool,
     mcp_url: &str,
     query_jpeg: Option<&[u8]>,
     public_url: Option<&str>,
@@ -3136,106 +3214,131 @@ const isBotGate = async (p) => {{
 }};
 
 const task = await neo.createTask('sonic-similar-images');
-const page = await task.newPage();
 
-try {{
-  // 1. Google Lens Visual Matches (high-res similar artwork/photo thumbnails + source links)
+const runLens = async () => {{
+  const page = await task.newPage();
+  const res = {{ tags: [], items: [] }};
   try {{
     if (publicUrl && !imgBuf) {{
-      await page.goto('https://lens.google.com/uploadbyurl?url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-      await page.waitForTimeout(3800);
+      await page.goto('https://lens.google.com/uploadbyurl?url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 18000 }});
+      await page.waitForTimeout(3500);
     }} else if (imgBuf) {{
-      await page.goto('https://www.google.com/imghp?hl=en', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-      await page.waitForTimeout(900);
+      await page.goto('https://www.google.com/imghp?hl=en', {{ waitUntil: 'domcontentloaded', timeout: 18000 }});
+      await page.waitForTimeout(800);
       if (!(await isBotGate(page))) {{
         const lensBtn = page.locator('[aria-label*="Search by image" i], [data-base-lens-url], div[role="button"][aria-label*="image" i]').first();
-        if (await lensBtn.count() > 0) {{ await lensBtn.click({{ timeout: 5000 }}).catch(() => {{}}); await page.waitForTimeout(800); }}
+        if (await lensBtn.count() > 0) {{ await lensBtn.click({{ timeout: 4500 }}).catch(() => {{}}); await page.waitForTimeout(700); }}
         const fi = page.locator('input[type="file"]').first();
         if (await fi.count() > 0) {{
           await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
-          await page.waitForTimeout(4800);
+          await page.waitForTimeout(4500);
         }}
       }}
     }}
     if (!(await isBotGate(page))) {{
+      await page.mouse.wheel(0, 600).catch(() => {{}});
+      await page.waitForTimeout(800);
       const lensData = await page.evaluate(() => {{
         const items = [];
         const tags = [];
+        const ignoreTag = (s) => {{
+          const l = s.toLowerCase();
+          return l.includes('google') || l.includes('visual match') || l.includes('exact match')
+            || l.includes('feedback') || l.includes('search results') || l.includes('date range')
+            || l.includes('ai mode') || l.includes('ai overview') || l.includes('my ad centre')
+            || l === 'shared' || l.includes('something went wrong') || l.includes('footer links')
+            || l.includes('choose what you') || l.includes('filters') || l.includes('sign in');
+        }};
         for (const el of document.querySelectorAll('h1, h2, [role="heading"], [data-entityname]')) {{
           const t = (el.innerText || '').trim();
-          if (t.length > 2 && t.length < 70 && !t.toLowerCase().includes('google') && !t.toLowerCase().includes('visual match')) tags.push(t);
+          if (t.length > 2 && t.length < 70 && !ignoreTag(t)) tags.push(t);
         }}
         for (const a of document.querySelectorAll('a[href^="http"]')) {{
           const href = a.href || '';
-          if (!href || href.includes('google.com') || href.includes('gstatic.com')) continue;
-          const img = a.querySelector('img');
+          if (!href || href.includes('google.com') || href.includes('gstatic.com') || href.includes('googleusercontent.com')) continue;
+          const img = a.querySelector('img') || a.closest('div')?.querySelector('img');
           if (!img) continue;
           const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
           if (!src.startsWith('http://') && !src.startsWith('https://')) continue;
-          if ((img.naturalWidth || 0) > 0 && img.naturalWidth < 120) continue;
+          if ((img.naturalWidth || 0) > 0 && img.naturalWidth < 110) continue;
           const title = (a.innerText || img.alt || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
           items.push({{ title: title.slice(0, 120), imageUrl: src, sourceUrl: href, engine: 'Google Lens' }});
-          if (items.length >= 12) break;
+          if (items.length >= 14) break;
         }}
         return {{ tags: tags.slice(0, 8), items }};
       }});
-      out.tags.push(...(lensData.tags || []));
-      out.items.push(...(lensData.items || []));
+      res.tags.push(...(lensData.tags || []));
+      res.items.push(...(lensData.items || []));
     }}
-  }} catch (_) {{}}
+  }} catch (_) {{}} finally {{ await page.close().catch(() => {{}}); }}
+  return res;
+}};
 
-  // 2. Yandex Images Similar Images if we still want more visual matches
-  if (out.items.length < 6) {{
-    try {{
-      if (publicUrl && !imgBuf) {{
-        await page.goto('https://yandex.com/images/search?rpt=imageview&url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-        await page.waitForTimeout(3500);
-      }} else if (imgBuf) {{
-        await page.goto('https://yandex.com/images/', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-        await page.waitForTimeout(1000);
-        if (!(await isBotGate(page))) {{
-          const camBtn = page.locator('button[aria-label*="image" i], .input__cbir-button, .cbir-icon').first();
-          if (await camBtn.count() > 0) {{ await camBtn.click({{ timeout: 4000 }}).catch(() => {{}}); await page.waitForTimeout(800); }}
-          const fi = page.locator('input[type="file"]').first();
-          if (await fi.count() > 0) {{
-            await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
-            await page.waitForTimeout(4200);
-          }}
+const runYandex = async () => {{
+  const page = await task.newPage();
+  const res = {{ tags: [], items: [] }};
+  try {{
+    if (publicUrl && !imgBuf) {{
+      await page.goto('https://yandex.com/images/search?rpt=imageview&url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 18000 }});
+      await page.waitForTimeout(3500);
+    }} else if (imgBuf) {{
+      await page.goto('https://yandex.com/images/', {{ waitUntil: 'domcontentloaded', timeout: 18000 }});
+      await page.waitForTimeout(900);
+      if (!(await isBotGate(page))) {{
+        const camBtn = page.locator('button[aria-label*="image" i], button[aria-label*="Search by image" i], .input__cbir-button, .cbir-icon, [data-testid*="cbir"]').first();
+        if (await camBtn.count() > 0) {{ await camBtn.click({{ timeout: 4000 }}).catch(() => {{}}); await page.waitForTimeout(700); }}
+        const fi = page.locator('input[type="file"]').first();
+        if (await fi.count() > 0) {{
+          await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
+          await page.waitForTimeout(4400);
         }}
       }}
-      if (!(await isBotGate(page))) {{
-        const yData = await page.evaluate(() => {{
-          const tags = Array.from(document.querySelectorAll('.CbirTags a, .Tags-Item, [class*="CbirObject"] a'))
-            .map(a => (a.innerText || '').trim()).filter(t => t.length > 1 && t.length < 70).slice(0, 8);
-          const items = [];
-          for (const card of document.querySelectorAll('.CbirSimilar-Thumb, .CbirSimilar a, .serp-item, [class*="Similar"] a')) {{
-            const a = card.tagName === 'A' ? card : card.querySelector('a[href]');
-            const img = card.querySelector('img');
-            if (!img) continue;
-            const src = img.currentSrc || img.src || '';
-            if (!src.startsWith('http://') && !src.startsWith('https://')) continue;
-            const href = (a && a.href && a.href.startsWith('http')) ? a.href : src;
-            const title = (img.alt || card.innerText || '').replace(/\s+/g, ' ').trim();
-            items.push({{ title: title.slice(0, 120), imageUrl: src, sourceUrl: href, engine: 'Yandex Similar' }});
-            if (items.length >= 12) break;
-          }}
-          return {{ tags, items }};
-        }});
-        out.tags.push(...(yData.tags || []));
-        out.items.push(...(yData.items || []));
+    }}
+    if (!(await isBotGate(page))) {{
+      const simTab = page.locator('a:has-text("Similar"), [role="tab"]:has-text("Similar"), .CbirNavigation-Item:has-text("Similar")').first();
+      if (await simTab.count() > 0) {{
+        await simTab.click({{ timeout: 3000 }}).catch(() => {{}});
+        await page.waitForTimeout(2200);
       }}
-    }} catch (_) {{}}
-  }}
-}} finally {{
-  await page.close().catch(() => {{}});
-}}
+      await page.mouse.wheel(0, 500).catch(() => {{}});
+      await page.waitForTimeout(700);
+      const yData = await page.evaluate(() => {{
+        const tags = Array.from(document.querySelectorAll('.CbirTags a, .Tags-Item, [class*="CbirObject"] a'))
+          .map(a => (a.innerText || '').trim()).filter(t => t.length > 1 && t.length < 70).slice(0, 8);
+        const items = [];
+        const seen = new Set();
+        for (const card of document.querySelectorAll('.CbirSimilar-Thumb, .CbirSimilar a, .serp-item, [class*="Similar"] a, .JustifierRowLayout-Item')) {{
+          const a = card.tagName === 'A' ? card : card.querySelector('a[href]');
+          const img = card.querySelector('img');
+          if (!img) continue;
+          const src = img.currentSrc || img.src || '';
+          if (!src.startsWith('http://') && !src.startsWith('https://')) continue;
+          if (seen.has(src)) continue;
+          seen.add(src);
+          const href = (a && a.href && a.href.startsWith('http') && !a.href.includes('yandex.')) ? a.href : src;
+          const title = (img.alt || card.innerText || 'Yandex visual match').replace(/\s+/g, ' ').trim();
+          items.push({{ title: title.slice(0, 120), imageUrl: src, sourceUrl: href, engine: 'Yandex Similar' }});
+          if (items.length >= 14) break;
+        }}
+        return {{ tags, items }};
+      }});
+      res.tags.push(...(yData.tags || []));
+      res.items.push(...(yData.items || []));
+    }}
+  }} catch (_) {{}} finally {{ await page.close().catch(() => {{}}); }}
+  return res;
+}};
+
+const [lensRes, yandexRes] = await Promise.all([runLens(), runYandex()]);
+out.tags.push(...lensRes.tags, ...yandexRes.tags);
+out.items.push(...yandexRes.items, ...lensRes.items);
 return out;
 "#
     );
 
     let Ok(Ok(raw_val)) = tokio::time::timeout(
-        Duration::from_secs(55),
-        invoke_browseros_mcp_run(mcp_url, &js),
+        Duration::from_secs(48),
+        call_browseros_persistent(pool, mcp_url, &js),
     )
     .await
     else {
@@ -3358,7 +3461,7 @@ async fn fetch_bing_image_candidates(
     max_items: usize,
 ) -> Vec<SimilarImageCandidate> {
     let url = format!(
-        "https://www.bing.com/images/search?q={}&form=HDRSC3&first=1",
+        "https://www.bing.com/images/search?q={}&form=HDRSC3&first=1&adlt=off",
         percent_encode_url(query)
     );
     let Ok(resp) = http
@@ -3368,6 +3471,7 @@ async fn fetch_bing_image_candidates(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
         )
         .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Cookie", "SRCHHPGUSR=ADLT=OFF&NRSLT=35")
         .timeout(Duration::from_secs(12))
         .send()
         .await
@@ -3389,7 +3493,7 @@ async fn fetch_ddg_image_candidates(
     max_items: usize,
 ) -> Vec<SimilarImageCandidate> {
     let landing = format!(
-        "https://duckduckgo.com/?q={}&iax=images&ia=images",
+        "https://duckduckgo.com/?q={}&iax=images&ia=images&kp=-2",
         percent_encode_url(query)
     );
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -3414,7 +3518,7 @@ async fn fetch_ddg_image_candidates(
         return Vec::new();
     };
     let api_url = format!(
-        "https://duckduckgo.com/i.js?l=us-en&o=json&q={}&vqd={}&f=,,,&p=1",
+        "https://duckduckgo.com/i.js?l=us-en&o=json&q={}&vqd={}&f=,,,&p=-1",
         percent_encode_url(query),
         percent_encode_url(&vqd)
     );

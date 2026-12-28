@@ -129,6 +129,105 @@ struct CachedReverseReport {
     report: String,
 }
 
+/// Resolved reference-image input (either an existing local file or a validated `http(s)://` URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedImageInput {
+    LocalPath(String),
+    PublicUrl(String),
+}
+
+fn is_valid_http_image_url(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return false;
+    }
+    url::Url::parse(trimmed)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| !h.is_empty() && h.contains('.')))
+        .unwrap_or(false)
+}
+
+fn newest_existing_attached_media(ctx: &ToolExecutionContext) -> Option<String> {
+    ctx.attached_media_paths
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Validates and resolves `path` / `url` arguments for image lookup tools.
+///
+/// - Rejects hallucinated non-URL placeholders like `"image.jpg"` when passed in `url` or `path`.
+/// - Automatically resolves missing or placeholder paths to the latest attached media file in the
+///   session (`ctx.attached_media_paths`), preventing bogus `url=image.jpg` browser lookups.
+pub(crate) fn resolve_reference_image_input(
+    raw_path: Option<&str>,
+    raw_url: Option<&str>,
+    workspace_root: &Path,
+    ctx: &ToolExecutionContext,
+) -> Result<ResolvedImageInput, String> {
+    // 1. Valid explicit http(s):// URL takes priority when no local path was given.
+    if let Some(u) = raw_url
+        && is_valid_http_image_url(u)
+    {
+        return Ok(ResolvedImageInput::PublicUrl(u.trim().to_owned()));
+    }
+    if let Some(p) = raw_path
+        && is_valid_http_image_url(p)
+    {
+        return Ok(ResolvedImageInput::PublicUrl(p.trim().to_owned()));
+    }
+
+    // 2. Explicit local path candidate (also catches models passing a local path or filename inside `url`).
+    let path_cand = raw_path
+        .or(raw_url)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(p) = path_cand {
+        let pb = Path::new(p);
+        if pb.is_file() {
+            return Ok(ResolvedImageInput::LocalPath(p.to_owned()));
+        }
+        let joined = workspace_root.join(pb);
+        if joined.is_file() {
+            return Ok(ResolvedImageInput::LocalPath(
+                joined.to_string_lossy().into_owned(),
+            ));
+        }
+        // Check if `p` matches the filename of an attached media file in this session.
+        let p_fname = pb.file_name().and_then(|n| n.to_str());
+        if let Some(fname) = p_fname
+            && let Some(matched) = ctx.attached_media_paths.iter().find(|att| {
+                att.is_file()
+                    && att
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(fname))
+            })
+        {
+            return Ok(ResolvedImageInput::LocalPath(
+                matched.to_string_lossy().into_owned(),
+            ));
+        }
+        // Hallucinated placeholder like "image.jpg" / "attached_image.png" -> auto-bind session attachment!
+        if let Some(attached) = newest_existing_attached_media(ctx) {
+            return Ok(ResolvedImageInput::LocalPath(attached));
+        }
+        return Err(format!(
+            "No reference image file found for `{p}` (it does not exist on disk, is not a valid `http(s)://` URL, and no image is attached to this session yet). Do NOT retry with guessed filenames like `image.jpg` — ask the user to attach the image using the `+` button, `Ctrl+V`, or `Ctrl+Shift+V`."
+        ));
+    }
+
+    // 3. Neither path nor url provided -> auto-use latest attached media in session.
+    if let Some(attached) = newest_existing_attached_media(ctx) {
+        return Ok(ResolvedImageInput::LocalPath(attached));
+    }
+
+    Err(
+        "No image is attached to this session and neither `path` nor a valid `http(s)://` `url` was provided. Ask the user to attach the reference image using the `+` button, `Ctrl+V`, or `Ctrl+Shift+V`."
+            .to_owned(),
+    )
+}
+
 /// Main entry point for Sonic's upgraded 1000X `reverse_image_search` tool.
 pub async fn exec_reverse_image_search_1000x(
     call: &ParsedToolCall,
@@ -183,29 +282,29 @@ pub async fn exec_reverse_image_search_1000x(
         })
         .unwrap_or_default();
 
-    // Auto-use latest attached image when neither path nor url was explicitly passed
-    let fallback_attached = if raw_path.is_none() && raw_url.is_none() {
-        ctx.attached_media_paths
-            .first()
-            .map(|p| p.to_string_lossy().into_owned())
-    } else {
-        None
+    let resolved = match resolve_reference_image_input(raw_path, raw_url, workspace_root, ctx) {
+        Ok(r) => r,
+        Err(msg) => {
+            return ToolExecutionOutcome {
+                tool_name: "reverse_image_search".to_owned(),
+                target: raw_path.or(raw_url).unwrap_or("<no image>").to_owned(),
+                allowed: false,
+                exit_ok: false,
+                output: msg,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
     };
-    let effective_path = raw_path.or(fallback_attached.as_deref());
+    let (effective_path_owned, effective_url_owned): (Option<String>, Option<String>) =
+        match resolved {
+            ResolvedImageInput::LocalPath(p) => (Some(p), None),
+            ResolvedImageInput::PublicUrl(u) => (None, Some(u)),
+        };
+    let effective_path = effective_path_owned.as_deref();
+    let raw_url = effective_url_owned.as_deref();
 
     let use_all = requested_engines.is_empty() || requested_engines.iter().any(|e| e == "all");
     let want_engine = |name: &str| use_all || requested_engines.iter().any(|e| e == name);
-
-    if effective_path.is_none() && raw_url.is_none() {
-        return ToolExecutionOutcome {
-            tool_name: "reverse_image_search".to_owned(),
-            target: "<empty>".to_owned(),
-            allowed: false,
-            exit_ok: false,
-            output: "Provide either `path` (local image/video frame) or `url` (public image URL) for `reverse_image_search`.".to_owned(),
-            duration_ms: t0.elapsed().as_millis() as u64,
-        };
-    }
 
     let target_label = effective_path.or(raw_url).unwrap_or("image").to_owned();
     let mut local_path: Option<PathBuf> = None;
@@ -942,7 +1041,9 @@ const runOne = async (eng) => {{
           return l.includes('google') || l.includes('visual match') || l.includes('exact match')
             || l.includes('feedback') || l.includes('search results') || l.includes('date range')
             || l.includes('ai mode') || l.includes('ai overview') || l.includes('notable visual')
-            || l === 'shared' || l.includes('filters') || l.includes('sign in') || l.includes('accessibility');
+            || l === 'shared' || l.includes('filters') || l.includes('sign in') || l.includes('accessibility')
+            || l.includes('something went wrong') || l.includes('footer links') || l.includes('my ad centre')
+            || l.includes('choose what you');
         }};
         for (const h of document.querySelectorAll('h1, h2, [role="heading"], [data-entityname]')) {{
           const t = (h.innerText || '').trim();
@@ -2112,6 +2213,66 @@ mod tests {
             min_dhash_distance(0b1010_1100, (0b1111_0000, 0b1010_1101)),
             1
         );
+    }
+
+    #[test]
+    fn rejects_placeholder_image_names_and_auto_resolves_session_attachments() {
+        let ws = std::env::temp_dir();
+        let empty_ctx = ToolExecutionContext::default();
+
+        // Bogus placeholder like "image.jpg" in `url` or `path` with no attachment must fail fast!
+        assert!(resolve_reference_image_input(None, Some("image.jpg"), &ws, &empty_ctx).is_err());
+        assert!(resolve_reference_image_input(Some("image.jpg"), None, &ws, &empty_ctx).is_err());
+        assert!(resolve_reference_image_input(None, None, &ws, &empty_ctx).is_err());
+
+        // Real https URL succeeds directly.
+        assert_eq!(
+            resolve_reference_image_input(
+                None,
+                Some("https://example.com/photo.jpg"),
+                &ws,
+                &empty_ctx
+            )
+            .expect("valid https url"),
+            ResolvedImageInput::PublicUrl("https://example.com/photo.jpg".to_owned())
+        );
+
+        // With an attached file in session context, hallucinated "image.jpg" OR omitted args
+        // transparently bind to the real attached reference image!
+        let tmp_img = ws.join("sonic_test_ref_img.jpg");
+        std::fs::write(&tmp_img, b"\xFF\xD8\xFF\xE0test").expect("write temp file");
+        let attached_ctx = ToolExecutionContext {
+            attached_media_paths: vec![tmp_img.clone()],
+            ..ToolExecutionContext::default()
+        };
+        let expected = ResolvedImageInput::LocalPath(tmp_img.to_string_lossy().into_owned());
+        assert_eq!(
+            resolve_reference_image_input(None, Some("image.jpg"), &ws, &attached_ctx)
+                .expect("auto-resolve bogus url to attachment"),
+            expected
+        );
+        assert_eq!(
+            resolve_reference_image_input(Some("image.jpg"), None, &ws, &attached_ctx)
+                .expect("auto-resolve bogus path to attachment"),
+            expected
+        );
+        assert_eq!(
+            resolve_reference_image_input(None, None, &ws, &attached_ctx)
+                .expect("auto-resolve omitted args to attachment"),
+            expected
+        );
+        let _ = std::fs::remove_file(&tmp_img);
+
+        // Referential meta-query classifier prevents searching Bing for literal words.
+        assert!(crate::mcp_research::is_referential_image_query(
+            "visually similar to the provided image"
+        ));
+        assert!(crate::mcp_research::is_referential_image_query(
+            "more pictures of this person"
+        ));
+        assert!(!crate::mcp_research::is_referential_image_query(
+            "dark fantasy oil painting portrait"
+        ));
     }
 
     /// Live benchmark of Sonic's 1000X parallel 8-engine reverse image search!
