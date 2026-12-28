@@ -1034,10 +1034,53 @@ pub fn icon_btn<S: 'static>(
         ))
 }
 
-/// Renders Markdown prose (headings, bold, inline code, lists, syntax-highlighted fenced blocks)
-/// using `rune-kit`'s native parser & highlighter with full native text selection (`Ctrl+C`)
-/// and high-contrast scaled typography, memoized by content & theme so window resizes never
-/// re-parse or re-highlight unchanged messages.
+/// Opens an `http://` or `https://` URL in the user's default system web browser.
+pub fn open_url_in_default_browser(url: &str) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    }
+}
+
+/// Opens a local file or folder in the host OS default viewer / file manager.
+pub fn open_path_in_os(path: &std::path::Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Renders Markdown prose (headings, bold, inline code, lists, syntax-highlighted fenced blocks,
+/// and clickable inline links) using `rune-kit`'s native parser & highlighter with full native
+/// text selection (`Ctrl+C`) and high-contrast scaled typography, memoized by content & theme
+/// so window resizes never re-parse or re-highlight unchanged messages.
 #[must_use]
 pub fn render_markdown(t: &SonicTokens, key: impl Into<String>, source: &str) -> El {
     let key_str = key.into();
@@ -1049,12 +1092,26 @@ pub fn render_markdown(t: &SonicTokens, key: impl Into<String>, source: &str) ->
             Markdown::new(source)
                 .selectable(true)
                 .copy_source(true)
+                .on_link_tx(|app: &mut crate::state::SonicLinuxApp, href: &str, tx| {
+                    let url = href.trim();
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        open_url_in_default_browser(url);
+                        tx.copy(url.to_owned());
+                        app.last_notice = Some(format!("Opened link: {url}"));
+                    } else {
+                        let p = std::path::Path::new(url);
+                        if p.is_file() {
+                            open_path_in_os(p);
+                            app.last_notice = Some(format!("Opened file: {}", p.display()));
+                        }
+                    }
+                })
                 .render(&md_style),
         )
     })
 }
 
-/// Renders live-streaming Markdown prose with native text selection and zero re-parse stutter.
+/// Renders live-streaming Markdown prose with native text selection, clickable links, and zero re-parse stutter.
 #[must_use]
 pub fn render_streaming_markdown(t: &SonicTokens, key: impl Into<String>, source: &str) -> El {
     let md_style = markdown_style(t);
@@ -1063,6 +1120,14 @@ pub fn render_streaming_markdown(t: &SonicTokens, key: impl Into<String>, source
             .streaming(true)
             .selectable(true)
             .copy_source(true)
+            .on_link_tx(|app: &mut crate::state::SonicLinuxApp, href: &str, tx| {
+                let url = href.trim();
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    open_url_in_default_browser(url);
+                    tx.copy(url.to_owned());
+                    app.last_notice = Some(format!("Opened link: {url}"));
+                }
+            })
             .render(&md_style),
     )
 }

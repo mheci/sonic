@@ -320,6 +320,64 @@ pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
         }
     }
 
+    // 4. Fallback for small local LLMs that emit fenced ```json {"name": "...", "arguments": {...}}```
+    //    instead of `<tool_call>...</tool_call>`.
+    if found.is_empty() {
+        cursor = 0;
+        while let Some(rel) = response[cursor..].find("```json") {
+            let start = cursor + rel;
+            let after = &response[start + "```json".len()..];
+            if let Some(end_rel) = after.find("```") {
+                let inner = after[..end_rel].trim();
+                if let Some(parsed) = parse_repaired_tool_payload(inner, inner)
+                    && parsed
+                        .name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && parsed.arguments.is_object()
+                    && inner.contains("\"arguments\"")
+                {
+                    found.push((start, parsed));
+                }
+                cursor = start + "```json".len() + end_rel + 3;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 5. Fallback for bare `call:tool_name{...}` emitted without `<|call>` wrapper.
+    if found.is_empty() {
+        for line in response.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("call:")
+                && let Some(brace_idx) = rest.find('{')
+            {
+                let name = rest[..brace_idx].trim();
+                let raw_args = rest[brace_idx..].trim();
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    let repaired = repair_json_str(raw_args);
+                    if let Ok(args) = serde_json::from_str::<Value>(&repaired)
+                        && args.is_object()
+                    {
+                        found.push((
+                            0,
+                            ParsedToolCall {
+                                name: name.to_owned(),
+                                arguments: args,
+                                raw_block: trimmed.to_owned(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     found.sort_by_key(|(pos, _)| *pos);
     found.into_iter().map(|(_, call)| call).collect()
 }

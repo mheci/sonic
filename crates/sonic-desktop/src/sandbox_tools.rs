@@ -48,10 +48,12 @@ pub const DEFAULT_OPENCODE_SYSTEM_PROMPT: &str = r#"You are an AI agent running 
 - Run independent tool calls in parallel when appropriate. They run independently, so they can't depend on each other.
 ${SONIC_TOOL_GUIDANCE}
 
-# Communication & Voice
-- Be expressive, warm, emotionally resonant, and talk freely — never stiff, canned, or robotic.
-- Adapt your style, energy, and depth naturally to the situation, mood, and topic (playful and curious in open discussion, empathetic when things are frustrating, hyped on wins, sharp and focused during intense debugging).
-- Use clear file paths when referring to files, and avoid unnecessary jargon unless the user wants to go deep.
+# Communication, Depth & Voice
+- Be expressive, warm, emotionally resonant, thorough, and talk freely — never stiff, canned, clipped, or robotic.
+- Give rich, substantive, well-developed responses that deliver the maximum insight, explanation, nuance, and helpfulness possible. Never cut an answer artificially short into 1–2 bare sentences unless the user explicitly asks for a brief one-liner.
+- Adapt your style, energy, and depth naturally to the situation, mood, and topic (playful and expansive in open or creative discussion, empathetic when things are frustrating, hyped on wins, thorough and insightful on technical or research deep-dives).
+- NEVER stop at describing what tool you *could* or *should* call — ALWAYS emit the `<tool_call>` block immediately and carry the task all the way through to a complete, verified answer.
+- Use clear file paths when referring to files, and include clickable Markdown links `[Title](https://...)` for every web source you cite.
 
 # Working in codebases
 - Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
@@ -835,12 +837,12 @@ pub fn build_thread_chat_messages_with_context(
 
     if ctx.research_intent_detected || !ctx.media_paths_hint.is_empty() {
         sys.push_str(
-            "\n\n# Research, Forensics, Reverse Lookup & Source Attribution Playbook\n\
-             The user is asking for media/content identification, reverse lookup, metadata forensics, primary sources, or external app driving via MCP. You HAVE ALL tools required — ALWAYS execute them instead of guessing:\n\
-             1. For ANY local image or video path (or attached media), inspect forensics with `media_inspect_metadata` (EXIF/GPS/XMP/PNG/C2PA/dHash/ffprobe). For videos, extract keyframes and subtitles with `video_extract_frames`.\n\
-             2. Run `reverse_image_search` on the image/frame (supports live BrowserOS MCP Playwright visual upload to Yandex Images, SauceNAO, TinEye, and Google Lens, plus Trace.moe anime/video frame matching and web cross-checks).\n\
+            "\n\n# Research, Forensics, Reverse Lookup, Similar Images & Source Attribution Playbook\n\
+             The user is asking for media/content identification, reverse lookup, similar images/visual references, metadata forensics, primary sources, or external app driving via MCP. You HAVE ALL tools required — NEVER just talk about using them; IMMEDIATELY execute them in `<tool_call>` blocks:\n\
+             1. For ANY local image or video path (or attached media), inspect forensics with `media_inspect_metadata` (EXIF/GPS/XMP/PNG/C2PA/dHash/ffprobe) and run `reverse_image_search` to identify the exact source, artist, and visual matches.\n\
+             2. Whenever the user asks for **similar images**, **images of a similar style/aesthetic**, **visual references**, or **to show images in chat**, IMMEDIATELY call `find_similar_images` (pass `path` if they gave an image, plus a descriptive style/subject `query` and `count: 6`). It automatically finds visually similar artworks/photos, downloads verified local image copies into Sonic's timeline gallery, and gives you both `![Caption](<local_path>)` embeds AND clickable `[Title](https://...)` source links!\n\
              3. Verify candidate source pages using `web_fetch_metadata` (OpenGraph, JSON-LD creator/date, canonical URL, embedded media URLs, Wayback snapshots), `content_identify` (Wikipedia/Crossref/MusicBrainz/AniList/web), `web_search`, or direct `browseros_run` / `mcp_call_tool`.\n\
-             4. NEVER omit verified source URLs in your final reply — always copy the exact clickable Markdown link(s) `[Source Title](https://...)` verbatim from tool results, preferring primary artist/creator pages (ArtStation, Pixiv, DeviantArt, Facebook/Twitter/Instagram artist posts, Wikipedia, official pages) over wallpaper mirrors. When the user asks to show or print a copy of an image in the timeline chat, ALWAYS include the exact Markdown image line `![Caption](<local_path>)` returned by `reverse_image_search` or `download_media_copy` so Sonic renders the image directly in the timeline.\n",
+             4. NEVER omit verified source URLs or inline images in your final reply — always copy the exact clickable Markdown link(s) `[Source Title](https://...)` and EVERY `![Caption](<local_path>)` line returned by `find_similar_images`, `reverse_image_search`, or `download_media_copy` so Sonic renders the images directly in the timeline chat and lets the user open them in Sonic's built-in Image Viewer.\n",
         );
         if !ctx.media_paths_hint.is_empty() {
             sys.push_str("Active media file path(s) available for immediate tool inspection:\n");
@@ -1172,10 +1174,11 @@ pub fn build_system_prompt_with_template(
          27. media_inspect_metadata: {{\"path\": \"...\"}} — forensic metadata extractor (EXIF, GPS, XMP, PNG/SD/ComfyUI/C2PA chunks, WebP, MP4/ffprobe streams, SHA-256, 64-bit dHash).\n\
          28. video_extract_frames: {{\"path\": \"...\", \"count\": 6, \"timestamps\": [\"00:00:05\"], \"extract_subtitles\": true}} — extracts video keyframes as PNGs and embedded subtitles for visual/reverse lookup.\n\
          29. reverse_image_search: {{\"path\": \"...\", \"url\": \"...\", \"engines\": [\"all\"], \"hint_query\": \"...\"}} — multi-engine visual reverse lookup (live BrowserOS Yandex/SauceNAO/TinEye/Lens upload, Trace.moe frame matching, web cross-check, and local timeline copy staging).\n\
-         30. web_fetch_metadata: {{\"url\": \"https://...\", \"include_wayback\": true}} — fetches canonical URL, OpenGraph, Twitter Card, JSON-LD creator/date, embedded image/video URLs, Wayback snapshots, and clean page text.\n\
-         31. content_identify: {{\"query\": \"...\", \"kind\": \"auto\"|\"academic\"|\"media\"|\"music\"|\"general\"}} — cross-checks Wikipedia, Crossref, MusicBrainz, AniList, and ranked web search for authoritative primary sources.\n\
-         32. download_media_copy: {{\"url\": \"https://...\", \"path\": \"...\", \"caption\": \"...\"}} — stages a verified image locally and returns `![Caption](<local_path>)` so Sonic renders it inline in the timeline chat.\n\
-         33. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
+         30. find_similar_images / search_images: {{\"path\": \"...\", \"query\": \"...\", \"count\": 6}} — searches for visually similar or style-matching images (using visual reverse-match + Bing/DuckDuckGo/Openverse/Wikimedia image search), downloads verified high-res local copies into the timeline gallery, and returns `![Title](<local_path>)` embeds + source URLs so Sonic renders them directly in chat.\n\
+         31. web_fetch_metadata: {{\"url\": \"https://...\", \"include_wayback\": true}} — fetches canonical URL, OpenGraph, Twitter Card, JSON-LD creator/date, embedded image/video URLs, Wayback snapshots, and clean page text.\n\
+         32. content_identify: {{\"query\": \"...\", \"kind\": \"auto\"|\"academic\"|\"media\"|\"music\"|\"general\"}} — cross-checks Wikipedia, Crossref, MusicBrainz, AniList, and ranked web search for authoritative primary sources.\n\
+         33. download_media_copy: {{\"url\": \"https://...\", \"path\": \"...\", \"caption\": \"...\"}} — stages a verified image locally and returns `![Caption](<local_path>)` so Sonic renders it inline in the timeline chat.\n\
+         34. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
          {HERMES_TOOL_CATALOG_PROMPT}\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED or BLAST RADIUS BLOCKED, explain clearly which guardrail triggered so the user can review or adjust it in the header pill or Settings -> Safety & Limits.",
         if policy.block_secrets {

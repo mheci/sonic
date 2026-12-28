@@ -7,6 +7,7 @@
 //!   anchored per-session Effective-Capabilities sandbox popover
 
 pub mod drawer;
+pub mod image_viewer;
 pub mod onboarding;
 pub mod opencode_views;
 pub mod panels;
@@ -157,6 +158,11 @@ pub fn workbench_view(s: &SonicLinuxApp, cx: &mut Cx<SonicLinuxApp>) -> El {
     // First-run Onboarding / Model Setup modal
     if s.onboarding.open {
         root = root.child(onboarding::render_onboarding_modal(s, t));
+    }
+
+    // Full-fledged built-in native GPU Image Viewer lightbox (topmost overlay)
+    if s.image_viewer.open {
+        root = root.child(image_viewer::render_image_viewer_overlay(s, t));
     }
 
     root

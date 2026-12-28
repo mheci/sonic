@@ -164,7 +164,7 @@ impl Default for LocalEngineConfig {
             context_window_k: 128,
             gpu_offload: GpuOffloadTier::RamGpu,
             max_concurrent_streams: 4,
-            temperature: 0.0,
+            temperature: 0.6,
             enable_thinking: false,
             max_output_tokens: default_max_output_tokens(),
             load_vision_projector: false,

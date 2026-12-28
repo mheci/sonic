@@ -383,6 +383,78 @@ impl Default for OnboardingState {
 /// Unified desktop application alias for `sonic-desktop`.
 pub type SonicDesktopApp = SonicLinuxApp;
 
+/// Single gallery entry displayed inside Sonic's built-in native GPU Image Viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerImageItem {
+    pub path: PathBuf,
+    pub title: String,
+    pub source_url: Option<String>,
+}
+
+/// Complete state for Sonic's full-fledged built-in native GPU Image Viewer lightbox.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageViewerState {
+    pub open: bool,
+    pub items: Vec<ViewerImageItem>,
+    pub index: usize,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub pan_drag_origin: Option<(f32, f32)>,
+    /// Clockwise 90-degree increments (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
+    pub rotation_quarters: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub inspector_open: bool,
+    pub cached_info: Option<crate::mcp_research::QuickImageInfo>,
+}
+
+impl Default for ImageViewerState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            items: Vec::new(),
+            index: 0,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            pan_drag_origin: None,
+            rotation_quarters: 0,
+            flip_h: false,
+            flip_v: false,
+            inspector_open: false,
+            cached_info: None,
+        }
+    }
+}
+
+impl ImageViewerState {
+    #[must_use]
+    pub fn current(&self) -> Option<&ViewerImageItem> {
+        self.items.get(self.index)
+    }
+
+    pub fn refresh_info(&mut self) {
+        self.cached_info = self.current().map(|it| {
+            let mut info = crate::mcp_research::inspect_image_quick_info(&it.path);
+            if info.source_url.is_none() {
+                info.source_url = it.source_url.clone();
+            }
+            info
+        });
+    }
+
+    pub fn reset_transform(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.pan_drag_origin = None;
+        self.rotation_quarters = 0;
+        self.flip_h = false;
+        self.flip_v = false;
+    }
+}
+
 /// Complete live or headless state of the `sonic-desktop` Rune application.
 pub struct SonicLinuxApp {
     pub workspace_root: PathBuf,
@@ -497,10 +569,14 @@ pub struct SonicLinuxApp {
     pub convert_profile_idx: usize,
     pub convert_running: bool,
     pub convert_status: Option<String>,
+    /// Built-in native GPU Image Viewer state (gallery, zoom/pan, rotate/flip, metadata inspector).
+    pub image_viewer: ImageViewerState,
     /// Shared GPU-accelerated Rune image cache for inline timeline media rendering.
     pub image_cache: rune::ImageCache,
     /// Strong handle retention for timeline images so decoded GPU textures stay warm across frames.
     pub retained_images: std::sync::Mutex<std::collections::HashMap<PathBuf, rune::Image>>,
+    /// Strong handle retention for high-resolution Image Viewer GPU textures.
+    pub retained_viewer_images: std::sync::Mutex<std::collections::HashMap<PathBuf, rune::Image>>,
     fts_index: Option<SessionFtsIndex>,
     bridge: Option<DaemonBridge>,
 }
@@ -637,8 +713,10 @@ impl SonicLinuxApp {
             convert_profile_idx: 1,
             convert_running: false,
             convert_status: None,
+            image_viewer: ImageViewerState::default(),
             image_cache: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             retained_images: std::sync::Mutex::new(std::collections::HashMap::new()),
+            retained_viewer_images: std::sync::Mutex::new(std::collections::HashMap::new()),
             fts_index: SessionFtsIndex::open_in_memory().ok(),
             bridge: None,
         }
@@ -730,6 +808,9 @@ impl SonicLinuxApp {
         if let Ok(mut map) = self.retained_images.lock() {
             map.clear();
         }
+        if let Ok(mut map) = self.retained_viewer_images.lock() {
+            map.clear();
+        }
         self.bridge = Some(DaemonBridge::spawn(
             self.runtime.agentd_url.clone(),
             self.runtime.server_url.clone(),
@@ -752,13 +833,173 @@ impl SonicLinuxApp {
                 return existing.clone();
             }
             let img = self.image_cache.file_scaled(path, size_pt, 2.0);
-            if map.len() >= 48 {
+            if map.len() >= 64 {
                 map.clear();
             }
             map.insert(key, img.clone());
             return img;
         }
         self.image_cache.file_scaled(path, size_pt, 2.0)
+    }
+
+    /// Returns a high-resolution GPU-cached `rune::Image` handle for the full-screen Image Viewer.
+    #[must_use]
+    pub fn load_viewer_image(&self, path: &Path) -> rune::Image {
+        let key = path.to_path_buf();
+        if let Ok(mut map) = self.retained_viewer_images.lock() {
+            if let Some(existing) = map.get(&key) {
+                return existing.clone();
+            }
+            let img = self.image_cache.file_scaled(path, 1440.0, 2.0);
+            if map.len() >= 24 {
+                map.clear();
+            }
+            map.insert(key, img.clone());
+            return img;
+        }
+        self.image_cache.file_scaled(path, 1440.0, 2.0)
+    }
+
+    /// Opens Sonic's built-in full-screen GPU Image Viewer with a gallery of images.
+    pub fn open_image_viewer(&mut self, items: Vec<ViewerImageItem>, start_index: usize) {
+        let valid: Vec<ViewerImageItem> = items.into_iter().filter(|i| i.path.is_file()).collect();
+        if valid.is_empty() {
+            self.last_notice = Some("Image file is no longer available on disk.".to_owned());
+            return;
+        }
+        let clamped_idx = start_index.min(valid.len().saturating_sub(1));
+        self.image_viewer.open = true;
+        self.image_viewer.items = valid;
+        self.image_viewer.index = clamped_idx;
+        self.image_viewer.reset_transform();
+        self.image_viewer.refresh_info();
+        self.palette_open = false;
+        self.capabilities_popover_open = false;
+        self.model_picker_open = false;
+        self.context_popover_open = false;
+        self.project_picker_open = false;
+    }
+
+    pub fn close_image_viewer(&mut self) {
+        self.image_viewer.open = false;
+        self.image_viewer.pan_drag_origin = None;
+    }
+
+    pub fn viewer_select(&mut self, index: usize) {
+        if index < self.image_viewer.items.len() {
+            self.image_viewer.index = index;
+            self.image_viewer.reset_transform();
+            self.image_viewer.refresh_info();
+        }
+    }
+
+    pub fn viewer_step(&mut self, delta: isize) {
+        let len = self.image_viewer.items.len();
+        if len <= 1 {
+            return;
+        }
+        let next = ((self.image_viewer.index as isize + delta).rem_euclid(len as isize)) as usize;
+        self.viewer_select(next);
+    }
+
+    pub fn viewer_zoom_in(&mut self) {
+        self.image_viewer.zoom = (self.image_viewer.zoom * 1.25).clamp(0.25, 4.0);
+    }
+
+    pub fn viewer_zoom_out(&mut self) {
+        self.image_viewer.zoom = (self.image_viewer.zoom / 1.25).clamp(0.25, 4.0);
+        if self.image_viewer.zoom <= 1.01 {
+            self.image_viewer.pan_x = 0.0;
+            self.image_viewer.pan_y = 0.0;
+        }
+    }
+
+    pub fn viewer_set_zoom(&mut self, zoom: f32) {
+        self.image_viewer.zoom = zoom.clamp(0.25, 4.0);
+        if self.image_viewer.zoom <= 1.01 {
+            self.image_viewer.pan_x = 0.0;
+            self.image_viewer.pan_y = 0.0;
+        }
+    }
+
+    pub fn viewer_reset_transform(&mut self) {
+        self.image_viewer.reset_transform();
+    }
+
+    pub fn viewer_rotate_cw(&mut self) {
+        self.image_viewer.rotation_quarters = (self.image_viewer.rotation_quarters + 1) % 4;
+    }
+
+    pub fn viewer_rotate_ccw(&mut self) {
+        self.image_viewer.rotation_quarters = (self.image_viewer.rotation_quarters + 3) % 4;
+    }
+
+    pub fn viewer_toggle_flip_h(&mut self) {
+        self.image_viewer.flip_h = !self.image_viewer.flip_h;
+    }
+
+    pub fn viewer_toggle_flip_v(&mut self) {
+        self.image_viewer.flip_v = !self.image_viewer.flip_v;
+    }
+
+    pub fn viewer_toggle_inspector(&mut self) {
+        self.image_viewer.inspector_open = !self.image_viewer.inspector_open;
+        if self.image_viewer.inspector_open && self.image_viewer.cached_info.is_none() {
+            self.image_viewer.refresh_info();
+        }
+    }
+
+    pub fn viewer_handle_drag(&mut self, drag: &rune::Drag) {
+        match drag.phase {
+            rune::Phase::Down => {
+                self.image_viewer.pan_drag_origin =
+                    Some((self.image_viewer.pan_x, self.image_viewer.pan_y));
+            }
+            rune::Phase::Move => {
+                if let Some((ox, oy)) = self.image_viewer.pan_drag_origin {
+                    self.image_viewer.pan_x = (ox + drag.dx).clamp(-1600.0, 1600.0);
+                    self.image_viewer.pan_y = (oy + drag.dy).clamp(-1200.0, 1200.0);
+                }
+            }
+            rune::Phase::Up => {
+                if let Some((ox, oy)) = self.image_viewer.pan_drag_origin.take() {
+                    self.image_viewer.pan_x = (ox + drag.dx).clamp(-1600.0, 1600.0);
+                    self.image_viewer.pan_y = (oy + drag.dy).clamp(-1200.0, 1200.0);
+                }
+            }
+        }
+    }
+
+    /// Saves a copy of the currently viewed image to a user-chosen path.
+    pub fn viewer_save_current_to(&mut self, dest: &Path) {
+        let Some(item) = self.image_viewer.current().cloned() else {
+            return;
+        };
+        match std::fs::copy(&item.path, dest) {
+            Ok(_) => {
+                self.last_notice = Some(format!("Saved image copy to {}", dest.display()));
+            }
+            Err(e) => {
+                self.last_notice = Some(format!("Failed to save image copy: {e}"));
+            }
+        }
+    }
+
+    /// Attaches the currently viewed image to the composer with a ready-to-send prompt to
+    /// discover and display visually similar images directly in the timeline.
+    pub fn viewer_find_similar_current(&mut self) {
+        let Some(item) = self.image_viewer.current().cloned() else {
+            return;
+        };
+        self.close_image_viewer();
+        self.attach_local_file(&item.path);
+        self.composer = TextEdit::new(
+            "Find 6 images with a similar visual style, mood, and composition to this image and show them directly in the timeline.",
+        );
+        self.center_view = CenterView::Session;
+        self.last_notice = Some(
+            "Attached image to composer — press Enter to find and show similar images.".to_owned(),
+        );
     }
 
     /// Rune `poll` hook: drains async events from the local daemon bridge.

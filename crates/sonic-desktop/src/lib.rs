@@ -43,6 +43,65 @@ fn on_poll(s: &mut SonicLinuxApp, _secs: f64, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut SonicLinuxApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // When the full-screen native GPU Image Viewer is open, route viewer shortcuts first.
+    if s.image_viewer.open {
+        match &ev.key {
+            Key::Escape => {
+                s.close_image_viewer();
+                return true;
+            }
+            Key::Left => {
+                s.viewer_step(-1);
+                return true;
+            }
+            Key::Right => {
+                s.viewer_step(1);
+                return true;
+            }
+            Key::Text(ch) if !ev.mods.ctrl => match ch.as_str() {
+                "+" | "=" => {
+                    s.viewer_zoom_in();
+                    return true;
+                }
+                "-" | "_" => {
+                    s.viewer_zoom_out();
+                    return true;
+                }
+                "0" => {
+                    s.viewer_reset_transform();
+                    return true;
+                }
+                "1" => {
+                    s.viewer_set_zoom(1.0);
+                    return true;
+                }
+                "r" => {
+                    s.viewer_rotate_cw();
+                    return true;
+                }
+                "R" => {
+                    s.viewer_rotate_ccw();
+                    return true;
+                }
+                "h" | "H" => {
+                    s.viewer_toggle_flip_h();
+                    return true;
+                }
+                "v" | "V" => {
+                    s.viewer_toggle_flip_v();
+                    return true;
+                }
+                "i" | "I" => {
+                    s.viewer_toggle_inspector();
+                    return true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        return false;
+    }
+
     match &ev.key {
         Key::Escape => {
             if s.palette_open
@@ -423,6 +482,35 @@ fn scene_settings_mcp(app: &mut SonicLinuxApp) {
     app.settings_section = crate::config::SettingsSection::Mcp;
 }
 
+fn scene_image_viewer(app: &mut SonicLinuxApp) {
+    app.select_thread("thr-desktop-shell");
+    let demo_img = std::path::PathBuf::from(r"D:\images\f175004920.jpg");
+    let items = if demo_img.is_file() {
+        vec![
+            crate::state::ViewerImageItem {
+                path: demo_img.clone(),
+                title: "The Red Witch — Victor Sales".to_owned(),
+                source_url: Some("https://www.artstation.com/artwork/lVY1zG".to_owned()),
+            },
+            crate::state::ViewerImageItem {
+                path: demo_img,
+                title: "Dark Fantasy Oil Study".to_owned(),
+                source_url: Some("https://www.artstation.com/vsalesv".to_owned()),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+    if !items.is_empty() {
+        for it in &items {
+            let _ = app.load_viewer_image(&it.path).wait();
+            let _ = app.load_timeline_image(&it.path, 96.0).wait();
+        }
+        app.open_image_viewer(items, 0);
+        app.image_viewer.inspector_open = true;
+    }
+}
+
 type SceneInit = fn(&mut SonicLinuxApp);
 
 const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
@@ -431,6 +519,7 @@ const HEADLESS_SCENES: &[(&str, SceneInit)] = &[
     ("settings-sandbox", scene_settings_sandbox),
     ("settings-projects", scene_settings_projects),
     ("settings-mcp", scene_settings_mcp),
+    ("image-viewer", scene_image_viewer),
     ("session", scene_session),
     ("approval", scene_approval),
     ("drawer", scene_drawer),
@@ -1705,7 +1794,7 @@ mod tests {
         assert!(!cfg.enable_thinking);
         assert!(!cfg.load_vision_projector);
         assert!(cfg.speculative_mtp_tree);
-        assert!((cfg.temperature - 0.0).abs() < f32::EPSILON);
+        assert!((cfg.temperature - 0.6).abs() < f32::EPSILON);
 
         let tmp = std::env::temp_dir().join(format!("sonic_flags_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);

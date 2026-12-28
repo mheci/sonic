@@ -29,8 +29,11 @@ use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
 
 use crate::config::BlastRadiusConfig;
 use crate::harness::{DiagSeverity, DiagnosticItem};
-use crate::inbox::ThreadSandboxPolicy;
-use crate::mcp_research::McpSessionPool;
+use crate::inbox::{ThreadNetworkPolicy, ThreadSandboxPolicy};
+use crate::mcp_research::{
+    MarkdownImageEmbed, McpSessionPool, detect_research_or_identification_intent,
+    detect_similar_images_intent, extract_markdown_image_embeds,
+};
 use crate::opencode_parity::{
     BackgroundJobInfo, BackgroundJobManager, BackgroundJobStatus, PendingQuestion, QuestionOption,
     SnapshotFileEntry, TodoItem, TurnSnapshot, TurnSnapshotCollector, parse_all_tool_calls,
@@ -2019,6 +2022,8 @@ pub fn build_permission_request(
         | "web_search"
         | "network_check"
         | "reverse_image_search"
+        | "find_similar_images"
+        | "search_images"
         | "web_fetch_metadata"
         | "content_identify"
         | "download_media_copy" => {
@@ -2434,6 +2439,184 @@ async fn run_sonic_convert_cli(
     }
 }
 
+/// Detects when a local LLM narrated an intent to use a tool (e.g. "I can use the web tool /
+/// reverse_image_search to look that up...") and stopped instead of emitting a `<tool_call>`.
+/// Returns a targeted continuation instruction telling the model exactly how to proceed.
+#[must_use]
+pub fn detect_stalled_tool_intent(
+    reply: &str,
+    user_prompt: &str,
+    tools_executed: usize,
+    has_media: bool,
+) -> Option<String> {
+    let clean = strip_thought_tags_for_display(reply);
+    let lower = clean.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // If the model already produced a substantial final answer after running tools, do not disturb.
+    let wants_similar = detect_similar_images_intent(user_prompt, has_media);
+    let wants_research = detect_research_or_identification_intent(user_prompt, has_media);
+
+    const TOOL_NAMES: &[&str] = &[
+        "reverse_image_search",
+        "find_similar_images",
+        "search_images",
+        "download_media_copy",
+        "media_inspect_metadata",
+        "video_extract_frames",
+        "web_search",
+        "web_fetch_metadata",
+        "content_identify",
+        "browseros_run",
+        "mcp_call_tool",
+        "mcp_list_servers",
+        "http_get",
+        "read_file",
+        "grep_files",
+        "run_command",
+    ];
+    let mentions_tool_name = TOOL_NAMES.iter().any(|t| lower.contains(t));
+
+    const DEFERRED_INTENT_PHRASES: &[&str] = &[
+        "i can use ",
+        "i could use ",
+        "i'll use ",
+        "i will use ",
+        "let me use ",
+        "let me look ",
+        "let me search",
+        "let me check",
+        "let me find",
+        "let me fetch",
+        "let me run ",
+        "i'll look ",
+        "i'll search",
+        "i'll check",
+        "i'll find",
+        "i'll fetch",
+        "i will search",
+        "i will look",
+        "i will fetch",
+        "i can search",
+        "i can look up",
+        "i can look this up",
+        "i can run ",
+        "i can fetch",
+        "using the web tool",
+        "use the web tool",
+        "using a web search",
+        "use a reverse image",
+        "run a reverse image",
+        "perform a reverse image",
+        "thinking about using",
+        "would need to use",
+        "should use the",
+        "next, i'll",
+        "next i will",
+        "going to search",
+        "going to look up",
+    ];
+    let expresses_deferred_intent = DEFERRED_INTENT_PHRASES.iter().any(|p| lower.contains(p));
+
+    // Classic small-LLM false refusal ("I cannot browse / cannot display images") even though tools exist
+    const FALSE_INABILITY_PHRASES: &[&str] = &[
+        "i cannot browse",
+        "i can't browse",
+        "i cannot search the web",
+        "i can't search the web",
+        "i don't have access to the internet",
+        "i do not have access to the internet",
+        "i cannot display images",
+        "i can't display images",
+        "i cannot show images",
+        "i can't show images",
+        "unable to display images",
+        "cannot directly show images",
+    ];
+    let false_inability =
+        tools_executed == 0 && FALSE_INABILITY_PHRASES.iter().any(|p| lower.contains(p));
+
+    if tools_executed == 0 && (mentions_tool_name || expresses_deferred_intent || false_inability) {
+        if wants_similar {
+            return Some(
+                "You paused to talk about what tool you could use instead of calling it. \
+                 You HAVE live tools (`find_similar_images` and `reverse_image_search`). \
+                 Do NOT narrate or stop — immediately emit `<tool_call>{\"name\": \"find_similar_images\", \"arguments\": {...}}</tool_call>` right now to fetch and display real visually similar images in Sonic's timeline."
+                    .to_owned(),
+            );
+        }
+        if wants_research {
+            return Some(
+                "You described a tool or lookup step instead of executing it. \
+                 Do NOT stop or explain what you *could* do — immediately emit the `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` block right now (such as `reverse_image_search`, `find_similar_images`, `web_search`, or `content_identify`) to get verified results."
+                    .to_owned(),
+            );
+        }
+        return Some(
+            "You mentioned taking an action or using a tool but did not emit a `<tool_call>` block. \
+             Do not stop mid-plan — immediately emit the `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` block now and carry the task to completion."
+                .to_owned(),
+        );
+    }
+
+    // Even after 1+ tool calls, if the model emits a short trailing "Let me now fetch..." promise without calling a tool
+    if clean.len() < 420
+        && (expresses_deferred_intent || mentions_tool_name)
+        && !lower.contains("http://")
+        && !lower.contains("https://")
+    {
+        return Some(
+            "You indicated a next tool step without executing it. Emit the `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` block now, or if you have all needed data, give your complete, thorough final answer with all links and images."
+                .to_owned(),
+        );
+    }
+
+    None
+}
+
+fn derive_fallback_image_query(user_prompt: &str, model_draft: &str) -> String {
+    let strip_noise = |s: &str| -> String {
+        let mut cleaned = s.to_owned();
+        for phrase in [
+            "show me images similar to",
+            "find images similar to",
+            "images similar to the one i gave you",
+            "images similar to this",
+            "look up this image and show me",
+            "look up this image",
+            "similar to this image",
+            "in the timeline",
+            "in chat",
+            "please",
+            "can you",
+        ] {
+            let re_pat = phrase;
+            let lower = cleaned.to_ascii_lowercase();
+            if let Some(pos) = lower.find(re_pat) {
+                cleaned.replace_range(pos..pos + re_pat.len(), " ");
+            }
+        }
+        cleaned
+            .split_whitespace()
+            .filter(|w| !w.contains('\\') && !w.contains('/') && !w.starts_with("http"))
+            .take(12)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let q_prompt = strip_noise(user_prompt);
+    if q_prompt.split_whitespace().count() >= 3 {
+        return q_prompt;
+    }
+    let q_draft = strip_noise(&strip_thought_tags_for_display(model_draft));
+    if q_draft.split_whitespace().count() >= 3 {
+        return q_draft;
+    }
+    "digital illustration artwork concept art".to_owned()
+}
+
 async fn run_agentic_chat_turn(
     client: &reqwest::Client,
     mut turn: AgenticTurnInput,
@@ -2442,6 +2625,13 @@ async fn run_agentic_chat_turn(
 ) {
     const MAX_TOOL_STEPS: usize = 12;
     let mut total_tokens: u64 = 0;
+    let mut tools_executed: usize = 0;
+    let mut continuation_nudges: usize = 0;
+    let mut visual_nudges: usize = 0;
+    let mut auto_similar_fallback_done = false;
+    let mut staged_tool_embeds: Vec<MarkdownImageEmbed> = Vec::new();
+    let wants_similar_images =
+        detect_similar_images_intent(&turn.prompt, !turn.attached_media_paths.is_empty());
     turn.perm_gate.watchdog.begin_turn();
     let blast_tracker = TurnBlastRadiusTracker::new();
     let snapshot_collector = TurnSnapshotCollector::new();
@@ -2735,6 +2925,16 @@ async fn run_agentic_chat_turn(
                     let mut cwd_changed: Option<String> = None;
 
                     for (idx, outcome) in outcomes.into_iter().enumerate() {
+                        tools_executed = tools_executed.saturating_add(1);
+                        for emb in extract_markdown_image_embeds(&outcome.output) {
+                            let key = emb.path.to_string_lossy().to_ascii_lowercase();
+                            if !staged_tool_embeds
+                                .iter()
+                                .any(|e| e.path.to_string_lossy().eq_ignore_ascii_case(&key))
+                            {
+                                staged_tool_embeds.push(emb);
+                            }
+                        }
                         let updated_soul = (outcome.tool_name == "update_soul"
                             && outcome.allowed
                             && outcome.exit_ok)
@@ -2794,6 +2994,250 @@ async fn run_agentic_chat_turn(
                     continue;
                 }
 
+                // Self-Looping Action Continuation: if the model narrated what tool it *could*
+                // use and stopped without emitting a `<tool_call>`, nudge it cleanly and keep
+                // looping so small local LLMs reliably follow through to real execution!
+                if step + 1 < MAX_TOOL_STEPS
+                    && continuation_nudges < 2
+                    && let Some(nudge) = detect_stalled_tool_intent(
+                        &reply,
+                        &turn.prompt,
+                        tools_executed,
+                        !turn.attached_media_paths.is_empty(),
+                    )
+                {
+                    continuation_nudges += 1;
+                    let media_hint = if let Some(first_media) = turn.attached_media_paths.first() {
+                        format!(
+                            "\nAttached media path you can pass directly as `\"path\"`: `{}`",
+                            first_media.display()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
+                        state: Box::new(LiveGenerationState {
+                            active: true,
+                            thread_id: turn.thread_id.clone(),
+                            phase: GenerationPhase::Thinking,
+                            partial_text: "Looping thought -> executing requested action..."
+                                .to_owned(),
+                            tokens_generated: total_tokens,
+                            max_tokens: u64::from(turn.max_tokens.max(256)),
+                            tok_per_sec,
+                            elapsed_ms: 0,
+                        }),
+                    });
+                    waker();
+                    turn.messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        content: Some(MessageContent::Text(reply)),
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                    turn.messages.push(ChatMessage {
+                        role: ChatRole::User,
+                        content: Some(MessageContent::Text(format!(
+                            "<system-update>\n{nudge}{media_hint}\n</system-update>"
+                        ))),
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                    continue;
+                }
+
+                // Visual / Similar-Images Fulfillment Loop: when the user asked to see similar
+                // images or visual references in the timeline and no images have been staged yet,
+                // either nudge the model once to call `find_similar_images` OR run a permission-
+                // gated `find_similar_images` assist so the user ALWAYS gets real images in chat!
+                if step + 1 < MAX_TOOL_STEPS
+                    && wants_similar_images
+                    && staged_tool_embeds.is_empty()
+                    && !matches!(turn.policy.network, ThreadNetworkPolicy::Blocked)
+                {
+                    if visual_nudges == 0 {
+                        visual_nudges += 1;
+                        let path_part = turn
+                            .attached_media_paths
+                            .first()
+                            .map(|p| {
+                                let p_str = p.to_string_lossy();
+                                format!(
+                                    "\"path\": {}, ",
+                                    serde_json::to_string(p_str.as_ref()).unwrap_or_default()
+                                )
+                            })
+                            .unwrap_or_default();
+                        let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
+                            state: Box::new(LiveGenerationState {
+                                active: true,
+                                thread_id: turn.thread_id.clone(),
+                                phase: GenerationPhase::CallingTool,
+                                partial_text: "Finding similar images for timeline gallery..."
+                                    .to_owned(),
+                                tokens_generated: total_tokens,
+                                max_tokens: u64::from(turn.max_tokens.max(256)),
+                                tok_per_sec,
+                                elapsed_ms: 0,
+                            }),
+                        });
+                        waker();
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: Some(MessageContent::Text(reply)),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::User,
+                            content: Some(MessageContent::Text(format!(
+                                "<system-update>\nThe user wants to SEE visually similar images directly inside the timeline gallery, not just text descriptions. Call `find_similar_images` right now using:\n<tool_call>{{\"name\": \"find_similar_images\", \"arguments\": {{{path_part}\"query\": \"<concise visual style and subject keywords>\", \"count\": 6}}}}</tool_call>\n</system-update>"
+                            ))),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                        continue;
+                    } else if !auto_similar_fallback_done {
+                        auto_similar_fallback_done = true;
+                        let _ = evt_tx.send(DaemonEvent::ChatStreamProgress {
+                            state: Box::new(LiveGenerationState {
+                                active: true,
+                                thread_id: turn.thread_id.clone(),
+                                phase: GenerationPhase::CallingTool,
+                                partial_text:
+                                    "Running find_similar_images to populate timeline gallery..."
+                                        .to_owned(),
+                                tokens_generated: total_tokens,
+                                max_tokens: u64::from(turn.max_tokens.max(256)),
+                                tok_per_sec,
+                                elapsed_ms: 0,
+                            }),
+                        });
+                        waker();
+
+                        let mut args = serde_json::Map::new();
+                        if let Some(first_media) = turn.attached_media_paths.first() {
+                            args.insert(
+                                "path".to_owned(),
+                                serde_json::Value::String(
+                                    first_media.to_string_lossy().into_owned(),
+                                ),
+                            );
+                        }
+                        args.insert(
+                            "query".to_owned(),
+                            serde_json::Value::String(derive_fallback_image_query(
+                                &turn.prompt,
+                                &reply,
+                            )),
+                        );
+                        args.insert("count".to_owned(), serde_json::Value::from(6u64));
+                        let auto_call = ParsedToolCall {
+                            name: "find_similar_images".to_owned(),
+                            arguments: serde_json::Value::Object(args),
+                            raw_block: "auto:find_similar_images".to_owned(),
+                        };
+                        let active_cwd = session_cwd
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| turn.workspace_root.clone());
+                        let tool_ctx = ToolExecutionContext {
+                            current_session_id: turn.thread_id.clone(),
+                            sessions_snapshot: turn.sessions_snapshot.clone(),
+                            sessions_path: turn.sessions_path.clone(),
+                            soul_global_path: turn.soul_global_path.clone(),
+                            browseros_mcp_url: turn.browseros_mcp_url.clone(),
+                            browseros_mcp_enabled: turn.browseros_mcp_enabled,
+                            mcp_servers: turn.mcp_servers.clone(),
+                            mcp_pool: turn.mcp_pool.clone(),
+                            attached_media_paths: turn.attached_media_paths.clone(),
+                            blast_radius: turn.blast_radius.clone(),
+                            blast_tracker: blast_tracker.clone(),
+                            snapshot_collector: snapshot_collector.clone(),
+                            auto_format_on_edit: turn.auto_format_on_edit,
+                            session_todos: session_todos.clone(),
+                            session_cwd: session_cwd.clone(),
+                            background_jobs: turn.bg_jobs.clone(),
+                            subagent_depth: turn.subagent_depth,
+                        };
+                        let t0 = Instant::now();
+                        let perm_req = build_permission_request(&auto_call, &active_cwd);
+                        let outcome = match enforce_permission_gate(
+                            &turn.perm_gate,
+                            &turn.thread_id,
+                            &perm_req,
+                            &turn.cancel,
+                            evt_tx,
+                            waker,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                execute_sandboxed_tool_with_context(
+                                    &auto_call,
+                                    &turn.policy,
+                                    &active_cwd,
+                                    client,
+                                    &tool_ctx,
+                                )
+                                .await
+                            }
+                            Err(denied) => ToolExecutionOutcome {
+                                tool_name: auto_call.name.clone(),
+                                target: perm_req.target,
+                                allowed: false,
+                                exit_ok: false,
+                                output: denied,
+                                duration_ms: t0.elapsed().as_millis() as u64,
+                            },
+                        };
+                        tools_executed = tools_executed.saturating_add(1);
+                        for emb in extract_markdown_image_embeds(&outcome.output) {
+                            let key = emb.path.to_string_lossy().to_ascii_lowercase();
+                            if !staged_tool_embeds
+                                .iter()
+                                .any(|e| e.path.to_string_lossy().eq_ignore_ascii_case(&key))
+                            {
+                                staged_tool_embeds.push(emb);
+                            }
+                        }
+                        let _ = evt_tx.send(DaemonEvent::ToolExecuted {
+                            thread_id: turn.thread_id.clone(),
+                            tool_name: outcome.tool_name.clone(),
+                            target: outcome.target.clone(),
+                            allowed: outcome.allowed,
+                            exit_ok: outcome.exit_ok,
+                            output: outcome.output.clone(),
+                            duration_ms: outcome.duration_ms,
+                        });
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: Some(MessageContent::Text(reply)),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::Tool,
+                            content: Some(MessageContent::Text(format!(
+                                "TOOL RESULT ({}) from find_similar_images({}):\n{}\n\nNow write a rich, expressive, thorough reply presenting these visually similar images, describing what makes their style/composition connect to the user's request, and include the Markdown image lines and clickable source links.",
+                                if outcome.exit_ok { "OK" } else { "ERROR" },
+                                outcome.target,
+                                outcome.output
+                            ))),
+                            name: Some("find_similar_images".to_owned()),
+                            tool_calls: None,
+                            tool_call_id: Some(format!("call-{step}-auto-similar")),
+                        });
+                        waker();
+                        continue;
+                    }
+                }
+
                 emit_snapshot_if_modified(
                     &snapshot_collector,
                     &turn.thread_id,
@@ -2802,6 +3246,32 @@ async fn run_agentic_chat_turn(
                 );
 
                 let mut final_reply = strip_thought_tags_for_display(&reply);
+                // Guarantee any verified images staged by tools during this turn are rendered
+                // directly in the timeline even if a small model forgot to echo the `![](path)` lines.
+                if !staged_tool_embeds.is_empty() {
+                    let already_in_reply = extract_markdown_image_embeds(&final_reply);
+                    let mut missing_lines = Vec::new();
+                    for emb in &staged_tool_embeds {
+                        let key = emb.path.to_string_lossy().to_ascii_lowercase();
+                        if !already_in_reply
+                            .iter()
+                            .any(|e| e.path.to_string_lossy().eq_ignore_ascii_case(&key))
+                        {
+                            missing_lines.push(format!("![{}]({})", emb.alt, emb.path.display()));
+                            if let Some(ref src) = emb.source_url
+                                && !final_reply.contains(src)
+                            {
+                                missing_lines.push(format!("[{}]({})", emb.alt, src));
+                            }
+                        }
+                    }
+                    if !missing_lines.is_empty() {
+                        if !final_reply.is_empty() {
+                            final_reply.push_str("\n\n");
+                        }
+                        final_reply.push_str(&missing_lines.join("\n"));
+                    }
+                }
                 if finish_reason.as_deref() == Some("length") {
                     final_reply.push_str(&format!(
                         "\n\n*— reached max output length ({} tokens); increase Max output length in Settings to allow longer replies*",

@@ -24,11 +24,13 @@ use crate::mcp_research::{
     extract_markdown_http_links, extract_markdown_image_embeds, strip_local_markdown_image_embeds,
 };
 use crate::opencode_parity::{PendingQuestion, TodoItem, TodoPriority, TodoStatus};
-use crate::state::{CenterView, ComposerTriggerKind, DrawerTab, OnboardingTab, SonicLinuxApp};
+use crate::state::{
+    CenterView, ComposerTriggerKind, DrawerTab, OnboardingTab, SonicLinuxApp, ViewerImageItem,
+};
 use crate::theme::{
     SonicTokens, Tone, apply_composer_elevation, apply_floating_elevation, ghost_icon_button,
-    icons, keycap, micro_badge, pill_button, progress_meter, render_markdown,
-    render_streaming_markdown, status_dot, svg_icon,
+    icons, keycap, micro_badge, open_url_in_default_browser, pill_button, progress_meter,
+    render_markdown, render_streaming_markdown, status_dot, svg_icon,
 };
 
 #[must_use]
@@ -2076,7 +2078,21 @@ fn render_timeline_entry(
             if !entry.attachments.is_empty() {
                 let mut att_row = row().w_full().gap(6.0).flex_wrap().center_y();
                 let mut preview_row = row().w_full().gap(8.0).flex_wrap().center_y();
+                let mut user_gallery: Vec<ViewerImageItem> = Vec::new();
+                for att in &entry.attachments {
+                    for img_path in att.image_paths.iter().take(4) {
+                        let p = std::path::PathBuf::from(img_path);
+                        if p.is_file() {
+                            user_gallery.push(ViewerImageItem {
+                                path: p,
+                                title: att.display_name.clone(),
+                                source_url: None,
+                            });
+                        }
+                    }
+                }
                 let mut has_previews = false;
+                let mut gallery_cursor = 0usize;
                 for (aidx, att) in entry.attachments.iter().enumerate() {
                     let tone = match att.kind {
                         crate::inbox::AttachmentKind::Image => Tone::Accent,
@@ -2110,20 +2126,37 @@ fn render_timeline_entry(
                         );
                     }
                     att_row = att_row.child(chip);
-                    for (pidx, img_path) in att.image_paths.iter().take(2).enumerate() {
+                    for (pidx, img_path) in att.image_paths.iter().take(4).enumerate() {
                         let path_ref = std::path::Path::new(img_path);
                         if path_ref.is_file() {
-                            let img = s.load_timeline_image(path_ref, 260.0);
+                            let img = s.load_timeline_image(path_ref, 280.0);
+                            let open_items = user_gallery.clone();
+                            let open_idx = gallery_cursor;
+                            gallery_cursor += 1;
                             has_previews = true;
                             preview_row = preview_row.child(
-                                el().key(format!("u-img-{eid}-{aidx}-{pidx}"))
+                                col()
+                                    .key(format!("u-img-{eid}-{aidx}-{pidx}"))
+                                    .role("button")
+                                    .label(format!("Inspect attached image {}", att.display_name))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
                                     .w(240.0)
                                     .h(145.0)
                                     .radius(9.0)
                                     .continuous_corners()
                                     .fill(t.panel_subtle)
                                     .border(t.hairline_width, t.border_strong)
-                                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                                    .hover(t.hover)
+                                    .on_press(move |app: &mut SonicLinuxApp| {
+                                        app.open_image_viewer(open_items.clone(), open_idx);
+                                    })
+                                    .child(
+                                        el().w_full()
+                                            .h_full()
+                                            .radius(8.0)
+                                            .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                                    ),
                             );
                         }
                     }
@@ -2142,6 +2175,14 @@ fn render_timeline_entry(
                         .selectable(true)
                         .wrap(),
                 );
+                let user_links = extract_markdown_http_links(&entry.body);
+                if !user_links.is_empty() {
+                    bubble = bubble.child(render_timeline_link_buttons(
+                        t,
+                        &format!("u-link-{eid}"),
+                        &user_links,
+                    ));
+                }
             }
 
             col()
@@ -2317,123 +2358,234 @@ fn render_timeline_entry(
                 ));
 
             if !md_embeds.is_empty() || !entry.attachments.is_empty() {
-                let mut media_gallery = row()
-                    .key(format!("tl-asst-media-{eid}"))
-                    .w_full()
-                    .gap(10.0)
-                    .flex_wrap()
-                    .center_y();
-                let mut media_count = 0usize;
-                for (midx, emb) in md_embeds.iter().take(4).enumerate() {
-                    let img = s.load_timeline_image(&emb.path, 460.0);
-                    let path_copy = emb.path.display().to_string();
-                    media_count += 1;
-                    media_gallery = media_gallery.child(
-                        col()
-                            .key(format!("a-img-{eid}-{midx}"))
-                            .w(440.0)
-                            .gap(5.0)
-                            .padding(8.0)
-                            .radius(11.0)
-                            .continuous_corners()
-                            .fill(t.panel_subtle)
-                            .border(t.hairline_width, t.border_strong)
-                            .child(
-                                el().w(424.0)
-                                    .h(250.0)
-                                    .radius(8.0)
-                                    .continuous_corners()
-                                    .fill(t.code_bg)
-                                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
-                            )
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_between()
-                                    .center_y()
-                                    .gap(8.0)
-                                    .child(
-                                        text(emb.alt.clone())
-                                            .font(t.text_xs_bold())
-                                            .color(t.text_muted)
-                                            .min_w(0.0)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(path_copy)
-                                            .font(t.mono_xs())
-                                            .color(t.text_faint)
-                                            .min_w(0.0)
-                                            .truncate(),
-                                    ),
-                            ),
-                    );
+                let mut gallery_items: Vec<ViewerImageItem> = Vec::new();
+                let single_embed = md_embeds.len() == 1;
+                for emb in md_embeds.iter().take(12) {
+                    let inferred_source = emb.source_url.clone().or_else(|| {
+                        http_links
+                            .iter()
+                            .find(|(lbl, _)| {
+                                !lbl.is_empty()
+                                    && (lbl.eq_ignore_ascii_case(&emb.alt)
+                                        || emb
+                                            .alt
+                                            .to_ascii_lowercase()
+                                            .contains(&lbl.to_ascii_lowercase()))
+                            })
+                            .or_else(|| single_embed.then(|| http_links.first()).flatten())
+                            .map(|(_, u)| u.clone())
+                    });
+                    gallery_items.push(ViewerImageItem {
+                        path: emb.path.clone(),
+                        title: emb.alt.clone(),
+                        source_url: inferred_source,
+                    });
                 }
-                for (aidx, att) in entry.attachments.iter().enumerate() {
-                    for (pidx, img_path) in att.image_paths.iter().take(2).enumerate() {
-                        let path_ref = std::path::Path::new(img_path);
-                        if path_ref.is_file() {
-                            let img = s.load_timeline_image(path_ref, 460.0);
-                            media_count += 1;
-                            media_gallery = media_gallery.child(
-                                el().key(format!("a-att-img-{eid}-{aidx}-{pidx}"))
-                                    .w(360.0)
-                                    .h(215.0)
-                                    .radius(10.0)
-                                    .continuous_corners()
-                                    .fill(t.panel_subtle)
-                                    .border(t.hairline_width, t.border_strong)
-                                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
-                            );
+                for att in &entry.attachments {
+                    for img_path in att.image_paths.iter().take(4) {
+                        let p = std::path::PathBuf::from(img_path);
+                        let p_lossy = p.to_string_lossy();
+                        if p.is_file()
+                            && !gallery_items
+                                .iter()
+                                .any(|g| g.path.to_string_lossy().eq_ignore_ascii_case(&p_lossy))
+                        {
+                            gallery_items.push(ViewerImageItem {
+                                path: p,
+                                title: att.display_name.clone(),
+                                source_url: None,
+                            });
                         }
                     }
                 }
-                if media_count > 0 {
-                    reply_col = reply_col.child(media_gallery);
+
+                if !gallery_items.is_empty() {
+                    let multi = gallery_items.len() > 1;
+                    let card_w = if multi { 286.0 } else { 440.0 };
+                    let pic_w = card_w - 16.0;
+                    let pic_h = if multi { 196.0 } else { 268.0 };
+
+                    let mut media_gallery = row()
+                        .key(format!("tl-asst-media-{eid}"))
+                        .w_full()
+                        .gap(10.0)
+                        .flex_wrap()
+                        .center_y();
+
+                    for (gidx, item) in gallery_items.iter().enumerate() {
+                        let img = s.load_timeline_image(&item.path, 480.0);
+                        let open_items = gallery_items.clone();
+                        let open_items_btn = gallery_items.clone();
+                        let title_label = item.title.clone();
+                        let mut footer_actions = row().gap(5.0).shrink_by(0.0).center_y();
+
+                        if let Some(ref src_u) = item.source_url {
+                            let open_u = src_u.clone();
+                            footer_actions = footer_actions.child(
+                                row()
+                                    .key(format!("a-img-src-{eid}-{gidx}"))
+                                    .role("button")
+                                    .label(format!("Open source {src_u}"))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.5)
+                                    .py(3.0)
+                                    .gap(4.0)
+                                    .radius(6.0)
+                                    .fill(t.accent_subtle)
+                                    .border(t.hairline_width, t.accent.alpha(0.35))
+                                    .hover(t.hover)
+                                    .center_y()
+                                    .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                                        tx.copy(open_u.clone());
+                                        open_url_in_default_browser(&open_u);
+                                        app.last_notice =
+                                            Some(format!("Opened image source: {open_u}"));
+                                    })
+                                    .child(svg_icon(&icons::GLOBE, 10.5, t.accent))
+                                    .child(
+                                        text("Source")
+                                            .font(t.mono_xs_bold())
+                                            .color(t.accent)
+                                            .nowrap(),
+                                    ),
+                            );
+                        }
+
+                        footer_actions = footer_actions.child(
+                            row()
+                                .key(format!("a-img-view-{eid}-{gidx}"))
+                                .role("button")
+                                .label(format!("Open {} in Image Viewer", item.title))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.5)
+                                .py(3.0)
+                                .gap(4.0)
+                                .radius(6.0)
+                                .fill(t.panel)
+                                .border(t.hairline_width, t.border_strong)
+                                .hover(t.hover)
+                                .center_y()
+                                .on_press(move |app: &mut SonicLinuxApp| {
+                                    app.open_image_viewer(open_items_btn.clone(), gidx);
+                                })
+                                .child(svg_icon(&icons::MAGNIFYING_GLASS, 10.5, t.text_muted))
+                                .child(
+                                    text("View")
+                                        .font(t.mono_xs_bold())
+                                        .color(t.text_muted)
+                                        .nowrap(),
+                                ),
+                        );
+
+                        media_gallery = media_gallery.child(
+                            col()
+                                .key(format!("a-img-{eid}-{gidx}"))
+                                .w(card_w)
+                                .gap(6.0)
+                                .padding(8.0)
+                                .radius(11.0)
+                                .continuous_corners()
+                                .fill(t.panel_subtle)
+                                .border(t.hairline_width, t.border_strong)
+                                .child(
+                                    col()
+                                        .key(format!("a-img-hit-{eid}-{gidx}"))
+                                        .role("button")
+                                        .label(format!(
+                                            "Inspect {} in full Image Viewer",
+                                            item.title
+                                        ))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .w(pic_w)
+                                        .h(pic_h)
+                                        .radius(8.0)
+                                        .continuous_corners()
+                                        .fill(t.code_bg)
+                                        .hover(t.hover)
+                                        .on_press(move |app: &mut SonicLinuxApp| {
+                                            app.open_image_viewer(open_items.clone(), gidx);
+                                        })
+                                        .child(
+                                            el().w_full()
+                                                .h_full()
+                                                .radius(8.0)
+                                                .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .gap(6.0)
+                                        .child(
+                                            text(title_label)
+                                                .font(t.text_xs_bold())
+                                                .color(t.text)
+                                                .min_w(0.0)
+                                                .truncate(),
+                                        )
+                                        .child(footer_actions),
+                                ),
+                        );
+                    }
+
+                    let mut gallery_wrap = col().w_full().gap(6.0);
+                    if multi {
+                        let open_all = gallery_items.clone();
+                        let count = gallery_items.len();
+                        gallery_wrap = gallery_wrap.child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(
+                                    text(format!("Image Gallery · {count} images (click any image to inspect)"))
+                                        .font(t.text_xs_bold())
+                                        .color(t.text_muted),
+                                )
+                                .child(
+                                    row()
+                                        .key(format!("a-gallery-open-{eid}"))
+                                        .role("button")
+                                        .label(format!("Open all {count} images in Image Viewer"))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(8.0)
+                                        .py(3.5)
+                                        .gap(5.0)
+                                        .radius(6.0)
+                                        .fill(t.accent_subtle)
+                                        .border(t.hairline_width, t.accent.alpha(0.35))
+                                        .hover(t.hover)
+                                        .center_y()
+                                        .on_press(move |app: &mut SonicLinuxApp| {
+                                            app.open_image_viewer(open_all.clone(), 0);
+                                        })
+                                        .child(svg_icon(&icons::MAGNIFYING_GLASS, 11.0, t.accent))
+                                        .child(
+                                            text(format!("Open Gallery ({count})"))
+                                                .font(t.mono_xs_bold())
+                                                .color(t.accent)
+                                                .nowrap(),
+                                        ),
+                                ),
+                        );
+                    }
+                    gallery_wrap = gallery_wrap.child(media_gallery);
+                    reply_col = reply_col.child(gallery_wrap);
                 }
             }
 
             if !http_links.is_empty() {
-                let mut links_row = row()
-                    .key(format!("tl-asst-links-{eid}"))
-                    .w_full()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .center_y();
-                for (lidx, (label, url)) in http_links.iter().take(5).enumerate() {
-                    let open_url = url.clone();
-                    let label_short: String = label.chars().take(48).collect();
-                    links_row = links_row.child(
-                        row()
-                            .key(format!("a-link-{eid}-{lidx}"))
-                            .role("button")
-                            .label(format!("Open source {url}"))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(8.0)
-                            .py(4.0)
-                            .gap(5.0)
-                            .radius(7.0)
-                            .fill(t.accent_subtle)
-                            .border(t.hairline_width, t.accent.alpha(0.35))
-                            .hover(t.hover)
-                            .center_y()
-                            .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
-                                tx.copy(open_url.clone());
-                                open_url_in_default_browser(&open_url);
-                                app.last_notice =
-                                    Some(format!("Opened & copied source link: {open_url}"));
-                            })
-                            .child(svg_icon(&icons::ARROW_UP, 11.0, t.accent))
-                            .child(
-                                text(label_short)
-                                    .font(t.mono_xs_bold())
-                                    .color(t.accent)
-                                    .nowrap(),
-                            ),
-                    );
-                }
-                reply_col = reply_col.child(links_row);
+                reply_col = reply_col.child(render_timeline_link_buttons(
+                    t,
+                    &format!("a-link-{eid}"),
+                    &http_links,
+                ));
             }
 
             reply_col.child(action_strip)
@@ -2580,22 +2732,72 @@ fn render_timeline_entry(
                     ),
             );
             if !entry.collapsed {
-                body_col = body_col.child(
-                    col()
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(t.code_bg)
-                        .border(t.hairline_width, t.border_subtle)
-                        .child(
-                            text(entry.body.clone())
-                                .font(t.mono_xs())
-                                .color(t.text_muted)
-                                .selectable(true)
-                                .wrap(),
-                        ),
-                );
+                let tool_links = extract_markdown_http_links(&entry.body);
+                let tool_embeds = extract_markdown_image_embeds(&entry.body);
+                let mut tool_out_col = col()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(t.code_bg)
+                    .border(t.hairline_width, t.border_subtle)
+                    .child(
+                        text(entry.body.clone())
+                            .font(t.mono_xs())
+                            .color(t.text_muted)
+                            .selectable(true)
+                            .wrap(),
+                    );
+                if !tool_embeds.is_empty() {
+                    let tool_gallery: Vec<ViewerImageItem> = tool_embeds
+                        .iter()
+                        .take(8)
+                        .map(|e| ViewerImageItem {
+                            path: e.path.clone(),
+                            title: e.alt.clone(),
+                            source_url: e.source_url.clone(),
+                        })
+                        .collect();
+                    let mut thumbs = row().w_full().gap(6.0).flex_wrap().center_y();
+                    for (tidx, item) in tool_gallery.iter().enumerate() {
+                        let img = s.load_timeline_image(&item.path, 160.0);
+                        let open_items = tool_gallery.clone();
+                        thumbs = thumbs.child(
+                            col()
+                                .key(format!("tool-img-{eid}-{tidx}"))
+                                .role("button")
+                                .label(format!("Inspect tool image {}", item.title))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .w(132.0)
+                                .h(92.0)
+                                .radius(7.0)
+                                .continuous_corners()
+                                .fill(t.panel_subtle)
+                                .border(t.hairline_width, t.border_strong)
+                                .hover(t.hover)
+                                .on_press(move |app: &mut SonicLinuxApp| {
+                                    app.open_image_viewer(open_items.clone(), tidx);
+                                })
+                                .child(
+                                    el().w_full()
+                                        .h_full()
+                                        .radius(6.0)
+                                        .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                                ),
+                        );
+                    }
+                    tool_out_col = tool_out_col.child(thumbs);
+                }
+                if !tool_links.is_empty() {
+                    tool_out_col = tool_out_col.child(render_timeline_link_buttons(
+                        t,
+                        &format!("t-link-{eid}"),
+                        &tool_links,
+                    ));
+                }
+                body_col = body_col.child(tool_out_col);
             }
             row()
                 .key(format!("tl-tool-{eid}"))
@@ -3510,22 +3712,108 @@ fn render_snapshot_revert_bar(t: &SonicTokens, thr: &crate::inbox::InboxThread) 
         )
 }
 
-fn open_url_in_default_browser(url: &str) {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return;
+/// Renders sleek, clickable button-link pills (with domain badge, open-in-browser action,
+/// and dedicated copy-URL icon button) directly inside timeline chat entries.
+fn render_timeline_link_buttons(
+    t: &SonicTokens,
+    key_prefix: &str,
+    links: &[(String, String)],
+) -> El {
+    let mut links_row = row()
+        .key(format!("{key_prefix}-row"))
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .center_y();
+    for (lidx, (label, url)) in links.iter().take(10).enumerate() {
+        let open_url = url.clone();
+        let copy_url = url.clone();
+        let domain = url::Url::parse(url)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches("www.").to_owned())
+            })
+            .unwrap_or_default();
+        let clean_label = if label.eq_ignore_ascii_case(url)
+            || label.eq_ignore_ascii_case(&domain)
+            || label.trim().is_empty()
+        {
+            if domain.is_empty() {
+                url.chars().take(40).collect::<String>()
+            } else {
+                domain.clone()
+            }
+        } else {
+            label.chars().take(42).collect::<String>()
+        };
+        let show_domain_chip = !domain.is_empty()
+            && !clean_label
+                .to_ascii_lowercase()
+                .contains(&domain.to_ascii_lowercase());
+
+        let mut main_btn = row()
+            .key(format!("{key_prefix}-open-{lidx}"))
+            .role("button")
+            .label(format!("Open link {url}"))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .pl(8.0)
+            .pr(7.0)
+            .py(4.0)
+            .gap(5.5)
+            .radius(7.0)
+            .hover(t.hover)
+            .center_y()
+            .on_press(move |app: &mut SonicLinuxApp| {
+                open_url_in_default_browser(&open_url);
+                app.last_notice = Some(format!("Opened link in browser: {open_url}"));
+            })
+            .child(svg_icon(&icons::GLOBE, 11.5, t.accent))
+            .child(
+                text(clean_label)
+                    .font(t.text_xs_bold())
+                    .color(t.accent)
+                    .nowrap(),
+            );
+        if show_domain_chip {
+            main_btn = main_btn.child(
+                text(format!("· {domain}"))
+                    .font(t.mono_xs())
+                    .color(t.text_faint)
+                    .nowrap(),
+            );
+        }
+
+        let copy_btn = row()
+            .key(format!("{key_prefix}-copy-{lidx}"))
+            .role("button")
+            .label(format!("Copy URL {url}"))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(5.5)
+            .py(4.0)
+            .radius(6.0)
+            .hover(t.hover)
+            .center_y()
+            .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                tx.copy(copy_url.clone());
+                app.last_notice = Some(format!("Copied URL: {copy_url}"));
+            })
+            .child(svg_icon(&icons::COPY, 10.5, t.text_faint));
+
+        links_row = links_row.child(
+            row()
+                .key(format!("{key_prefix}-{lidx}"))
+                .gap(1.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(t.accent_subtle)
+                .border(t.hairline_width, t.accent.alpha(0.35))
+                .center_y()
+                .child(main_btn)
+                .child(copy_btn),
+        );
     }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+    links_row
 }

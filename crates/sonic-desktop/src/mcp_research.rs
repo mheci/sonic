@@ -409,11 +409,80 @@ pub fn detect_research_or_identification_intent(prompt: &str, has_media: bool) -
         "tineye",
         "google lens",
         "yandex",
+        "similar image",
+        "similar photo",
+        "similar art",
+        "similar style",
+        "images like",
+        "pictures like",
+        "photos like",
+        "art like",
+        "show me image",
+        "show me photo",
+        "show me picture",
+        "show image",
+        "find image",
+        "find photo",
+        "find picture",
+        "search image",
+        "visual reference",
+        "moodboard",
+        "look up this image",
+        "look up the image",
+        "lookup this image",
     ];
     if TRIGGERS.iter().any(|k| lower.contains(k)) {
         return true;
     }
     !extract_media_paths_from_text(prompt).is_empty()
+}
+
+/// Detects when the user specifically wants Sonic to find/show visual images or images
+/// similar in style/content directly inside the chat timeline.
+#[must_use]
+pub fn detect_similar_images_intent(prompt: &str, has_media: bool) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    const DIRECT_TRIGGERS: &[&str] = &[
+        "similar image",
+        "similar photo",
+        "similar picture",
+        "similar art",
+        "similar style",
+        "images similar",
+        "photos similar",
+        "pictures similar",
+        "art similar",
+        "images of a similar",
+        "images in a similar",
+        "images like this",
+        "images like the",
+        "pictures like this",
+        "photos like this",
+        "more like this",
+        "show me similar",
+        "show similar",
+        "find similar",
+        "show me image",
+        "show me photo",
+        "show me picture",
+        "show images",
+        "show some images",
+        "find images of",
+        "search for images",
+        "search images",
+        "visual reference",
+        "moodboard",
+    ];
+    if DIRECT_TRIGGERS.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    has_media
+        && (lower.contains("similar")
+            || lower.contains("same style")
+            || lower.contains("like this")
+            || lower.contains("like it")
+            || lower.contains("same vibe")
+            || lower.contains("same aesthetic"))
 }
 
 /// Extracts local image/video/audio file paths explicitly referenced in user prompt text
@@ -451,6 +520,123 @@ pub fn extract_media_paths_from_text(text: &str) -> Vec<PathBuf> {
 pub struct MarkdownImageEmbed {
     pub alt: String,
     pub path: PathBuf,
+    pub source_url: Option<String>,
+}
+
+/// Sidecar metadata stored next to downloaded/staged timeline images (`<file>.meta.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineMediaSidecar {
+    pub title: Option<String>,
+    pub source_url: Option<String>,
+    pub image_url: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub format: Option<String>,
+    pub sha256_short: Option<String>,
+}
+
+/// Quick synchronous metadata summary used by the timeline gallery and built-in Image Viewer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickImageInfo {
+    pub filename: String,
+    pub format: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub size_bytes: u64,
+    pub sha256_short: Option<String>,
+    pub source_url: Option<String>,
+    pub image_url: Option<String>,
+}
+
+fn sidecar_path_for(img_path: &Path) -> PathBuf {
+    let mut os = img_path.as_os_str().to_os_string();
+    os.push(".meta.json");
+    PathBuf::from(os)
+}
+
+/// Reads optional `.meta.json` sidecar next to a staged timeline image.
+#[must_use]
+pub fn read_timeline_media_sidecar(img_path: &Path) -> Option<TimelineMediaSidecar> {
+    let raw = std::fs::read_to_string(sidecar_path_for(img_path)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Writes optional `.meta.json` sidecar next to a staged timeline image.
+pub fn write_timeline_media_sidecar(img_path: &Path, meta: &TimelineMediaSidecar) {
+    if let Ok(json) = serde_json::to_string_pretty(meta) {
+        let _ = std::fs::write(sidecar_path_for(img_path), json);
+    }
+}
+
+/// Synchronously inspects image dimensions, format, file size, SHA-256 prefix, and sidecar source URL
+/// for fast display inside Sonic's built-in Image Viewer inspector.
+#[must_use]
+pub fn inspect_image_quick_info(path: &Path) -> QuickImageInfo {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_owned();
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let sidecar = read_timeline_media_sidecar(path);
+    let mut format = sidecar
+        .as_ref()
+        .and_then(|s| s.format.clone())
+        .unwrap_or_default();
+    let mut width = sidecar.as_ref().and_then(|s| s.width);
+    let mut height = sidecar.as_ref().and_then(|s| s.height);
+    let mut sha256_short = sidecar.as_ref().and_then(|s| s.sha256_short.clone());
+
+    if (width.is_none() || height.is_none() || format.is_empty() || sha256_short.is_none())
+        && size_bytes <= 32 * 1024 * 1024
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        if format.is_empty() {
+            format = detect_magic_format(&bytes, path);
+        }
+        if sha256_short.is_none() {
+            sha256_short = Some(sha256_hex(&bytes)[..16].to_owned());
+        }
+        if width.is_none() || height.is_none() {
+            let mut rep = ForensicMediaReport {
+                path: path.display().to_string(),
+                size_bytes,
+                format: format.clone(),
+                ..ForensicMediaReport::default()
+            };
+            match format.as_str() {
+                "JPEG" => parse_jpeg_metadata(&bytes, &mut rep),
+                "PNG" => parse_png_metadata(&bytes, &mut rep),
+                "WebP" => parse_webp_metadata(&bytes, &mut rep),
+                "GIF" if bytes.len() >= 10 => {
+                    rep.width = Some(u32::from(u16::from_le_bytes([bytes[6], bytes[7]])));
+                    rep.height = Some(u32::from(u16::from_le_bytes([bytes[8], bytes[9]])));
+                }
+                _ => {}
+            }
+            if width.is_none() {
+                width = rep.width;
+            }
+            if height.is_none() {
+                height = rep.height;
+            }
+        }
+    }
+
+    QuickImageInfo {
+        filename,
+        format: if format.is_empty() {
+            "Image".to_owned()
+        } else {
+            format
+        },
+        width,
+        height,
+        size_bytes,
+        sha256_short,
+        source_url: sidecar.as_ref().and_then(|s| s.source_url.clone()),
+        image_url: sidecar.as_ref().and_then(|s| s.image_url.clone()),
+    }
 }
 
 /// Extracts existing local image paths referenced by `![alt](target)` inside Markdown text
@@ -493,17 +679,25 @@ pub fn extract_markdown_image_embeds(markdown: &str) -> Vec<MarkdownImageEmbed> 
         if resolved.is_file() {
             let key = resolved.to_string_lossy().to_ascii_lowercase();
             if seen.insert(key) {
+                let sidecar = read_timeline_media_sidecar(&resolved);
+                let source_url = sidecar.as_ref().and_then(|s| s.source_url.clone());
+                let resolved_alt = if !alt.is_empty() {
+                    alt.to_owned()
+                } else if let Some(t) = sidecar.and_then(|s| s.title)
+                    && !t.trim().is_empty()
+                {
+                    t
+                } else {
+                    resolved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_owned()
+                };
                 out.push(MarkdownImageEmbed {
-                    alt: if alt.is_empty() {
-                        resolved
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image")
-                            .to_owned()
-                    } else {
-                        alt.to_owned()
-                    },
+                    alt: resolved_alt,
                     path: resolved,
+                    source_url,
                 });
             }
         }
@@ -592,7 +786,7 @@ pub fn extract_markdown_http_links(markdown: &str) -> Vec<(String, String)> {
             }
         }
     }
-    out.truncate(8);
+    out.truncate(12);
     out
 }
 
@@ -613,6 +807,8 @@ pub fn is_mcp_or_research_tool(name: &str) -> bool {
             | "media_inspect_metadata"
             | "video_extract_frames"
             | "reverse_image_search"
+            | "find_similar_images"
+            | "search_images"
             | "web_fetch_metadata"
             | "content_identify"
             | "download_media_copy"
@@ -642,6 +838,9 @@ pub async fn execute_mcp_or_research_tool(
         "video_extract_frames" => exec_video_extract_frames(call, policy, workspace_root, ctx, t0),
         "reverse_image_search" => {
             exec_reverse_image_search(call, policy, workspace_root, http, ctx, t0).await
+        }
+        "find_similar_images" | "search_images" => {
+            exec_find_similar_images(call, policy, workspace_root, http, ctx, t0).await
         }
         "web_fetch_metadata" => exec_web_fetch_metadata(call, policy, http, t0).await,
         "content_identify" => exec_content_identify(call, policy, http, t0).await,
@@ -3013,14 +3212,47 @@ async fn exec_download_media_copy(
                 .unwrap_or("jpg");
             match resp.bytes().await {
                 Ok(bytes) if bytes.len() <= 24 * 1024 * 1024 => {
-                    if let Some(dst) = save_raw_image_to_timeline_tmp(&bytes, ext) {
+                    let Some((magic_ext, magic_fmt)) = detect_raster_image_magic(&bytes) else {
+                        return ToolExecutionOutcome {
+                            tool_name: "download_media_copy".to_owned(),
+                            target: u.to_owned(),
+                            allowed: true,
+                            exit_ok: false,
+                            output: format!(
+                                "Downloaded body from `{u}` is not a valid image file (got {} bytes, likely HTML or redirect).",
+                                bytes.len()
+                            ),
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                        };
+                    };
+                    let final_ext = if magic_ext.is_empty() { ext } else { magic_ext };
+                    if let Some(dst) = save_raw_image_to_timeline_tmp(&bytes, final_ext) {
+                        let source_page = call
+                            .arguments
+                            .get("source_url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                            .unwrap_or(u);
+                        write_timeline_media_sidecar(
+                            &dst,
+                            &TimelineMediaSidecar {
+                                title: Some(caption.to_owned()),
+                                source_url: Some(source_page.to_owned()),
+                                image_url: Some(u.to_owned()),
+                                width: None,
+                                height: None,
+                                format: Some(magic_fmt.to_owned()),
+                                sha256_short: Some(sha256_hex(&bytes)[..16].to_owned()),
+                            },
+                        );
                         ToolExecutionOutcome {
                             tool_name: "download_media_copy".to_owned(),
                             target: dst.display().to_string(),
                             allowed: true,
                             exit_ok: true,
                             output: format!(
-                                "Downloaded {} bytes to `{}`.\nEmbed directly in your reply with:\n![{caption}]({})",
+                                "Downloaded {} bytes ({magic_fmt}) to `{}`.\nEmbed directly in your reply with:\n![{caption}]({})\nSource: [{caption}]({source_page})",
                                 bytes.len(),
                                 dst.display(),
                                 dst.display()
@@ -3074,6 +3306,916 @@ async fn exec_download_media_copy(
             duration_ms: t0.elapsed().as_millis() as u64,
         },
     }
+}
+
+// ============================================================================
+// Part H: Visual Similarity & Style Image Search (`find_similar_images` / `search_images`)
+// ============================================================================
+
+/// Candidate image discovered from visual similarity or web image search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimilarImageCandidate {
+    pub title: String,
+    pub image_url: String,
+    pub source_url: String,
+    pub engine: String,
+}
+
+/// Verified image downloaded to Sonic's local timeline media cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedSimilarImage {
+    pub title: String,
+    pub local_path: PathBuf,
+    pub source_url: String,
+    pub image_url: String,
+    pub format: String,
+    pub size_bytes: usize,
+    pub engine: String,
+}
+
+fn detect_raster_image_magic(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return Some(("jpg", "JPEG"));
+    }
+    if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(("png", "PNG"));
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some(("webp", "WebP"));
+    }
+    if data.len() >= 6 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        return Some(("gif", "GIF"));
+    }
+    None
+}
+
+async fn exec_find_similar_images(
+    call: &ParsedToolCall,
+    policy: &ThreadSandboxPolicy,
+    workspace_root: &Path,
+    http: &reqwest::Client,
+    ctx: &ToolExecutionContext,
+    t0: Instant,
+) -> ToolExecutionOutcome {
+    let raw_path = call
+        .arguments
+        .get("path")
+        .or_else(|| call.arguments.get("image_path"))
+        .or_else(|| call.arguments.get("file_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_url = call
+        .arguments
+        .get("url")
+        .or_else(|| call.arguments.get("image_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_query = call
+        .arguments
+        .get("query")
+        .or_else(|| call.arguments.get("style"))
+        .or_else(|| call.arguments.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desired_count = call
+        .arguments
+        .get("count")
+        .or_else(|| call.arguments.get("limit"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 12) as usize)
+        .unwrap_or(6);
+
+    // If neither path, url, nor query was supplied, auto-use the latest attached image if any!
+    let fallback_attached: Option<String> =
+        if raw_path.is_none() && raw_url.is_none() && raw_query.is_none() {
+            ctx.attached_media_paths
+                .first()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+    let effective_path = raw_path.or(fallback_attached.as_deref());
+
+    if effective_path.is_none() && raw_url.is_none() && raw_query.is_none() {
+        return ToolExecutionOutcome {
+            tool_name: call.name.clone(),
+            target: "<empty>".to_owned(),
+            allowed: false,
+            exit_ok: false,
+            output: "Provide `query` (style/subject description), `path` (local image), or `url` for `find_similar_images`.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let target_label = raw_query
+        .or(effective_path)
+        .or(raw_url)
+        .unwrap_or("similar images")
+        .to_owned();
+
+    if matches!(policy.network, ThreadNetworkPolicy::Blocked) {
+        return ToolExecutionOutcome {
+            tool_name: call.name.clone(),
+            target: target_label,
+            allowed: false,
+            exit_ok: false,
+            output: "SANDBOX BLOCKED: Internet access is set to 'No internet' for this thread. Switch the thread network rule in the top header pill to 'Full internet' to search and display visually similar images in the timeline.".to_owned(),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let mut local_path: Option<PathBuf> = None;
+    let mut query_terms: Vec<String> = Vec::new();
+    let mut discovered_tags: Vec<String> = Vec::new();
+    let mut candidates: Vec<SimilarImageCandidate> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    if let Some(q) = raw_query {
+        query_terms.push(q.to_owned());
+    }
+
+    if let Some(p_str) = effective_path {
+        match check_media_read_allowed(p_str, policy, workspace_root, ctx) {
+            Ok(checked) => {
+                if let Ok(rep) = inspect_media_forensics(&checked).await {
+                    for clue in rep.clues.iter().take(3) {
+                        if let Some(clean) = clue.split(':').nth(1).map(str::trim)
+                            && clean.len() >= 4
+                            && clean.len() <= 80
+                        {
+                            discovered_tags.push(clean.to_owned());
+                        }
+                    }
+                }
+                local_path = Some(checked);
+            }
+            Err(denied) => {
+                notes.push(denied);
+            }
+        }
+    }
+
+    // 1. Visual similarity search via live BrowserOS MCP (Google Lens Visual Matches + Yandex Similar Images)
+    if local_path.is_some() || raw_url.is_some() {
+        let query_jpeg: Option<Vec<u8>> = if let Some(ref lp) = local_path {
+            prepare_compact_query_jpeg(lp).await
+        } else if let Some(u) = raw_url
+            && let Ok(parsed) = url::Url::parse(u)
+            && parsed
+                .host_str()
+                .is_some_and(|h| check_network_host_allowed(h, policy).is_ok())
+            && let Ok(resp) = http.get(u).timeout(Duration::from_secs(12)).send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes().await
+        {
+            Some(
+                downscale_jpeg_bytes(&bytes)
+                    .await
+                    .unwrap_or_else(|| bytes.to_vec()),
+            )
+        } else {
+            None
+        };
+
+        if let Some(bos_url) = resolve_live_browseros_url(ctx).await {
+            let (bos_candidates, bos_tags) =
+                run_browseros_similar_images(&bos_url, query_jpeg.as_deref(), raw_url).await;
+            discovered_tags.extend(bos_tags);
+            candidates.extend(bos_candidates);
+        }
+    }
+
+    // Build fallback text queries from visual tags / filename if needed
+    if query_terms.is_empty() && !discovered_tags.is_empty() {
+        let joined = discovered_tags
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !joined.trim().is_empty() {
+            query_terms.push(joined);
+        }
+    }
+    if query_terms.is_empty()
+        && let Some(ref lp) = local_path
+        && let Some(stem) = lp.file_stem().and_then(|s| s.to_str())
+    {
+        let clean_stem = stem.replace(['_', '-'], " ");
+        if clean_stem.chars().any(|c| c.is_ascii_alphabetic()) {
+            query_terms.push(clean_stem);
+        }
+    }
+
+    // 2. Direct zero-key HTTP image searches (Bing Images, DuckDuckGo Images, Openverse, Wikimedia Commons)
+    for q in query_terms.iter().take(2) {
+        if candidates.len() >= desired_count.saturating_mul(3) {
+            break;
+        }
+        if check_network_host_allowed("www.bing.com", policy).is_ok() {
+            let bing = fetch_bing_image_candidates(http, q, desired_count.saturating_mul(2)).await;
+            candidates.extend(bing);
+        }
+        if candidates.len() < desired_count.saturating_mul(2)
+            && check_network_host_allowed("duckduckgo.com", policy).is_ok()
+        {
+            let ddg = fetch_ddg_image_candidates(http, q, desired_count.saturating_mul(2)).await;
+            candidates.extend(ddg);
+        }
+        if candidates.len() < desired_count.saturating_mul(2)
+            && check_network_host_allowed("api.openverse.org", policy).is_ok()
+        {
+            let ov = fetch_openverse_image_candidates(http, q, desired_count).await;
+            candidates.extend(ov);
+        }
+        if candidates.len() < desired_count
+            && check_network_host_allowed("commons.wikimedia.org", policy).is_ok()
+        {
+            let wm = fetch_wikimedia_image_candidates(http, q, desired_count).await;
+            candidates.extend(wm);
+        }
+    }
+
+    // Deduplicate candidate image URLs while preserving order
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    candidates.retain(|c| {
+        let key = c.image_url.trim().to_ascii_lowercase();
+        !key.is_empty()
+            && (key.starts_with("http://") || key.starts_with("https://"))
+            && !key.contains("favicon")
+            && !key.contains("logo")
+            && !key.ends_with(".svg")
+            && seen_urls.insert(key)
+    });
+
+    // 3. Download verified real raster images in parallel and stage into timeline media cache!
+    let download_pool: Vec<SimilarImageCandidate> = candidates
+        .into_iter()
+        .take(desired_count.saturating_mul(3).max(12))
+        .collect();
+
+    let futs = download_pool.into_iter().map(|cand| {
+        let http_c = http.clone();
+        let policy_c = policy.clone();
+        async move { download_and_stage_candidate(&http_c, &policy_c, cand).await }
+    });
+    let downloaded_all: Vec<Option<StagedSimilarImage>> = futures::future::join_all(futs).await;
+    let mut staged: Vec<StagedSimilarImage> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for item in downloaded_all.into_iter().flatten() {
+        let pkey = item.local_path.to_string_lossy().to_ascii_lowercase();
+        if seen_paths.insert(pkey) {
+            staged.push(item);
+            if staged.len() >= desired_count {
+                break;
+            }
+        }
+    }
+
+    if staged.is_empty() {
+        let extra = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("\nNotes: {}", notes.join(" | "))
+        };
+        return ToolExecutionOutcome {
+            tool_name: call.name.clone(),
+            target: target_label,
+            allowed: true,
+            exit_ok: false,
+            output: format!(
+                "Could not download verified similar images for `{}` (checked visual search + Bing/DuckDuckGo/Openverse/Wikimedia). Try calling `find_similar_images` again with a more descriptive style/subject `query` (e.g. art medium, lighting, color palette, subject).{extra}",
+                raw_query
+                    .or(effective_path)
+                    .or(raw_url)
+                    .unwrap_or("request")
+            ),
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let mut out = Vec::new();
+    out.push(format!(
+        "Found and staged {} visually similar image(s) directly into Sonic's timeline gallery:",
+        staged.len()
+    ));
+    if !discovered_tags.is_empty() {
+        out.push(format!(
+            "Visual style/subject tags detected: {}",
+            discovered_tags
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out.push(String::new());
+    out.push(
+        "IMPORTANT: Include ALL of the Markdown image lines and clickable source links below verbatim in your reply so Sonic displays the full interactive image gallery and Image Viewer in the timeline:".to_owned(),
+    );
+    for (idx, item) in staged.iter().enumerate() {
+        let clean_title = item
+            .title
+            .replace(['[', ']', '\n', '\r'], " ")
+            .trim()
+            .to_owned();
+        let display_title = if clean_title.is_empty() {
+            format!("Similar image {}", idx + 1)
+        } else {
+            clean_title.chars().take(72).collect()
+        };
+        out.push(format!(
+            "{}. ![{}]({})\n   Source: [{}]({}) ({} · {} KiB · via {})",
+            idx + 1,
+            display_title,
+            item.local_path.display(),
+            display_title,
+            item.source_url,
+            item.format,
+            (item.size_bytes / 1024).max(1),
+            item.engine
+        ));
+    }
+
+    ToolExecutionOutcome {
+        tool_name: call.name.clone(),
+        target: target_label,
+        allowed: true,
+        exit_ok: true,
+        output: clip_output(&out.join("\n"), 14_000),
+        duration_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+async fn download_and_stage_candidate(
+    http: &reqwest::Client,
+    policy: &ThreadSandboxPolicy,
+    cand: SimilarImageCandidate,
+) -> Option<StagedSimilarImage> {
+    let parsed = url::Url::parse(&cand.image_url).ok()?;
+    let host = parsed.host_str()?;
+    check_network_host_allowed(host, policy).ok()?;
+
+    let resp = http
+        .get(&cand.image_url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        )
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    // Reject tiny icons / tracking pixels (< 4 KiB) or oversized files (> 16 MiB)
+    if bytes.len() < 4_096 || bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let (ext, fmt) = detect_raster_image_magic(&bytes)?;
+    let dst = save_raw_image_to_timeline_tmp(&bytes, ext)?;
+    let info = inspect_image_quick_info(&dst);
+    // Skip tiny avatars/icons under 120px on either axis when dimensions are known
+    if let (Some(w), Some(h)) = (info.width, info.height)
+        && (w < 120 || h < 120)
+    {
+        return None;
+    }
+    let source_url =
+        if cand.source_url.starts_with("http://") || cand.source_url.starts_with("https://") {
+            cand.source_url.clone()
+        } else {
+            cand.image_url.clone()
+        };
+    write_timeline_media_sidecar(
+        &dst,
+        &TimelineMediaSidecar {
+            title: Some(cand.title.clone()),
+            source_url: Some(source_url.clone()),
+            image_url: Some(cand.image_url.clone()),
+            width: info.width,
+            height: info.height,
+            format: Some(fmt.to_owned()),
+            sha256_short: Some(sha256_hex(&bytes)[..16].to_owned()),
+        },
+    );
+    Some(StagedSimilarImage {
+        title: cand.title,
+        local_path: dst,
+        source_url,
+        image_url: cand.image_url,
+        format: fmt.to_owned(),
+        size_bytes: bytes.len(),
+        engine: cand.engine,
+    })
+}
+
+async fn run_browseros_similar_images(
+    mcp_url: &str,
+    query_jpeg: Option<&[u8]>,
+    public_url: Option<&str>,
+) -> (Vec<SimilarImageCandidate>, Vec<String>) {
+    let b64 = query_jpeg.map(base64_encode).unwrap_or_default();
+    let pub_url_json =
+        serde_json::to_string(public_url.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_owned());
+    let js = format!(
+        r#"
+const b64 = "{b64}";
+const publicUrl = {pub_url_json};
+const imgBuf = b64 ? Buffer.from(b64, 'base64') : null;
+const out = {{ tags: [], items: [] }};
+
+const isBotGate = async (p) => {{
+  const u = (p.url() || '').toLowerCase();
+  if (u.includes('captcha') || u.includes('sorry/index') || u.includes('challenge')) return true;
+  const txt = await p.evaluate(() => (document.body?.innerText || '').slice(0, 1000).toLowerCase()).catch(() => '');
+  return txt.includes('are not a robot') || txt.includes('verify you are human') || txt.includes('smartcaptcha') || txt.includes('turnstile');
+}};
+
+const task = await neo.createTask('sonic-similar-images');
+const page = await task.newPage();
+
+try {{
+  // 1. Google Lens Visual Matches (high-res similar artwork/photo thumbnails + source links)
+  try {{
+    if (publicUrl && !imgBuf) {{
+      await page.goto('https://lens.google.com/uploadbyurl?url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
+      await page.waitForTimeout(3800);
+    }} else if (imgBuf) {{
+      await page.goto('https://www.google.com/imghp?hl=en', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
+      await page.waitForTimeout(900);
+      if (!(await isBotGate(page))) {{
+        const lensBtn = page.locator('[aria-label*="Search by image" i], [data-base-lens-url], div[role="button"][aria-label*="image" i]').first();
+        if (await lensBtn.count() > 0) {{ await lensBtn.click({{ timeout: 5000 }}).catch(() => {{}}); await page.waitForTimeout(800); }}
+        const fi = page.locator('input[type="file"]').first();
+        if (await fi.count() > 0) {{
+          await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
+          await page.waitForTimeout(4800);
+        }}
+      }}
+    }}
+    if (!(await isBotGate(page))) {{
+      const lensData = await page.evaluate(() => {{
+        const items = [];
+        const tags = [];
+        for (const el of document.querySelectorAll('h1, h2, [role="heading"], [data-entityname]')) {{
+          const t = (el.innerText || '').trim();
+          if (t.length > 2 && t.length < 70 && !t.toLowerCase().includes('google') && !t.toLowerCase().includes('visual match')) tags.push(t);
+        }}
+        for (const a of document.querySelectorAll('a[href^="http"]')) {{
+          const href = a.href || '';
+          if (!href || href.includes('google.com') || href.includes('gstatic.com')) continue;
+          const img = a.querySelector('img');
+          if (!img) continue;
+          const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+          if (!src.startsWith('http://') && !src.startsWith('https://')) continue;
+          if ((img.naturalWidth || 0) > 0 && img.naturalWidth < 120) continue;
+          const title = (a.innerText || img.alt || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          items.push({{ title: title.slice(0, 120), imageUrl: src, sourceUrl: href, engine: 'Google Lens' }});
+          if (items.length >= 12) break;
+        }}
+        return {{ tags: tags.slice(0, 8), items }};
+      }});
+      out.tags.push(...(lensData.tags || []));
+      out.items.push(...(lensData.items || []));
+    }}
+  }} catch (_) {{}}
+
+  // 2. Yandex Images Similar Images if we still want more visual matches
+  if (out.items.length < 6) {{
+    try {{
+      if (publicUrl && !imgBuf) {{
+        await page.goto('https://yandex.com/images/search?rpt=imageview&url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
+        await page.waitForTimeout(3500);
+      }} else if (imgBuf) {{
+        await page.goto('https://yandex.com/images/', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
+        await page.waitForTimeout(1000);
+        if (!(await isBotGate(page))) {{
+          const camBtn = page.locator('button[aria-label*="image" i], .input__cbir-button, .cbir-icon').first();
+          if (await camBtn.count() > 0) {{ await camBtn.click({{ timeout: 4000 }}).catch(() => {{}}); await page.waitForTimeout(800); }}
+          const fi = page.locator('input[type="file"]').first();
+          if (await fi.count() > 0) {{
+            await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
+            await page.waitForTimeout(4200);
+          }}
+        }}
+      }}
+      if (!(await isBotGate(page))) {{
+        const yData = await page.evaluate(() => {{
+          const tags = Array.from(document.querySelectorAll('.CbirTags a, .Tags-Item, [class*="CbirObject"] a'))
+            .map(a => (a.innerText || '').trim()).filter(t => t.length > 1 && t.length < 70).slice(0, 8);
+          const items = [];
+          for (const card of document.querySelectorAll('.CbirSimilar-Thumb, .CbirSimilar a, .serp-item, [class*="Similar"] a')) {{
+            const a = card.tagName === 'A' ? card : card.querySelector('a[href]');
+            const img = card.querySelector('img');
+            if (!img) continue;
+            const src = img.currentSrc || img.src || '';
+            if (!src.startsWith('http://') && !src.startsWith('https://')) continue;
+            const href = (a && a.href && a.href.startsWith('http')) ? a.href : src;
+            const title = (img.alt || card.innerText || '').replace(/\s+/g, ' ').trim();
+            items.push({{ title: title.slice(0, 120), imageUrl: src, sourceUrl: href, engine: 'Yandex Similar' }});
+            if (items.length >= 12) break;
+          }}
+          return {{ tags, items }};
+        }});
+        out.tags.push(...(yData.tags || []));
+        out.items.push(...(yData.items || []));
+      }}
+    }} catch (_) {{}}
+  }}
+}} finally {{
+  await page.close().catch(() => {{}});
+}}
+return out;
+"#
+    );
+
+    let Ok(Ok(raw_val)) = tokio::time::timeout(
+        Duration::from_secs(55),
+        invoke_browseros_mcp_run(mcp_url, &js),
+    )
+    .await
+    else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let parsed_obj: Option<Value> = raw_val
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items.iter().find_map(|item| {
+                let txt = item.get("text").and_then(Value::as_str)?.trim();
+                serde_json::from_str::<Value>(txt)
+                    .ok()
+                    .filter(Value::is_object)
+            })
+        })
+        .or_else(|| raw_val.is_object().then_some(raw_val));
+
+    let Some(obj) = parsed_obj else {
+        return (Vec::new(), Vec::new());
+    };
+    let tags = obj
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let items = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let image_url = v.get("imageUrl").and_then(Value::as_str)?.trim().to_owned();
+                    let source_url = v
+                        .get("sourceUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&image_url)
+                        .trim()
+                        .to_owned();
+                    let title = v
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Visual match")
+                        .trim()
+                        .to_owned();
+                    let engine = v
+                        .get("engine")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Visual Search")
+                        .to_owned();
+                    Some(SimilarImageCandidate {
+                        title,
+                        image_url,
+                        source_url,
+                        engine,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (items, tags)
+}
+
+/// Parses Bing Images HTML embedded `m="{&quot;murl&quot;:...}"` JSON blobs into image candidates.
+#[must_use]
+pub fn parse_bing_image_candidates(html: &str, max_items: usize) -> Vec<SimilarImageCandidate> {
+    let mut out = Vec::new();
+    let Ok(re) = Regex::new(r#"\bm="(\{[^"]*?murl[^"]*?\})""#) else {
+        return out;
+    };
+    for caps in re.captures_iter(html) {
+        let Some(raw) = caps.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let unescaped = decode_html_entities(raw);
+        let Ok(val) = serde_json::from_str::<Value>(&unescaped) else {
+            continue;
+        };
+        let Some(murl) = val.get("murl").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if !murl.starts_with("http://") && !murl.starts_with("https://") {
+            continue;
+        }
+        let purl = val
+            .get("purl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .unwrap_or(murl);
+        let title = val
+            .get("t")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Similar image");
+        out.push(SimilarImageCandidate {
+            title: title.to_owned(),
+            image_url: murl.to_owned(),
+            source_url: purl.to_owned(),
+            engine: "Bing Images".to_owned(),
+        });
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out
+}
+
+async fn fetch_bing_image_candidates(
+    http: &reqwest::Client,
+    query: &str,
+    max_items: usize,
+) -> Vec<SimilarImageCandidate> {
+    let url = format!(
+        "https://www.bing.com/images/search?q={}&form=HDRSC3&first=1",
+        percent_encode_url(query)
+    );
+    let Ok(resp) = http
+        .get(&url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+    parse_bing_image_candidates(&html, max_items)
+}
+
+async fn fetch_ddg_image_candidates(
+    http: &reqwest::Client,
+    query: &str,
+    max_items: usize,
+) -> Vec<SimilarImageCandidate> {
+    let landing = format!(
+        "https://duckduckgo.com/?q={}&iax=images&ia=images",
+        percent_encode_url(query)
+    );
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+    let Ok(resp) = http
+        .get(&landing)
+        .header("User-Agent", ua)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+    let vqd = Regex::new(r#"vqd=(?:'|")?([0-9a-zA-Z_-]+)"#)
+        .ok()
+        .and_then(|re| re.captures(&html))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_owned());
+    let Some(vqd) = vqd else {
+        return Vec::new();
+    };
+    let api_url = format!(
+        "https://duckduckgo.com/i.js?l=us-en&o=json&q={}&vqd={}&f=,,,&p=1",
+        percent_encode_url(query),
+        percent_encode_url(&vqd)
+    );
+    let Ok(api_resp) = http
+        .get(&api_url)
+        .header("User-Agent", ua)
+        .header("Referer", "https://duckduckgo.com/")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = api_resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    val.get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let image_url = item.get("image").and_then(Value::as_str)?.trim().to_owned();
+                    let source_url = item
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&image_url)
+                        .trim()
+                        .to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Similar image")
+                        .trim()
+                        .to_owned();
+                    Some(SimilarImageCandidate {
+                        title,
+                        image_url,
+                        source_url,
+                        engine: "DuckDuckGo Images".to_owned(),
+                    })
+                })
+                .take(max_items)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parses Openverse REST JSON into image candidates.
+#[must_use]
+pub fn parse_openverse_image_candidates(
+    val: &Value,
+    max_items: usize,
+) -> Vec<SimilarImageCandidate> {
+    val.get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let image_url = item.get("url").and_then(Value::as_str)?.trim().to_owned();
+                    let source_url = item
+                        .get("foreign_landing_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&image_url)
+                        .trim()
+                        .to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Openverse image")
+                        .trim()
+                        .to_owned();
+                    Some(SimilarImageCandidate {
+                        title,
+                        image_url,
+                        source_url,
+                        engine: "Openverse".to_owned(),
+                    })
+                })
+                .take(max_items)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn fetch_openverse_image_candidates(
+    http: &reqwest::Client,
+    query: &str,
+    max_items: usize,
+) -> Vec<SimilarImageCandidate> {
+    let url = format!(
+        "https://api.openverse.org/v1/images/?q={}&page_size={}",
+        percent_encode_url(query),
+        max_items.clamp(4, 20)
+    );
+    let Ok(resp) = http
+        .get(&url)
+        .header(
+            "User-Agent",
+            "SonicResearch/1.0 (https://github.com/mheci/sonic)",
+        )
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_openverse_image_candidates(&val, max_items)
+}
+
+/// Parses Wikimedia Commons API JSON into image candidates.
+#[must_use]
+pub fn parse_wikimedia_image_candidates(
+    val: &Value,
+    max_items: usize,
+) -> Vec<SimilarImageCandidate> {
+    let Some(pages) = val.pointer("/query/pages").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for page in pages.values() {
+        let title = page
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Wikimedia image")
+            .trim_start_matches("File:")
+            .to_owned();
+        let Some(info) = page
+            .get("imageinfo")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        else {
+            continue;
+        };
+        let mime = info.get("mime").and_then(Value::as_str).unwrap_or("");
+        if !matches!(
+            mime,
+            "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+        ) {
+            continue;
+        }
+        let Some(image_url) = info.get("url").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let source_url = info
+            .get("descriptionurl")
+            .and_then(Value::as_str)
+            .unwrap_or(image_url)
+            .trim();
+        out.push(SimilarImageCandidate {
+            title,
+            image_url: image_url.to_owned(),
+            source_url: source_url.to_owned(),
+            engine: "Wikimedia Commons".to_owned(),
+        });
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out
+}
+
+async fn fetch_wikimedia_image_candidates(
+    http: &reqwest::Client,
+    query: &str,
+    max_items: usize,
+) -> Vec<SimilarImageCandidate> {
+    let url = format!(
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={}&gsrlimit={}&prop=imageinfo&iiprop=url|size|mime&format=json",
+        percent_encode_url(query),
+        max_items.clamp(4, 15)
+    );
+    let Ok(resp) = http
+        .get(&url)
+        .header(
+            "User-Agent",
+            "SonicResearch/1.0 (https://github.com/mheci/sonic)",
+        )
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_wikimedia_image_candidates(&val, max_items)
 }
 
 // ============================================================================
@@ -4114,6 +5256,123 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
+    #[test]
+    fn parses_similar_image_sources_and_anti_stall_loop_heuristics() {
+        // 1. Similar images intent detection
+        assert!(detect_similar_images_intent(
+            "Look up this image and show me images similar to the one I gave you",
+            true
+        ));
+        assert!(detect_similar_images_intent(
+            "Show me images of a similar cyberpunk watercolor style",
+            false
+        ));
+        assert!(!detect_similar_images_intent(
+            "Explain how Rust lifetimes work",
+            false
+        ));
+
+        // 2. Bing HTML murl/purl parser
+        let bing_html = r#"<a class="iusc" m="{&quot;murl&quot;:&quot;https://cdn.example.com/art1.jpg&quot;,&quot;purl&quot;:&quot;https://artstation.com/artwork/1&quot;,&quot;t&quot;:&quot;Crimson Knight&quot;}"></a>"#;
+        let bing_items = parse_bing_image_candidates(bing_html, 5);
+        assert_eq!(bing_items.len(), 1);
+        assert_eq!(bing_items[0].title, "Crimson Knight");
+        assert_eq!(bing_items[0].image_url, "https://cdn.example.com/art1.jpg");
+        assert_eq!(bing_items[0].source_url, "https://artstation.com/artwork/1");
+
+        // 3. Openverse JSON parser
+        let ov_json = serde_json::json!({
+            "results": [{
+                "title": "Oil Sunset",
+                "url": "https://img.example.org/sunset.jpg",
+                "foreign_landing_url": "https://flickr.com/photos/sunset"
+            }]
+        });
+        let ov_items = parse_openverse_image_candidates(&ov_json, 5);
+        assert_eq!(ov_items.len(), 1);
+        assert_eq!(ov_items[0].title, "Oil Sunset");
+        assert_eq!(ov_items[0].source_url, "https://flickr.com/photos/sunset");
+
+        // 4. Wikimedia Commons JSON parser
+        let wm_json = serde_json::json!({
+            "query": {
+                "pages": {
+                    "101": {
+                        "title": "File:Starry_Night.jpg",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/Starry_Night.jpg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Starry_Night.jpg",
+                            "mime": "image/jpeg"
+                        }]
+                    }
+                }
+            }
+        });
+        let wm_items = parse_wikimedia_image_candidates(&wm_json, 5);
+        assert_eq!(wm_items.len(), 1);
+        assert_eq!(wm_items[0].title, "Starry_Night.jpg");
+
+        // 5. Sidecar metadata round-trip + embed source_url attachment
+        let tmp = std::env::temp_dir().join(format!(
+            "sonic_sidecar_{}.jpg",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, b"\xFF\xD8\xFF\xE0fake").expect("write");
+        write_timeline_media_sidecar(
+            &tmp,
+            &TimelineMediaSidecar {
+                title: Some("Red Witch Study".to_owned()),
+                source_url: Some("https://www.artstation.com/artwork/lVY1zG".to_owned()),
+                image_url: Some("https://cdna.artstation.com/red.jpg".to_owned()),
+                width: Some(1920),
+                height: Some(1080),
+                format: Some("JPEG".to_owned()),
+                sha256_short: Some("abcdef0123456789".to_owned()),
+            },
+        );
+        let embeds = extract_markdown_image_embeds(&format!("![]({})", tmp.display()));
+        assert_eq!(embeds.len(), 1);
+        assert_eq!(embeds[0].alt, "Red Witch Study");
+        assert_eq!(
+            embeds[0].source_url.as_deref(),
+            Some("https://www.artstation.com/artwork/lVY1zG")
+        );
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(sidecar_path_for(&tmp));
+
+        // 6. Anti-stall narration detection & multi-format tool-call parser
+        let stall = crate::daemon_client::detect_stalled_tool_intent(
+            "I can use the web tool and find_similar_images to look up visually similar paintings for you.",
+            "look up this image and show me similar images",
+            0,
+            true,
+        );
+        assert!(
+            stall.is_some(),
+            "Expected stall detection on narrated tool plan"
+        );
+
+        let clean = crate::daemon_client::detect_stalled_tool_intent(
+            "Rust ownership guarantees memory safety at compile time through three core rules...",
+            "explain rust ownership",
+            0,
+            false,
+        );
+        assert!(clean.is_none());
+
+        let fenced = crate::opencode_parity::parse_all_tool_calls(
+            "```json\n{\"name\": \"find_similar_images\", \"arguments\": {\"query\": \"dark fantasy oil portrait\", \"count\": 6}}\n```",
+        );
+        assert_eq!(fenced.len(), 1);
+        assert_eq!(fenced[0].name, "find_similar_images");
+
+        let bare = crate::opencode_parity::parse_all_tool_calls(
+            "call:find_similar_images{\"query\": \"moody watercolor forest\", \"count\": 4}",
+        );
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "find_similar_images");
+    }
+
     #[tokio::test]
     async fn timeline_renders_inline_image_copy_and_live_reverse_search_e2e() {
         use crate::inbox::{TimelineEntry, TimelineEntryKind};
@@ -4156,6 +5415,39 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.presented("a-img-tl-img-test-0").is_some());
         assert!(rt.presented("a-link-tl-img-test-0").is_some());
+        assert!(rt.presented("a-link-tl-img-test-open-0").is_some());
+        assert!(rt.presented("a-link-tl-img-test-copy-0").is_some());
+
+        // Click the inline timeline image card just like a real user to open the GPU Image Viewer!
+        let (ix, iy) = rt
+            .find("a-img-hit-tl-img-test-0")
+            .expect("timeline image click target should be present");
+        rt.pointer_down(ix, iy);
+        rt.pointer_up(ix, iy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.image_viewer.open);
+        assert!(rt.presented("sonic-image-viewer-shell").is_some());
+
+        // Exercise zoom, rotate, flip, inspector drawer, and close inside the Image Viewer
+        rt.state.viewer_zoom_in();
+        rt.state.viewer_rotate_cw();
+        rt.state.viewer_toggle_flip_h();
+        rt.state.viewer_toggle_inspector();
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("imgv-inspector-pane").is_some());
+        assert!(rt.presented("imgv-act-open-source").is_some());
+        assert!(rt.presented("imgv-act-find-similar").is_some());
+        // Click the real Close button inside the Image Viewer and verify it unmounts cleanly
+        let (cx, cy) = rt
+            .find("imgv-close")
+            .expect("image viewer close button should be present");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.5);
+        assert!(!rt.state.image_viewer.open);
+        assert!(rt.find("sonic-image-viewer-shell").is_none());
         let _ = std::fs::remove_file(&tmp_img);
 
         // 2. Optional live E2E test against real local sonic-server + live BrowserOS MCP when requested.
