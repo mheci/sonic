@@ -29,7 +29,7 @@ use crate::mcp_research::{McpSessionPool, execute_mcp_or_research_tool, is_mcp_o
 use crate::opencode_parity::{
     ArtifactKind, BackgroundJobManager, TodoItem, TodoPriority, TodoStatus, TurnSnapshotCollector,
     apply_unified_patch, auto_format_file, discover_directory_instructions, list_session_artifacts,
-    parse_all_tool_calls, run_codemode_script, run_sandboxed_web_search, save_session_artifact,
+    parse_all_tool_calls, run_codemode_script, save_session_artifact,
 };
 use crate::soul::{SoulDocument, default_global_soul_path};
 
@@ -1165,7 +1165,7 @@ pub fn build_system_prompt_with_template(
          18. codemode_exec: {{\"runtime\": \"rhai\"|\"bun\", \"code\": \"...\"}} — runs a sandboxed local Rhai or Bun automation script.\n\
          19. spawn_subagent: {{\"role\": \"Codebase Researcher\", \"prompt\": \"...\"}} — launches an isolated child local agent turn (up to depth 3) and returns its structured report.\n\
          20. create_artifact: {{\"title\": \"...\", \"kind\": \"markdown\"|\"code\"|\"diagram\"|\"json\"|\"diff\"|\"html\", \"content\": \"...\"}} / list_artifacts: {{}} / read_artifact: {{\"path\": \"...\"}} — stores & reads persistent session artifacts.\n\
-         21. network_check: {{\"host\": \"1.1.1.1\", \"port\": 443}} / http_get: {{\"url\": \"https://example.com\"}} / web_search: {{\"query\": \"...\", \"max_results\": 5}} — network reachability, fetch, and ranked web search under this thread's internet rule.\n\
+         21. network_check: {{\"host\": \"1.1.1.1\", \"port\": 443}} / http_get: {{\"url\": \"https://example.com\"}} / web_search: {{\"query\": \"...\", \"objective\": \"...\", \"max_results\": 8, \"exact\": false, \"include_domains\": [\"...\"], \"exclude_domains\": [\"...\"], \"safe_search\": \"off\", \"freshness\": \"day\"|\"week\"|\"month\"|\"year\", \"category\": \"general\"|\"research\"|\"code\"|\"news\"|\"people\"|\"company\", \"engine\": \"auto\"|\"exa\"|\"brave\"|\"bing\"|\"searxng\", \"extract_content\": true}} — EXA-grade free neural + unfiltered exact/explicit multi-engine web search (Exa Free MCP + Brave `safesearch=off` + Bing `adlt=off` + optional local SearXNG) with automatic page content extraction.\n\
          22. list_skills: {{\"query\": \"...\"}} / use_skill: {{\"name\": \"...\"}} — discovers and loads full SKILL.md instructions from ~/.agents/skills and workspace skills.\n\
          23. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
          24. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\
@@ -1652,7 +1652,7 @@ pub async fn execute_sandboxed_tool_with_context(
         "apply_patch" => return exec_apply_patch(call, policy, workspace_root, ctx, t0),
         "todo_write" => return exec_todo_write(call, ctx, t0),
         "todo_read" => return exec_todo_read(ctx, t0),
-        "web_search" => return exec_web_search(call, policy, http, t0).await,
+        "web_search" => return exec_web_search(call, policy, http, ctx, t0).await,
         "cd" => return exec_cd(call, policy, workspace_root, ctx, t0),
         "create_artifact" => return exec_create_artifact(call, ctx, t0),
         "list_artifacts" => return exec_list_artifacts(ctx, t0),
@@ -2884,15 +2884,16 @@ async fn exec_browseros_run(
         }
     };
 
-    match sonic_agent::invoke_browseros_mcp_run(&mcp_url, code).await {
+    match crate::mcp_research::call_browseros_persistent(&ctx.mcp_pool, &mcp_url, code).await {
         Ok(val) => {
-            let rendered = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-            let clipped: String = rendered.chars().take(6000).collect();
+            let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            let rendered = crate::mcp_research::format_mcp_tool_result(&val);
+            let clipped: String = rendered.chars().take(14_000).collect();
             ToolExecutionOutcome {
                 tool_name: "browseros_run".to_owned(),
                 target: mcp_url,
                 allowed: true,
-                exit_ok: true,
+                exit_ok: !is_err,
                 output: clipped,
                 duration_ms: t0.elapsed().as_millis() as u64,
             }
@@ -2902,7 +2903,7 @@ async fn exec_browseros_run(
             target: mcp_url,
             allowed: true,
             exit_ok: false,
-            output: format!("BrowserOS MCP call failed: {err}"),
+            output: err,
             duration_ms: t0.elapsed().as_millis() as u64,
         },
     }
@@ -3828,24 +3829,18 @@ async fn exec_web_search(
     call: &ParsedToolCall,
     policy: &ThreadSandboxPolicy,
     http: &reqwest::Client,
+    ctx: &ToolExecutionContext,
     t0: Instant,
 ) -> ToolExecutionOutcome {
-    let query = call
-        .arguments
-        .get("query")
-        .or_else(|| call.arguments.get("q"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let max_results = call
-        .arguments
-        .get("max_results")
-        .and_then(Value::as_u64)
-        .unwrap_or(5) as usize;
-    match run_sandboxed_web_search(&query, max_results, policy, http).await {
+    let mut req = crate::web_search::WebSearchRequest::from_tool_args(&call.arguments);
+    if ctx.browseros_mcp_enabled {
+        req.browseros_mcp_url = ctx.browseros_mcp_url.clone();
+    }
+    let target = req.build_operator_query();
+    match crate::web_search::run_deep_web_search(&req, policy, http).await {
         Ok(res) => ToolExecutionOutcome {
             tool_name: "web_search".to_owned(),
-            target: query,
+            target,
             allowed: true,
             exit_ok: true,
             output: res,
@@ -3855,7 +3850,7 @@ async fn exec_web_search(
             let blocked = err.contains("SANDBOX BLOCKED");
             ToolExecutionOutcome {
                 tool_name: "web_search".to_owned(),
-                target: query,
+                target,
                 allowed: !blocked,
                 exit_ok: false,
                 output: err,

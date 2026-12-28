@@ -18,6 +18,7 @@ pub mod soul;
 pub mod state;
 pub mod theme;
 pub mod views;
+pub mod web_search;
 
 use chrono::Utc;
 use rune::{AppSpec, Env, Key, KeyEvent, Runtime, Tx};

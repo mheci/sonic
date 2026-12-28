@@ -19,7 +19,7 @@ use sonic_agentd::{
     CompanionDownloadSpec, DetectedLocalModel, DownloadManager, DownloadStatus, DownloadTaskInfo,
     HardwareProfile, StartDownloadRequest, default_local_model_dirs, inspect_local_model_path,
 };
-use sonic_protocol::{ChatCompletionRequest, ChatMessage, ChatRole, MessageContent};
+use sonic_protocol::{ChatCompletionRequest, ChatMessage, ChatRole, ContentPart, MessageContent};
 use sonic_sandbox::{
     AgentSafetyWatchdog, PermissionAction, PermissionCheckRequest, PermissionEvaluation,
     PermissionPolicyEngine, PermissionRule, RiskTier, WatchdogStatus,
@@ -2923,10 +2923,19 @@ async fn run_agentic_chat_turn(
 
                     let mut todos_changed = false;
                     let mut cwd_changed: Option<String> = None;
+                    let mut vision_screenshots: Vec<PathBuf> = Vec::new();
 
                     for (idx, outcome) in outcomes.into_iter().enumerate() {
                         tools_executed = tools_executed.saturating_add(1);
-                        for emb in extract_markdown_image_embeds(&outcome.output) {
+                        let tool_embeds = extract_markdown_image_embeds(&outcome.output);
+                        let is_visual_app_tool = matches!(
+                            outcome.tool_name.as_str(),
+                            "browseros_run" | "mcp_call_tool"
+                        );
+                        for emb in tool_embeds {
+                            if is_visual_app_tool && vision_screenshots.len() < 2 {
+                                vision_screenshots.push(emb.path.clone());
+                            }
                             let key = emb.path.to_string_lossy().to_ascii_lowercase();
                             if !staged_tool_embeds
                                 .iter()
@@ -2974,6 +2983,26 @@ async fn run_agentic_chat_turn(
                             name: Some(outcome.tool_name),
                             tool_calls: None,
                             tool_call_id: Some(format!("call-{step}-{idx}")),
+                        });
+                    }
+
+                    // Feed BrowserOS / MCP screenshots directly into the model's vision encoder
+                    // so Sonic can truly SEE what's on the browser screen before its next action!
+                    if !vision_screenshots.is_empty() {
+                        let mut parts = vec![ContentPart::Text {
+                            text: "<system-update>\nVisual screenshot(s) returned by the browser/MCP tool above are attached below for you to see and inspect before deciding your next action or reply.\n</system-update>".to_owned(),
+                        }];
+                        for img_path in vision_screenshots {
+                            parts.push(ContentPart::from_local_image_path(
+                                img_path.display().to_string(),
+                            ));
+                        }
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::User,
+                            content: Some(MessageContent::Parts(parts)),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
                         });
                     }
 

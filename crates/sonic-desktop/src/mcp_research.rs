@@ -1389,7 +1389,63 @@ async fn exec_mcp_read_resource(
     }
 }
 
-fn format_mcp_tool_result(val: &Value) -> String {
+/// Executes a Playwright script against BrowserOS MCP (`http://127.0.0.1:9010/mcp`) using the
+/// persistent `McpSessionPool` so tabs, `page`, `task`, scroll position, and `ariaSnapshot` deltas
+/// survive across multi-step browser tool calls. Automatically reconnects once if a session expires.
+pub async fn call_browseros_persistent(
+    pool: &McpSessionPool,
+    mcp_url: &str,
+    code: &str,
+) -> Result<Value, String> {
+    let cfg = McpServerConfig {
+        name: "browseros-neo".to_owned(),
+        transport: McpTransportConfig::StreamableHttp {
+            url: mcp_url.to_owned(),
+            headers: HashMap::new(),
+        },
+        enabled: true,
+        default_tool_policy: McpToolApprovalPolicy::AlwaysAllow,
+        tool_policies: HashMap::new(),
+    };
+
+    for attempt in 0..=1u8 {
+        let client = tokio::time::timeout(Duration::from_secs(20), pool.get_or_connect(&cfg))
+            .await
+            .map_err(|_| format!("Timed out connecting to BrowserOS MCP at `{mcp_url}`."))??;
+
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            client.call_tool("run", json!({ "code": code })),
+        )
+        .await
+        {
+            Ok(Ok(val)) => return Ok(val),
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                pool.invalidate(&cfg).await;
+                if attempt == 0
+                    && (msg.contains("404")
+                        || msg.to_ascii_lowercase().contains("session")
+                        || msg.to_ascii_lowercase().contains("closed"))
+                {
+                    continue;
+                }
+                return Err(format!("BrowserOS MCP call failed: {msg}"));
+            }
+            Err(_) => {
+                pool.invalidate(&cfg).await;
+                return Err("BrowserOS MCP `run` timed out after 60s.".to_owned());
+            }
+        }
+    }
+    Err("BrowserOS MCP call failed after reconnect retry.".to_owned())
+}
+
+/// Formats an MCP `tools/call` JSON result into clean text, saving any returned `type: "image"`
+/// buffers (e.g. `page.screenshot()` / `neo.annotatedScreenshot()`) into Sonic's local timeline
+/// media cache so both the user timeline AND the vision model can see them.
+#[must_use]
+pub fn format_mcp_tool_result(val: &Value) -> String {
     if let Some(arr) = val.get("content").and_then(Value::as_array) {
         let mut parts = Vec::new();
         for item in arr {
@@ -5653,5 +5709,230 @@ mod tests {
             }
             let _ = crate::render_app_screenshot(live_app, Path::new(&shot_path));
         }
+    }
+
+    /// Live behavioral monitor exercising Sonic's exact MCP integration against BrowserOS
+    /// (`http://127.0.0.1:9010/mcp`): discovery, persistent session reuse, browsing,
+    /// seeing (`page.screenshot` + `neo.annotatedScreenshot` + `ariaSnapshot` + `readMarkdown`),
+    /// scrolling (`mouse.wheel`), and full interaction (fill, click, navigation, back, cleanup).
+    #[tokio::test]
+    async fn live_browseros_mcp_full_behavior_monitor() {
+        if std::env::var("SONIC_LIVE_BROWSEROS").is_err() {
+            return;
+        }
+        use crate::sandbox_tools::{ParsedToolCall, execute_sandboxed_tool_with_context};
+
+        let ws = std::env::temp_dir();
+        let http = reqwest::Client::new();
+        let policy = ThreadSandboxPolicy {
+            network: ThreadNetworkPolicy::FullInternet,
+            ..ThreadSandboxPolicy::default()
+        };
+        let pool = std::sync::Arc::new(McpSessionPool::new());
+        let tool_ctx = ToolExecutionContext {
+            browseros_mcp_url: Some("http://127.0.0.1:9010/mcp".to_owned()),
+            browseros_mcp_enabled: true,
+            mcp_pool: pool,
+            ..ToolExecutionContext::default()
+        };
+
+        let run_tool = |name: &str, args: Value| {
+            let call = ParsedToolCall {
+                name: name.to_owned(),
+                arguments: args,
+                raw_block: String::new(),
+            };
+            let policy_c = policy.clone();
+            let ws_c = ws.clone();
+            let http_c = http.clone();
+            let ctx_c = tool_ctx.clone();
+            async move {
+                execute_sandboxed_tool_with_context(&call, &policy_c, &ws_c, &http_c, &ctx_c).await
+            }
+        };
+
+        // 1. Discover & list tools via Sonic's MCP client
+        let srv_out = run_tool("mcp_list_servers", json!({})).await;
+        eprintln!(
+            "[BOS_MON 1/7 mcp_list_servers] ok={} {}ms\n{}\n",
+            srv_out.exit_ok, srv_out.duration_ms, srv_out.output
+        );
+        assert!(srv_out.exit_ok);
+        assert!(srv_out.output.contains("browseros-neo"));
+
+        let tools_out = run_tool("mcp_list_tools", json!({ "server": "browseros-neo" })).await;
+        eprintln!(
+            "[BOS_MON 2/7 mcp_list_tools] ok={} {}ms\n{}\n",
+            tools_out.exit_ok,
+            tools_out.duration_ms,
+            clip_output(&tools_out.output, 1600)
+        );
+        assert!(tools_out.exit_ok);
+        assert!(tools_out.output.contains("run"));
+
+        // 2. Browse: create named task, open Wikipedia Rust page, read title + ariaSnapshot + markdown
+        let browse_code = r#"
+const task = await neo.createTask('sonic-mcp-monitor');
+const page = await task.newPage();
+await page.goto('https://en.wikipedia.org/wiki/Rust_(programming_language)', { waitUntil: 'domcontentloaded', timeout: 25000 });
+await page.waitForTimeout(800);
+const title = await page.title();
+const url = page.url();
+const scrollBefore = await page.evaluate(() => ({ y: window.scrollY, docH: document.documentElement.scrollHeight, vpH: window.innerHeight }));
+const aria = await page.ariaSnapshot({ urls: true });
+const md = await neo.readMarkdown({ page });
+return {
+  taskId: task.id,
+  tabId: page.tabId,
+  title,
+  url,
+  scrollBefore,
+  ariaChars: String(aria || '').length,
+  ariaSample: String(aria || '').slice(0, 400),
+  mdChars: typeof md === 'string' ? md.length : JSON.stringify(md || '').length
+};
+"#;
+        let browse_out = run_tool("browseros_run", json!({ "code": browse_code })).await;
+        eprintln!(
+            "[BOS_MON 3/7 browse+aria+markdown] ok={} {}ms\n{}\n",
+            browse_out.exit_ok, browse_out.duration_ms, browse_out.output
+        );
+        assert!(browse_out.exit_ok, "browse failed: {}", browse_out.output);
+        assert!(browse_out.output.contains("Rust (programming language)"));
+
+        // 3. See: capture raw page.screenshot() AND neo.annotatedScreenshot({ page }) on SAME persistent session!
+        let shot_out = run_tool(
+            "browseros_run",
+            json!({ "code": "return await page.screenshot();" }),
+        )
+        .await;
+        eprintln!(
+            "[BOS_MON 4/7 see:page.screenshot] ok={} {}ms\n{}\n",
+            shot_out.exit_ok, shot_out.duration_ms, shot_out.output
+        );
+        assert!(shot_out.exit_ok, "screenshot failed: {}", shot_out.output);
+        let shot_embeds = extract_markdown_image_embeds(&shot_out.output);
+        assert!(
+            !shot_embeds.is_empty(),
+            "Expected saved PNG screenshot from browseros_run, got: {}",
+            shot_out.output
+        );
+        let shot_info = inspect_image_quick_info(&shot_embeds[0].path);
+        eprintln!(
+            "[BOS_MON 4/7 screenshot_meta] path={} fmt={} dims={:?}x{:?} bytes={}",
+            shot_embeds[0].path.display(),
+            shot_info.format,
+            shot_info.width,
+            shot_info.height,
+            shot_info.size_bytes
+        );
+        assert!(shot_info.size_bytes > 5_000);
+
+        let ann_out = run_tool(
+            "browseros_run",
+            json!({ "code": "return await neo.annotatedScreenshot({ page });" }),
+        )
+        .await;
+        eprintln!(
+            "[BOS_MON 5/7 see:annotatedScreenshot] ok={} {}ms\n{}\n",
+            ann_out.exit_ok,
+            ann_out.duration_ms,
+            clip_output(&ann_out.output, 1200)
+        );
+        assert!(
+            ann_out.exit_ok,
+            "annotatedScreenshot failed: {}",
+            ann_out.output
+        );
+        let ann_embeds = extract_markdown_image_embeds(&ann_out.output);
+        assert!(
+            !ann_embeds.is_empty(),
+            "Expected saved annotated screenshot image"
+        );
+
+        // 4. Scroll: mouse.wheel(0, 900) on the SAME persistent tab, verify scrollY moved + delta snapshot + screenshot!
+        let scroll_code = r#"
+const beforeY = await page.evaluate(() => window.scrollY);
+await page.mouse.wheel(0, 900);
+await page.waitForTimeout(600);
+const afterWheelY = await page.evaluate(() => window.scrollY);
+if (afterWheelY === beforeY) {
+  await page.evaluate(() => window.scrollBy(0, 900));
+  await page.waitForTimeout(300);
+}
+const finalY = await page.evaluate(() => window.scrollY);
+const deltaAria = await page.ariaSnapshot({ delta: true });
+return { url: page.url(), beforeY, afterWheelY, finalY, deltaChars: String(deltaAria || '').length };
+"#;
+        let scroll_out = run_tool("browseros_run", json!({ "code": scroll_code })).await;
+        eprintln!(
+            "[BOS_MON 6/7 scroll+delta] ok={} {}ms\n{}\n",
+            scroll_out.exit_ok, scroll_out.duration_ms, scroll_out.output
+        );
+        assert!(scroll_out.exit_ok, "scroll failed: {}", scroll_out.output);
+
+        let post_scroll_shot = run_tool(
+            "browseros_run",
+            json!({ "code": "return await page.screenshot();" }),
+        )
+        .await;
+        let post_scroll_embeds = extract_markdown_image_embeds(&post_scroll_shot.output);
+        eprintln!(
+            "[BOS_MON 6/7 post_scroll_shot] ok={} embeds={:?}",
+            post_scroll_shot.exit_ok,
+            post_scroll_embeds
+                .iter()
+                .map(|e| e.path.display().to_string())
+                .collect::<Vec<_>>()
+        );
+
+        // 5. Interact in full: reveal & fill Wikipedia's responsive search input, press Enter,
+        //    verify navigation to WebAssembly, goBack() to Rust, and cleanly close the test tab!
+        let interact_code = r#"
+const startUrl = page.url();
+await page.evaluate(() => window.scrollTo(0, 0));
+await page.waitForTimeout(250);
+let interactionMode = 'search_toggle_fill_and_enter';
+const searchToggle = page.locator('a.search-toggle, a[title*="Search Wikipedia"], button[aria-label*="Search"]').first();
+if (await searchToggle.count() > 0 && await searchToggle.isVisible().catch(() => false)) {
+  await searchToggle.click({ timeout: 5000 });
+  await page.waitForTimeout(400);
+}
+const searchInput = page.locator('input[name="search"]:visible, #searchInput:visible').first();
+if (await searchInput.count() > 0) {
+  await searchInput.fill('WebAssembly', { timeout: 6000 });
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(2400);
+} else {
+  interactionMode = 'link_click';
+  const link = page.locator('#mw-content-text a[href^="/wiki/"]:visible').first();
+  await link.click({ timeout: 6000 });
+  await page.waitForTimeout(2000);
+}
+const navigatedUrl = page.url();
+const navigatedTitle = await page.title();
+await page.goBack({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+await page.waitForTimeout(700);
+const backUrl = page.url();
+const backTitle = await page.title();
+const groups = await neo.listTabGroups().catch(() => []);
+await page.close().catch(() => {});
+return { interactionMode, startUrl, navigatedUrl, navigatedTitle, backUrl, backTitle, tabGroupsCount: Array.isArray(groups) ? groups.length : 0 };
+"#;
+        let interact_out = run_tool("browseros_run", json!({ "code": interact_code })).await;
+        eprintln!(
+            "[BOS_MON 7/7 interact+nav+back+close] ok={} {}ms\n{}\n",
+            interact_out.exit_ok, interact_out.duration_ms, interact_out.output
+        );
+        assert!(
+            interact_out.exit_ok,
+            "interaction failed: {}",
+            interact_out.output
+        );
+        assert!(
+            interact_out.output.contains("WebAssembly"),
+            "Expected navigation to WebAssembly after typing into search box + Enter"
+        );
     }
 }

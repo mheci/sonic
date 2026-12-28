@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
@@ -21,8 +20,7 @@ use serde_json::Value;
 
 use crate::inbox::{InboxThread, ThreadSandboxPolicy, TimelineEntryKind};
 use crate::sandbox_tools::{
-    ParsedToolCall, ToolExecutionContext, check_network_host_allowed, check_path_allowed,
-    check_write_blast_radius,
+    ParsedToolCall, ToolExecutionContext, check_path_allowed, check_write_blast_radius,
 };
 
 // ============================================================================
@@ -1689,129 +1687,18 @@ pub fn run_codemode_script(
 }
 
 // ============================================================================
-// 9. Local Sandboxed `web_search` Tool (DuckDuckGo HTML, Zero API Key)
+// 9. Local Sandboxed `web_search` Tool (Exa Free MCP + Brave + Bing + SearXNG)
 // ============================================================================
 
-/// Performs a ranked web search subject to the thread's `ThreadNetworkPolicy`.
+/// Performs a ranked, unfiltered multi-engine web search (Exa Free MCP + Brave + Bing +
+/// optional local SearXNG) subject to the thread's `ThreadNetworkPolicy`.
 pub async fn run_sandboxed_web_search(
     query: &str,
     max_results: usize,
     policy: &ThreadSandboxPolicy,
     http: &reqwest::Client,
 ) -> Result<String, String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Err("web_search requires a non-empty `query`.".to_owned());
-    }
-    check_network_host_allowed("html.duckduckgo.com", policy)?;
-
-    let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
-    let resp = http
-        .get(&url)
-        .header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (compatible; SonicLocalHarness/1.0)",
-        )
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|e| format!("web_search request failed: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("web_search returned HTTP {}", resp.status()));
-    }
-    let html = resp
-        .text()
-        .await
-        .map_err(|e| format!("web_search response read failed: {e}"))?;
-
-    let results = parse_ddg_html_results(&html, max_results.clamp(1, 10));
-    if results.is_empty() {
-        return Ok(format!("No web results parsed for `{q}`."));
-    }
-    let mut out = format!("Web search results for `{q}`:\n");
-    for (idx, (title, href, snippet)) in results.into_iter().enumerate() {
-        out.push_str(&format!(
-            "{}. {} — {}\n   {}\n",
-            idx + 1,
-            title,
-            href,
-            snippet
-        ));
-    }
-    Ok(out)
-}
-
-fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<(String, String, String)> {
-    let mut results = Vec::new();
-    let title_re =
-        regex::Regex::new(r#"(?s)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).ok();
-    let snippet_re = regex::Regex::new(
-        r#"(?s)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>|<div[^>]*class="result__snippet"[^>]*>(.*?)</div>"#,
-    )
-    .ok();
-    let tag_re = regex::Regex::new(r"<[^>]+>").ok();
-
-    let Some(t_re) = title_re else {
-        return results;
-    };
-    let snippets: Vec<String> = snippet_re
-        .map(|s_re| {
-            s_re.captures_iter(html)
-                .map(|c| {
-                    let raw = c
-                        .get(1)
-                        .or_else(|| c.get(2))
-                        .map(|m| m.as_str())
-                        .unwrap_or("");
-                    clean_html_text(raw, tag_re.as_ref())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for (idx, cap) in t_re.captures_iter(html).take(limit).enumerate() {
-        let href = decode_ddg_redirect(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
-        let title = clean_html_text(
-            cap.get(2).map(|m| m.as_str()).unwrap_or(""),
-            tag_re.as_ref(),
-        );
-        let snippet = snippets.get(idx).cloned().unwrap_or_default();
-        if !title.is_empty() {
-            results.push((title, href, snippet));
-        }
-    }
-    results
-}
-
-fn decode_ddg_redirect(raw: &str) -> String {
-    if let Some(pos) = raw.find("uddg=") {
-        let tail = &raw[pos + 5..];
-        let encoded = tail.split('&').next().unwrap_or(tail);
-        return url::form_urlencoded::parse(format!("u={encoded}").as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_else(|| raw.to_owned());
-    }
-    raw.to_owned()
-}
-
-fn clean_html_text(raw: &str, tag_re: Option<&regex::Regex>) -> String {
-    let stripped = match tag_re {
-        Some(re) => re.replace_all(raw, "").into_owned(),
-        None => raw.to_owned(),
-    };
-    stripped
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#x27;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::web_search::run_sandboxed_web_search(query, max_results, policy, http).await
 }
 
 // ============================================================================
