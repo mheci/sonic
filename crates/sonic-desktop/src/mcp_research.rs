@@ -837,7 +837,15 @@ pub async fn execute_mcp_or_research_tool(
         }
         "video_extract_frames" => exec_video_extract_frames(call, policy, workspace_root, ctx, t0),
         "reverse_image_search" => {
-            exec_reverse_image_search(call, policy, workspace_root, http, ctx, t0).await
+            crate::reverse_image::exec_reverse_image_search_1000x(
+                call,
+                policy,
+                workspace_root,
+                http,
+                ctx,
+                t0,
+            )
+            .await
         }
         "find_similar_images" | "search_images" => {
             exec_find_similar_images(call, policy, workspace_root, http, ctx, t0).await
@@ -1498,7 +1506,7 @@ pub fn format_mcp_tool_result(val: &Value) -> String {
 /// Checks whether a local media file is permitted for read-only forensic inspection:
 /// allowed if it matches the thread sandbox OR is explicitly attached/mentioned in the current turn
 /// OR lives inside `~/.sonic/tmp/`.
-fn check_media_read_allowed(
+pub(crate) fn check_media_read_allowed(
     raw_path: &str,
     policy: &ThreadSandboxPolicy,
     workspace_root: &Path,
@@ -1974,262 +1982,10 @@ fn exec_video_extract_frames(
 }
 
 // ============================================================================
-// Part D: Live Multi-Engine Reverse Image & Video Lookup (`reverse_image_search`)
+// Part D: Live Multi-Engine Reverse Image Lookup (delegated to `reverse_image`)
 // ============================================================================
 
-async fn exec_reverse_image_search(
-    call: &ParsedToolCall,
-    policy: &ThreadSandboxPolicy,
-    workspace_root: &Path,
-    http: &reqwest::Client,
-    ctx: &ToolExecutionContext,
-    t0: Instant,
-) -> ToolExecutionOutcome {
-    let raw_path = call
-        .arguments
-        .get("path")
-        .or_else(|| call.arguments.get("image_path"))
-        .or_else(|| call.arguments.get("file_path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let raw_url = call
-        .arguments
-        .get("url")
-        .or_else(|| call.arguments.get("image_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let hint_query = call
-        .arguments
-        .get("hint_query")
-        .or_else(|| call.arguments.get("query"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let requested_engines: Vec<String> = call
-        .arguments
-        .get("engines")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let use_all = requested_engines.is_empty() || requested_engines.iter().any(|e| e == "all");
-    let want_engine = |name: &str| use_all || requested_engines.iter().any(|e| e == name);
-
-    if raw_path.is_none() && raw_url.is_none() {
-        return ToolExecutionOutcome {
-            tool_name: "reverse_image_search".to_owned(),
-            target: "<empty>".to_owned(),
-            allowed: false,
-            exit_ok: false,
-            output: "Provide either `path` (local image/video frame) or `url` (public image URL) for `reverse_image_search`.".to_owned(),
-            duration_ms: t0.elapsed().as_millis() as u64,
-        };
-    }
-
-    let mut sections: Vec<String> = Vec::new();
-    let mut local_path: Option<PathBuf> = None;
-    let mut timeline_copy: Option<PathBuf> = None;
-    let mut forensic_clues: Vec<String> = Vec::new();
-
-    if let Some(p_str) = raw_path {
-        let checked = match check_media_read_allowed(p_str, policy, workspace_root, ctx) {
-            Ok(p) => p,
-            Err(denied) => {
-                return ToolExecutionOutcome {
-                    tool_name: "reverse_image_search".to_owned(),
-                    target: p_str.to_owned(),
-                    allowed: false,
-                    exit_ok: false,
-                    output: denied,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                };
-            }
-        };
-        if let Ok(rep) = inspect_media_forensics(&checked).await {
-            forensic_clues.extend(rep.clues.clone());
-            sections.push(format!(
-                "Local Forensics: {} | {}x{} | {} bytes | SHA-256: {} | dHash: {}{}",
-                rep.format,
-                rep.width.unwrap_or(0),
-                rep.height.unwrap_or(0),
-                rep.size_bytes,
-                &rep.sha256[..16],
-                rep.dhash64.as_deref().unwrap_or("n/a"),
-                if rep.clues.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nClues: {}", rep.clues.join(" | "))
-                }
-            ));
-        }
-        if let Ok(copied) = stage_local_timeline_copy(&checked) {
-            timeline_copy = Some(copied);
-        }
-        local_path = Some(checked);
-    }
-
-    let target_label = raw_path.or(raw_url).unwrap_or("image").to_owned();
-
-    // Respect thread internet policy before making any outbound network/browser reverse-search calls.
-    if matches!(policy.network, ThreadNetworkPolicy::Blocked) {
-        let mut msg = format!(
-            "SANDBOX BLOCKED: Internet access is 'No internet' for this thread, so online reverse image search could not run.\n\
-             Enable 'Full internet' in the top header pill to run live Yandex / TinEye / SauceNAO / Google Lens / Trace.moe visual lookup.\n\n{}",
-            sections.join("\n\n")
-        );
-        if let Some(ref copy) = timeline_copy {
-            msg.push_str(&format!(
-                "\n\nLocal timeline copy ready: `{}`\nEmbed with: `![Queried image]({})`",
-                copy.display(),
-                copy.display()
-            ));
-        }
-        return ToolExecutionOutcome {
-            tool_name: "reverse_image_search".to_owned(),
-            target: target_label,
-            allowed: false,
-            exit_ok: false,
-            output: msg,
-            duration_ms: t0.elapsed().as_millis() as u64,
-        };
-    }
-
-    // Prepare compact <= 900px JPEG bytes for fast visual search uploads (JSON-RPC & HTTP safe).
-    let query_jpeg: Option<Vec<u8>> = if let Some(ref lp) = local_path {
-        prepare_compact_query_jpeg(lp).await
-    } else if let Some(u) = raw_url
-        && let Ok(parsed) = url::Url::parse(u)
-        && parsed
-            .host_str()
-            .is_some_and(|h| check_network_host_allowed(h, policy).is_ok())
-        && let Ok(resp) = http.get(u).timeout(Duration::from_secs(15)).send().await
-        && resp.status().is_success()
-        && let Ok(bytes) = resp.bytes().await
-    {
-        if timeline_copy.is_none() {
-            timeline_copy = save_raw_image_to_timeline_tmp(&bytes, "jpg");
-        }
-        Some(
-            downscale_jpeg_bytes(&bytes)
-                .await
-                .unwrap_or_else(|| bytes.to_vec()),
-        )
-    } else {
-        None
-    };
-
-    let mut found_any_live_match = false;
-
-    // 1. Live BrowserOS MCP (`browseros-neo`) Visual Reverse Search!
-    // Drives Yandex Images, TinEye, SauceNAO, and Google Lens directly via Playwright `setInputFiles`
-    // (or URL search) — detecting and cleanly skipping any CAPTCHA/bot gate without bypassing it.
-    let browseros_url = resolve_live_browseros_url(ctx).await;
-    if let Some(ref bos_url) = browseros_url
-        && (want_engine("yandex")
-            || want_engine("tineye")
-            || want_engine("saucenao")
-            || want_engine("lens"))
-    {
-        let bos_engines: Vec<&str> = ["lens", "saucenao", "yandex", "tineye"]
-            .into_iter()
-            .filter(|e| want_engine(e))
-            .collect();
-        if let Some(report) = run_browseros_reverse_image_search(
-            bos_url,
-            query_jpeg.as_deref(),
-            raw_url,
-            &bos_engines,
-        )
-        .await
-        {
-            if report.contains("http://") || report.contains("https://") {
-                found_any_live_match = true;
-            }
-            sections.push(report);
-        }
-    }
-
-    // 2. Direct HTTP Trace.moe Anime / Video Frame Lookup (zero API key, exact frame+timestamp match!)
-    if want_engine("trace_moe")
-        && check_network_host_allowed("api.trace.moe", policy).is_ok()
-        && let Some(ref jpeg) = query_jpeg
-        && let Some(tm_res) = query_trace_moe(http, jpeg).await
-    {
-        if tm_res.contains("similarity=") {
-            found_any_live_match = true;
-        }
-        sections.push(tm_res);
-    }
-
-    // 3. Direct HTTP Web/Filename/Hint Cross-Search (uses hint_query + filename ID/EXIF clues!)
-    let mut search_terms = Vec::new();
-    if let Some(h) = hint_query {
-        search_terms.push(h.to_owned());
-    }
-    if let Some(ref lp) = local_path
-        && let Some(stem) = lp.file_stem().and_then(|s| s.to_str())
-        && stem.len() >= 5
-    {
-        search_terms.push(format!("\"{stem}\""));
-    }
-    for term in search_terms.into_iter().take(2) {
-        if let Ok(web_res) = run_sandboxed_web_search(&term, 5, policy, http).await
-            && !web_res.contains("No web search results found")
-        {
-            sections.push(format!("Web Cross-Check (`{term}`):\n{web_res}"));
-        }
-    }
-
-    // 4. Direct clickable reverse-search links when a public URL was provided.
-    if let Some(u) = raw_url {
-        let enc = percent_encode_url(u);
-        sections.push(format!(
-            "Direct Reverse-Lookup Links:\n\
-             - Google Lens: https://lens.google.com/uploadbyurl?url={enc}\n\
-             - Yandex Images: https://yandex.com/images/search?rpt=imageview&url={enc}\n\
-             - TinEye: https://tineye.com/search?url={enc}\n\
-             - SauceNAO: https://saucenao.com/search.php?url={enc}\n\
-             - Bing Visual Search: https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{enc}"
-        ));
-    }
-
-    // 5. Always provide the local timeline copy path so the model can print a copy right in chat!
-    if let Some(ref copy) = timeline_copy {
-        sections.push(format!(
-            "Timeline Image Copy Ready:\n\
-             - Local copy path: `{}`\n\
-             - Include this exact Markdown line in your final reply to display the image directly in the timeline chat:\n\
-               ![Image copy]({})",
-            copy.display(),
-            copy.display()
-        ));
-    }
-
-    if !found_any_live_match && browseros_url.is_none() {
-        sections.push(
-            "Note: BrowserOS MCP (`browseros-neo`) was not reachable for automated visual upload; you can also call `web_search` / `content_identify` with visual details or open BrowserOS for direct visual reverse lookup."
-                .to_owned(),
-        );
-    }
-
-    ToolExecutionOutcome {
-        tool_name: "reverse_image_search".to_owned(),
-        target: target_label,
-        allowed: true,
-        exit_ok: true,
-        output: clip_output(&sections.join("\n\n"), 14_000),
-        duration_ms: t0.elapsed().as_millis() as u64,
-    }
-}
-
-async fn resolve_live_browseros_url(ctx: &ToolExecutionContext) -> Option<String> {
+pub(crate) async fn resolve_live_browseros_url(ctx: &ToolExecutionContext) -> Option<String> {
     if !ctx.browseros_mcp_enabled {
         return None;
     }
@@ -2240,422 +1996,6 @@ async fn resolve_live_browseros_url(ctx: &ToolExecutionContext) -> Option<String
     }
     let det = enrich_browseros_mcp_live(detect_browsers()).await;
     det.browseros_mcp.filter(|b| b.running).map(|b| b.mcp_url)
-}
-
-async fn run_browseros_reverse_image_search(
-    mcp_url: &str,
-    query_jpeg: Option<&[u8]>,
-    public_url: Option<&str>,
-    engines: &[&str],
-) -> Option<String> {
-    let b64 = query_jpeg.map(base64_encode).unwrap_or_default();
-    let pub_url_json =
-        serde_json::to_string(public_url.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_owned());
-    let engines_json = serde_json::to_string(engines)
-        .unwrap_or_else(|_| "[\"yandex\",\"saucenao\",\"tineye\",\"lens\"]".to_owned());
-
-    // Playwright script executed inside live BrowserOS neo (`browseros-neo`).
-    // Strictly obeys anti-CAPTCHA policy: if any engine displays a CAPTCHA or bot-verification page,
-    // immediately marks it `captcha_blocked` and moves on without attempting to solve/bypass it.
-    let js = format!(
-        r#"
-const b64 = "{b64}";
-const publicUrl = {pub_url_json};
-const engines = {engines_json};
-const imgBuf = b64 ? Buffer.from(b64, 'base64') : null;
-const results = [];
-
-const isBotGate = async (p) => {{
-  const u = (p.url() || '').toLowerCase();
-  if (u.includes('captcha') || u.includes('sorry/index') || u.includes('challenge')) return true;
-  const txt = await p.evaluate(() => (document.body?.innerText || '').slice(0, 1200).toLowerCase()).catch(() => '');
-  return txt.includes('are not a robot') || txt.includes('verify you are human') || txt.includes('smartcaptcha') || txt.includes('turnstile');
-}};
-
-const cleanLinks = (arr) => {{
-  const seen = new Set();
-  const out = [];
-  for (const item of arr || []) {{
-    if (!item || !item.url) continue;
-    const u = String(item.url).trim();
-    if (!u.startsWith('http://') && !u.startsWith('https://')) continue;
-    if (seen.has(u)) continue;
-    seen.add(u);
-    out.push({{ title: String(item.title || '').trim().slice(0, 140), url: u.slice(0, 320), domain: String(item.domain || '').trim().slice(0, 80) }});
-    if (out.length >= 8) break;
-  }}
-  return out;
-}};
-
-const task = await neo.createTask('sonic-reverse-image-search');
-const page = await task.newPage();
-
-try {{
-  for (const eng of engines) {{
-    if (eng === 'yandex') {{
-      try {{
-        if (publicUrl && !imgBuf) {{
-          await page.goto('https://yandex.com/images/search?rpt=imageview&url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-        }} else if (imgBuf) {{
-          await page.goto('https://yandex.com/images/', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-          await page.waitForTimeout(1200);
-          if (await isBotGate(page)) {{ results.push({{ engine: 'yandex', status: 'captcha_blocked' }}); continue; }}
-          const camBtn = page.locator('button[aria-label*="image" i], button[aria-label*="Search by image" i], .input__cbir-button, .cbir-icon, [data-testid*="cbir"]').first();
-          if (await camBtn.count() > 0) {{ await camBtn.click({{ timeout: 5000 }}).catch(() => {{}}); await page.waitForTimeout(900); }}
-          const fileInput = page.locator('input[type="file"]').first();
-          if (await fileInput.count() > 0) {{
-            await fileInput.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
-            await page.waitForTimeout(4500);
-          }}
-        }}
-        if (await isBotGate(page)) {{ results.push({{ engine: 'yandex', status: 'captcha_blocked' }}); continue; }}
-        const data = await page.evaluate(() => {{
-          const tags = Array.from(document.querySelectorAll('.CbirTags a, .Tags-Item, [class*="CbirObject"] a, .CbirSection a'))
-            .map(a => (a.innerText || '').trim()).filter(t => t.length > 1 && t.length < 80).slice(0, 10);
-          const sites = Array.from(document.querySelectorAll('.CbirSites-Item, .other-sites__item, [class*="CbirSites"] a, a[href^="http"]'))
-            .map(el => {{
-              const a = el.tagName === 'A' ? el : el.querySelector('a[href^="http"]');
-              if (!a) return null;
-              const href = a.href || '';
-              if (!href || href.includes('yandex.') || href.includes('ya.ru')) return null;
-              const title = (el.querySelector('.CbirSites-ItemTitle, .other-sites__title-link')?.innerText || a.innerText || '').trim();
-              const domain = (el.querySelector('.CbirSites-ItemDomain, .other-sites__outer-link')?.innerText || '').trim();
-              return {{ title, url: href, domain }};
-            }}).filter(Boolean);
-          const snippet = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 700);
-          return {{ url: location.href, tags, sites, snippet }};
-        }});
-        const links = cleanLinks(data.sites);
-        results.push({{ engine: 'yandex', status: links.length > 0 ? 'ok' : 'partial', pageUrl: data.url, tags: data.tags, matches: links, snippet: data.snippet }});
-        if (links.length >= 3) break;
-      }} catch (e) {{
-        results.push({{ engine: 'yandex', status: 'error', error: String(e).slice(0, 180) }});
-      }}
-    }}
-
-    if (eng === 'saucenao') {{
-      try {{
-        await page.goto('https://saucenao.com/', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-        await page.waitForTimeout(900);
-        if (await isBotGate(page)) {{ results.push({{ engine: 'saucenao', status: 'captcha_blocked' }}); continue; }}
-        if (imgBuf) {{
-          const fi = page.locator('input[type="file"]#fileInput, input[type="file"]').first();
-          await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
-          const btn = page.locator('input[type="submit"], button[type="submit"], #searchButton').first();
-          await btn.click({{ timeout: 6000 }});
-          await page.waitForTimeout(4500);
-        }} else if (publicUrl) {{
-          await page.locator('input#urlInput, input[name="url"]').first().fill(publicUrl);
-          await page.locator('input[type="submit"], #searchButton').first().click({{ timeout: 6000 }});
-          await page.waitForTimeout(4500);
-        }}
-        if (await isBotGate(page)) {{ results.push({{ engine: 'saucenao', status: 'captcha_blocked' }}); continue; }}
-        const data = await page.evaluate(() => {{
-          const rows = Array.from(document.querySelectorAll('.result:not(.hidden)')).slice(0, 6).map(r => {{
-            const sim = (r.querySelector('.resultsimilarityinfo')?.innerText || '').trim();
-            const title = (r.querySelector('.resulttitle')?.innerText || '').trim();
-            const info = (r.querySelector('.resultcontentcolumn')?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 260);
-            const links = Array.from(r.querySelectorAll('a[href^="http"]')).map(a => ({{ title: (a.innerText || title).trim(), url: a.href }})).filter(l => !l.url.includes('saucenao.com'));
-            return {{ sim, title, info, links }};
-          }}).filter(x => x.sim || x.links.length > 0);
-          return {{ url: location.href, rows }};
-        }});
-        const flat = [];
-        for (const row of data.rows) {{
-          for (const l of row.links) {{
-            flat.push({{ title: `${{row.sim}} ${{row.title}} — ${{row.info}}`.trim(), url: l.url, domain: '' }});
-          }}
-        }}
-        const links = cleanLinks(flat);
-        results.push({{ engine: 'saucenao', status: links.length > 0 ? 'ok' : 'no_match', matches: links, rows: data.rows }});
-        if (links.length >= 2) break;
-      }} catch (e) {{
-        results.push({{ engine: 'saucenao', status: 'error', error: String(e).slice(0, 180) }});
-      }}
-    }}
-
-    if (eng === 'tineye') {{
-      try {{
-        await page.goto('https://tineye.com/', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-        await page.waitForTimeout(1000);
-        if (await isBotGate(page)) {{ results.push({{ engine: 'tineye', status: 'captcha_blocked' }}); continue; }}
-        if (imgBuf) {{
-          const fi = page.locator('input[type="file"]#upload_box, input[type="file"]').first();
-          if (await fi.count() > 0) {{
-            await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
-            await page.waitForTimeout(4500);
-          }}
-        }} else if (publicUrl) {{
-          await page.goto('https://tineye.com/search?url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-          await page.waitForTimeout(4000);
-        }}
-        if (await isBotGate(page)) {{ results.push({{ engine: 'tineye', status: 'captcha_blocked' }}); continue; }}
-        const data = await page.evaluate(() => {{
-          const matches = Array.from(document.querySelectorAll('.match, .match-row, [class*="match"]')).slice(0, 8).map(m => {{
-            const a = m.querySelector('a[href^="http"]');
-            if (!a || a.href.includes('tineye.com')) return null;
-            return {{ title: (m.innerText || a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 140), url: a.href, domain: '' }};
-          }}).filter(Boolean);
-          const heading = (document.querySelector('h1, h2, .results-summary')?.innerText || '').trim();
-          return {{ url: location.href, heading, matches }};
-        }});
-        const links = cleanLinks(data.matches);
-        results.push({{ engine: 'tineye', status: links.length > 0 ? 'ok' : 'no_match', heading: data.heading, matches: links }});
-        if (links.length >= 2) break;
-      }} catch (e) {{
-        results.push({{ engine: 'tineye', status: 'error', error: String(e).slice(0, 180) }});
-      }}
-    }}
-
-    if (eng === 'lens') {{
-      try {{
-        if (publicUrl && !imgBuf) {{
-          await page.goto('https://lens.google.com/uploadbyurl?url=' + encodeURIComponent(publicUrl), {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-          await page.waitForTimeout(4000);
-        }} else if (imgBuf) {{
-          await page.goto('https://www.google.com/imghp?hl=en', {{ waitUntil: 'domcontentloaded', timeout: 20000 }});
-          await page.waitForTimeout(1000);
-          if (await isBotGate(page)) {{ results.push({{ engine: 'lens', status: 'captcha_blocked' }}); continue; }}
-          const lensBtn = page.locator('[aria-label*="Search by image" i], [data-base-lens-url], div[role="button"][aria-label*="image" i]').first();
-          if (await lensBtn.count() > 0) {{ await lensBtn.click({{ timeout: 5000 }}).catch(() => {{}}); await page.waitForTimeout(900); }}
-          const fi = page.locator('input[type="file"]').first();
-          if (await fi.count() > 0) {{
-            await fi.setInputFiles({{ name: 'query.jpg', mimeType: 'image/jpeg', buffer: imgBuf }});
-            await page.waitForTimeout(5000);
-          }}
-        }}
-        if (await isBotGate(page)) {{ results.push({{ engine: 'lens', status: 'captcha_blocked' }}); continue; }}
-        const grabLensLinks = async () => await page.evaluate(() => {{
-          const links = Array.from(document.querySelectorAll('a[href^="http"]')).map(a => {{
-            const u = a.href || '';
-            if (!u || u.includes('google.com') || u.includes('about.google') || u.includes('policies.google') || u.includes('support.google') || u.includes('gstatic.com') || u.includes('googleusercontent.com') || u.includes('accounts.google')) return null;
-            const t = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-            if (!t || t.length < 3) return null;
-            return {{ title: t, url: u, domain: '' }};
-          }}).filter(Boolean);
-          const snippet = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 700);
-          return {{ url: location.href, links, snippet }};
-        }});
-        const visualData = await grabLensLinks();
-        let exactLinks = [];
-        const exactTab = page.locator('a:has-text("Exact matches"), [role="tab"]:has-text("Exact matches"), button:has-text("Exact matches")').first();
-        if (await exactTab.count() > 0) {{
-          await exactTab.click({{ timeout: 4000 }}).catch(() => {{}});
-          await page.waitForTimeout(2800);
-          if (!(await isBotGate(page))) {{
-            const exData = await grabLensLinks();
-            exactLinks = exData.links || [];
-          }}
-        }}
-        const combined = [...exactLinks, ...(visualData.links || [])];
-        const links = cleanLinks(combined);
-        results.push({{ engine: 'lens', status: links.length > 0 ? 'ok' : 'partial', matches: links, snippet: visualData.snippet }});
-        if (links.length >= 2) break;
-      }} catch (e) {{
-        results.push({{ engine: 'lens', status: 'error', error: String(e).slice(0, 180) }});
-      }}
-    }}
-  }}
-}} finally {{
-  await page.close().catch(() => {{}});
-}}
-return results;
-"#
-    );
-
-    match tokio::time::timeout(
-        Duration::from_secs(65),
-        invoke_browseros_mcp_run(mcp_url, &js),
-    )
-    .await
-    {
-        Ok(Ok(raw)) => Some(format_browseros_reverse_results(&raw)),
-        Ok(Err(e)) => Some(format!("BrowserOS visual search error: {e}")),
-        Err(_) => Some("BrowserOS visual search timed out after 65s.".to_owned()),
-    }
-}
-
-fn format_browseros_reverse_results(raw_val: &Value) -> String {
-    // BrowserOS MCP returns `{ "content": [ { "type": "text", "text": "[...]" }, { "type": "text", "text": "session: ..." } ] }`.
-    let parsed_inner: Option<Value> = raw_val
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items.iter().find_map(|item| {
-                let txt = item.get("text").and_then(Value::as_str)?.trim();
-                serde_json::from_str::<Value>(txt)
-                    .ok()
-                    .filter(Value::is_array)
-            })
-        })
-        .or_else(|| {
-            let text_payload = format_mcp_tool_result(raw_val);
-            serde_json::from_str::<Value>(text_payload.trim())
-                .ok()
-                .filter(Value::is_array)
-        });
-    let arr_opt = parsed_inner
-        .as_ref()
-        .and_then(Value::as_array)
-        .or_else(|| raw_val.as_array());
-    let Some(arr) = arr_opt else {
-        let text_payload = format_mcp_tool_result(raw_val);
-        return format!(
-            "BrowserOS Reverse Image Search:\n{}",
-            clip_output(&text_payload, 4000)
-        );
-    };
-
-    let source_priority = |url: &str| -> u8 {
-        let u = url.to_ascii_lowercase();
-        // Demote generic "more like this" / search / footer pages below actual creator & image pages.
-        if u.contains("/morelikethis/")
-            || u.contains("about.google")
-            || u.contains("policies.google")
-            || u.contains("support.google")
-        {
-            return 4;
-        }
-        if u.contains("artstation.com")
-            || u.contains("pixiv.net")
-            || u.contains("deviantart.com")
-            || u.contains("behance.net")
-            || u.contains("cara.app")
-            || u.contains("vimeo.com")
-            || u.contains("youtube.com")
-            || u.contains("flickr.com")
-            || u.contains("unsplash.com")
-            || u.contains("wikimedia.org")
-            || u.contains("wikipedia.org")
-            || u.contains("github.com")
-            || u.contains("imdb.com")
-            || u.contains("anilist.co")
-        {
-            0
-        } else if u.contains("facebook.com")
-            || u.contains("instagram.com")
-            || u.contains("twitter.com")
-            || u.contains("x.com")
-            || u.contains("reddit.com")
-            || u.contains("tumblr.com")
-        {
-            1
-        } else if u.contains("alphacoders.com")
-            || u.contains("wallpapers")
-            || u.contains("wallhere.com")
-            || u.contains("pinterest.")
-            || u.contains("zerochan.net")
-        {
-            3
-        } else {
-            2
-        }
-    };
-
-    let mut out = vec![
-        "BrowserOS Visual Reverse-Search Results (include exact `[Title](URL)` Markdown links in your final answer!):".to_owned(),
-    ];
-    for item in arr {
-        let eng = item
-            .get("engine")
-            .and_then(Value::as_str)
-            .unwrap_or("engine");
-        let status = item
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        out.push(format!("\n### Engine: {eng} (status: {status})"));
-        if let Some(tags) = item.get("tags").and_then(Value::as_array) {
-            let tlist: Vec<&str> = tags.iter().filter_map(Value::as_str).take(8).collect();
-            if !tlist.is_empty() {
-                out.push(format!("Detected tags: {}", tlist.join(", ")));
-            }
-        }
-        if let Some(matches) = item.get("matches").and_then(Value::as_array) {
-            let mut ranked: Vec<(u8, String, String)> = matches
-                .iter()
-                .filter_map(|m| {
-                    let url = m.get("url").and_then(Value::as_str)?.trim().to_owned();
-                    if url.is_empty() {
-                        return None;
-                    }
-                    let title = m
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Source Match")
-                        .replace(['[', ']'], "")
-                        .trim()
-                        .to_owned();
-                    Some((source_priority(&url), title, url))
-                })
-                .collect();
-            ranked.sort_by_key(|(prio, _, _)| *prio);
-            for (idx, (_, title, url)) in ranked.into_iter().take(8).enumerate() {
-                out.push(format!("  {}. [{}]({})", idx + 1, title, url));
-            }
-        }
-        if let Some(err) = item.get("error").and_then(Value::as_str) {
-            out.push(format!("  Error: {err}"));
-        }
-    }
-    out.join("\n")
-}
-
-async fn query_trace_moe(http: &reqwest::Client, jpeg: &[u8]) -> Option<String> {
-    let resp = http
-        .post("https://api.trace.moe/search?anilistInfo")
-        .header("Content-Type", "image/jpeg")
-        .body(jpeg.to_vec())
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let val: Value = resp.json().await.ok()?;
-    let results = val.get("result")?.as_array()?;
-    let mut lines = Vec::new();
-    for item in results.iter().take(3) {
-        let sim = item
-            .get("similarity")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        if sim < 0.85 {
-            continue;
-        }
-        let anilist = item.get("anilist");
-        let title = anilist
-            .and_then(|a| a.get("title"))
-            .and_then(|t| {
-                t.get("english")
-                    .and_then(Value::as_str)
-                    .or_else(|| t.get("romaji").and_then(Value::as_str))
-                    .or_else(|| t.get("native").and_then(Value::as_str))
-            })
-            .unwrap_or("Unknown");
-        let id = anilist.and_then(|a| a.get("id")).and_then(Value::as_u64);
-        let ep = item
-            .get("episode")
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "?".to_owned());
-        let from = item.get("from").and_then(Value::as_f64).unwrap_or(0.0);
-        let url = id
-            .map(|i| format!("https://anilist.co/anime/{i}"))
-            .unwrap_or_default();
-        lines.push(format!(
-            "- {title} (ep {ep} @ {from:.1}s, similarity={:.1}%) {url}",
-            sim * 100.0
-        ));
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "Trace.moe Video/Anime Frame Matches (>=85%):\n{}",
-            lines.join("\n")
-        ))
-    }
 }
 
 // ============================================================================
@@ -3707,7 +3047,7 @@ async fn exec_find_similar_images(
     }
 }
 
-async fn download_and_stage_candidate(
+pub(crate) async fn download_and_stage_candidate(
     http: &reqwest::Client,
     policy: &ThreadSandboxPolicy,
     cand: SimilarImageCandidate,
@@ -4809,7 +4149,7 @@ pub async fn compute_dhash64(raw_image_bytes: &[u8]) -> Option<u64> {
     Some(hash)
 }
 
-async fn prepare_compact_query_jpeg(path: &Path) -> Option<Vec<u8>> {
+pub(crate) async fn prepare_compact_query_jpeg(path: &Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() <= 140 * 1024 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some(bytes);
@@ -4817,7 +4157,7 @@ async fn prepare_compact_query_jpeg(path: &Path) -> Option<Vec<u8>> {
     downscale_jpeg_bytes(&bytes).await.or(Some(bytes))
 }
 
-async fn downscale_jpeg_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) async fn downscale_jpeg_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let (w, h, rgba) = rune::decode_rgba_scaled(raw.to_vec(), 800, rune::ImageLimits::new())
         .await
         .ok()?;
@@ -4882,7 +4222,7 @@ pub fn stage_local_timeline_copy(src: &Path) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
-fn save_raw_image_to_timeline_tmp(bytes: &[u8], ext: &str) -> Option<PathBuf> {
+pub(crate) fn save_raw_image_to_timeline_tmp(bytes: &[u8], ext: &str) -> Option<PathBuf> {
     let dir = timeline_media_root();
     std::fs::create_dir_all(&dir).ok()?;
     let hash = &sha256_hex(bytes)[..12];
@@ -4940,7 +4280,7 @@ fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     }
 }
 
-fn clip_output(s: &str, max_chars: usize) -> String {
+pub(crate) fn clip_output(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_owned()
     } else {
@@ -4954,7 +4294,7 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn decode_html_entities(s: &str) -> String {
+pub(crate) fn decode_html_entities(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -4979,7 +4319,7 @@ fn strip_html_to_text(html: &str) -> String {
     decode_html_entities(&collapse_ws(&cleaned))
 }
 
-fn percent_encode_url(s: &str) -> String {
+pub(crate) fn percent_encode_url(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -5011,7 +4351,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {

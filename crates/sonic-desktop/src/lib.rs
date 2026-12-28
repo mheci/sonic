@@ -13,6 +13,7 @@ pub mod hermes_bridge;
 pub mod inbox;
 pub mod mcp_research;
 pub mod opencode_parity;
+pub mod reverse_image;
 pub mod sandbox_tools;
 pub mod soul;
 pub mod state;
