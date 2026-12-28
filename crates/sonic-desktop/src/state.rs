@@ -35,6 +35,10 @@ use crate::inbox::{
     ThreadDirectoryRule, ThreadNetworkPolicy, ThreadSandboxPolicy, ThreadStatus, TimelineEntry,
     TimelineEntryKind, fuzzy_score,
 };
+use crate::mcp_research::{
+    convert_desktop_mcp_configs, detect_research_or_identification_intent,
+    discover_all_mcp_servers, extract_media_paths_from_text, summarize_mcp_servers_for_prompt,
+};
 use crate::opencode_parity::{
     BackgroundJobInfo, DiffLineComment, LocalAutomation, McpServerConfig, SessionFtsIndex,
     SonicStatsReport, apply_snapshot_revert, apply_snapshot_unrevert, compute_sonic_stats,
@@ -493,6 +497,10 @@ pub struct SonicLinuxApp {
     pub convert_profile_idx: usize,
     pub convert_running: bool,
     pub convert_status: Option<String>,
+    /// Shared GPU-accelerated Rune image cache for inline timeline media rendering.
+    pub image_cache: rune::ImageCache,
+    /// Strong handle retention for timeline images so decoded GPU textures stay warm across frames.
+    pub retained_images: std::sync::Mutex<std::collections::HashMap<PathBuf, rune::Image>>,
     fts_index: Option<SessionFtsIndex>,
     bridge: Option<DaemonBridge>,
 }
@@ -629,6 +637,8 @@ impl SonicLinuxApp {
             convert_profile_idx: 1,
             convert_running: false,
             convert_status: None,
+            image_cache: rune::ImageCache::new(std::sync::Arc::new(|| {})),
+            retained_images: std::sync::Mutex::new(std::collections::HashMap::new()),
             fts_index: SessionFtsIndex::open_in_memory().ok(),
             bridge: None,
         }
@@ -716,6 +726,10 @@ impl SonicLinuxApp {
 
     /// Rune `setup` hook: starts the strictly local-only daemon bridge (`127.0.0.1`).
     pub fn on_setup(&mut self, waker: rune::Waker) {
+        self.image_cache = rune::ImageCache::new(waker.clone());
+        if let Ok(mut map) = self.retained_images.lock() {
+            map.clear();
+        }
         self.bridge = Some(DaemonBridge::spawn(
             self.runtime.agentd_url.clone(),
             self.runtime.server_url.clone(),
@@ -727,6 +741,24 @@ impl SonicLinuxApp {
         {
             self.trigger_catalog_search(Some("gemma-4 gguf"));
         }
+    }
+
+    /// Returns a strongly retained, GPU-cached `rune::Image` handle for a local timeline image.
+    #[must_use]
+    pub fn load_timeline_image(&self, path: &Path, size_pt: f32) -> rune::Image {
+        let key = path.to_path_buf();
+        if let Ok(mut map) = self.retained_images.lock() {
+            if let Some(existing) = map.get(&key) {
+                return existing.clone();
+            }
+            let img = self.image_cache.file_scaled(path, size_pt, 2.0);
+            if map.len() >= 48 {
+                map.clear();
+            }
+            map.insert(key, img.clone());
+            return img;
+        }
+        self.image_cache.file_scaled(path, size_pt, 2.0)
     }
 
     /// Rune `poll` hook: drains async events from the local daemon bridge.
@@ -3635,6 +3667,31 @@ impl SonicLinuxApp {
         self.hermes.observe_user_prompt(&prompt);
         let hermes_frozen_block = self.hermes.frozen_system_prompt_block();
         let discovered_instructions = discover_directory_instructions(&tool_root, &active_cwd);
+        let browseros_url_opt = self.active_browseros_mcp_url();
+        let runtime_mcp_servers = convert_desktop_mcp_configs(&self.config.mcp_servers);
+        let discovered_mcps = discover_all_mcp_servers(
+            &runtime_mcp_servers,
+            &tool_root,
+            browseros_url_opt.as_deref(),
+            self.config.sandbox.browseros_mcp_enabled,
+        );
+        let mcp_servers_summary = summarize_mcp_servers_for_prompt(&discovered_mcps);
+        let mut attached_media_paths: Vec<PathBuf> = turn_attachments
+            .iter()
+            .filter(|a| !a.path.is_empty())
+            .map(|a| PathBuf::from(&a.path))
+            .collect();
+        for p in extract_media_paths_from_text(&prompt) {
+            if !attached_media_paths.iter().any(|existing| existing == &p) {
+                attached_media_paths.push(p);
+            }
+        }
+        let media_paths_hint: Vec<String> = attached_media_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let research_intent_detected =
+            detect_research_or_identification_intent(&prompt, !attached_media_paths.is_empty());
         let turn_ctx = TurnPromptContext {
             soul_prompt,
             custom_system_prompt: self.config.custom_system_prompt.clone(),
@@ -3653,6 +3710,9 @@ impl SonicLinuxApp {
             ),
             subagent_focus,
             browseros_mcp_status: self.active_browseros_prompt_status(),
+            mcp_servers_summary,
+            research_intent_detected,
+            media_paths_hint,
             discovered_instructions,
             session_todos: active_todos.clone(),
             active_goal,
@@ -3832,6 +3892,8 @@ impl SonicLinuxApp {
                 soul_global_path,
                 browseros_mcp_url: self.active_browseros_mcp_url(),
                 browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
+                mcp_servers: runtime_mcp_servers,
+                attached_media_paths,
                 blast_radius: self.config.sandbox.blast_radius.clone(),
                 auto_format_on_edit: self.config.auto_format_on_edit,
                 initial_todos: active_todos,
@@ -3965,6 +4027,8 @@ impl SonicLinuxApp {
                     soul_global_path: soul_global_path.clone(),
                     browseros_mcp_url: self.active_browseros_mcp_url(),
                     browseros_mcp_enabled: self.config.sandbox.browseros_mcp_enabled,
+                    mcp_servers: convert_desktop_mcp_configs(&self.config.mcp_servers),
+                    attached_media_paths: extract_media_paths_from_text(&prompt),
                     blast_radius: self.config.sandbox.blast_radius.clone(),
                     auto_format_on_edit: self.config.auto_format_on_edit,
                     initial_todos: Vec::new(),

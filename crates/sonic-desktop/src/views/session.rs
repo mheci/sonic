@@ -9,8 +9,8 @@
 //!   per-session sandbox selector, local CUDA model + effort pill, and circular send arrow
 
 use rune::{
-    Color, Cursor, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, edit_access, el, row, text,
-    text_input,
+    Color, Cursor, El, FileDialogOptions, Icon, ScrollSpec, SurfaceFit, Tx, col, edit_access, el,
+    row, text, text_input,
 };
 
 use sonic_sandbox::{PermissionAction, RiskTier};
@@ -20,6 +20,9 @@ use crate::daemon_client::{
 };
 use crate::harness::AgentRoleStatus;
 use crate::inbox::{PendingApproval, ThreadStatus, TimelineEntry, TimelineEntryKind};
+use crate::mcp_research::{
+    extract_markdown_http_links, extract_markdown_image_embeds, strip_local_markdown_image_embeds,
+};
 use crate::opencode_parity::{PendingQuestion, TodoItem, TodoPriority, TodoStatus};
 use crate::state::{CenterView, ComposerTriggerKind, DrawerTab, OnboardingTab, SonicLinuxApp};
 use crate::theme::{
@@ -2072,6 +2075,8 @@ fn render_timeline_entry(
 
             if !entry.attachments.is_empty() {
                 let mut att_row = row().w_full().gap(6.0).flex_wrap().center_y();
+                let mut preview_row = row().w_full().gap(8.0).flex_wrap().center_y();
+                let mut has_previews = false;
                 for (aidx, att) in entry.attachments.iter().enumerate() {
                     let tone = match att.kind {
                         crate::inbox::AttachmentKind::Image => Tone::Accent,
@@ -2105,8 +2110,28 @@ fn render_timeline_entry(
                         );
                     }
                     att_row = att_row.child(chip);
+                    for (pidx, img_path) in att.image_paths.iter().take(2).enumerate() {
+                        let path_ref = std::path::Path::new(img_path);
+                        if path_ref.is_file() {
+                            let img = s.load_timeline_image(path_ref, 260.0);
+                            has_previews = true;
+                            preview_row = preview_row.child(
+                                el().key(format!("u-img-{eid}-{aidx}-{pidx}"))
+                                    .w(240.0)
+                                    .h(145.0)
+                                    .radius(9.0)
+                                    .continuous_corners()
+                                    .fill(t.panel_subtle)
+                                    .border(t.hairline_width, t.border_strong)
+                                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                            );
+                        }
+                    }
                 }
                 bubble = bubble.child(att_row);
+                if has_previews {
+                    bubble = bubble.child(preview_row);
+                }
             }
 
             if !entry.body.is_empty() {
@@ -2244,7 +2269,15 @@ fn render_timeline_entry(
                     ));
             }
 
-            col()
+            let md_embeds = extract_markdown_image_embeds(&entry.body);
+            let http_links = extract_markdown_http_links(&entry.body);
+            let display_markdown = if md_embeds.is_empty() {
+                entry.body.clone()
+            } else {
+                strip_local_markdown_image_embeds(&entry.body)
+            };
+
+            let mut reply_col = col()
                 .key(format!("tl-asst-{eid}"))
                 .w_full()
                 .px(2.0)
@@ -2277,8 +2310,133 @@ fn render_timeline_entry(
                         )
                         .child(right_meta),
                 )
-                .child(render_markdown(t, format!("tl-md-{eid}"), &entry.body))
-                .child(action_strip)
+                .child(render_markdown(
+                    t,
+                    format!("tl-md-{eid}"),
+                    &display_markdown,
+                ));
+
+            if !md_embeds.is_empty() || !entry.attachments.is_empty() {
+                let mut media_gallery = row()
+                    .key(format!("tl-asst-media-{eid}"))
+                    .w_full()
+                    .gap(10.0)
+                    .flex_wrap()
+                    .center_y();
+                let mut media_count = 0usize;
+                for (midx, emb) in md_embeds.iter().take(4).enumerate() {
+                    let img = s.load_timeline_image(&emb.path, 460.0);
+                    let path_copy = emb.path.display().to_string();
+                    media_count += 1;
+                    media_gallery = media_gallery.child(
+                        col()
+                            .key(format!("a-img-{eid}-{midx}"))
+                            .w(440.0)
+                            .gap(5.0)
+                            .padding(8.0)
+                            .radius(11.0)
+                            .continuous_corners()
+                            .fill(t.panel_subtle)
+                            .border(t.hairline_width, t.border_strong)
+                            .child(
+                                el().w(424.0)
+                                    .h(250.0)
+                                    .radius(8.0)
+                                    .continuous_corners()
+                                    .fill(t.code_bg)
+                                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .gap(8.0)
+                                    .child(
+                                        text(emb.alt.clone())
+                                            .font(t.text_xs_bold())
+                                            .color(t.text_muted)
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(path_copy)
+                                            .font(t.mono_xs())
+                                            .color(t.text_faint)
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    ),
+                            ),
+                    );
+                }
+                for (aidx, att) in entry.attachments.iter().enumerate() {
+                    for (pidx, img_path) in att.image_paths.iter().take(2).enumerate() {
+                        let path_ref = std::path::Path::new(img_path);
+                        if path_ref.is_file() {
+                            let img = s.load_timeline_image(path_ref, 460.0);
+                            media_count += 1;
+                            media_gallery = media_gallery.child(
+                                el().key(format!("a-att-img-{eid}-{aidx}-{pidx}"))
+                                    .w(360.0)
+                                    .h(215.0)
+                                    .radius(10.0)
+                                    .continuous_corners()
+                                    .fill(t.panel_subtle)
+                                    .border(t.hairline_width, t.border_strong)
+                                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                            );
+                        }
+                    }
+                }
+                if media_count > 0 {
+                    reply_col = reply_col.child(media_gallery);
+                }
+            }
+
+            if !http_links.is_empty() {
+                let mut links_row = row()
+                    .key(format!("tl-asst-links-{eid}"))
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y();
+                for (lidx, (label, url)) in http_links.iter().take(5).enumerate() {
+                    let open_url = url.clone();
+                    let label_short: String = label.chars().take(48).collect();
+                    links_row = links_row.child(
+                        row()
+                            .key(format!("a-link-{eid}-{lidx}"))
+                            .role("button")
+                            .label(format!("Open source {url}"))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(4.0)
+                            .gap(5.0)
+                            .radius(7.0)
+                            .fill(t.accent_subtle)
+                            .border(t.hairline_width, t.accent.alpha(0.35))
+                            .hover(t.hover)
+                            .center_y()
+                            .on_press(move |app: &mut SonicLinuxApp, tx: &mut Tx| {
+                                tx.copy(open_url.clone());
+                                open_url_in_default_browser(&open_url);
+                                app.last_notice =
+                                    Some(format!("Opened & copied source link: {open_url}"));
+                            })
+                            .child(svg_icon(&icons::ARROW_UP, 11.0, t.accent))
+                            .child(
+                                text(label_short)
+                                    .font(t.mono_xs_bold())
+                                    .color(t.accent)
+                                    .nowrap(),
+                            ),
+                    );
+                }
+                reply_col = reply_col.child(links_row);
+            }
+
+            reply_col.child(action_strip)
         }
 
         TimelineEntryKind::Reasoning {
@@ -3350,4 +3508,24 @@ fn render_snapshot_revert_bar(t: &SonicTokens, thr: &crate::inbox::InboxThread) 
                     el().key("snapshot-unrevert-empty")
                 }),
         )
+}
+
+fn open_url_in_default_browser(url: &str) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }

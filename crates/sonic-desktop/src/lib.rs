@@ -11,6 +11,7 @@ pub mod daemon_client;
 pub mod harness;
 pub mod hermes_bridge;
 pub mod inbox;
+pub mod mcp_research;
 pub mod opencode_parity;
 pub mod sandbox_tools;
 pub mod soul;
@@ -489,6 +490,60 @@ pub fn build_app_spec() -> AppSpec<SonicLinuxApp> {
             workbench_view,
         )
     }
+}
+
+static PENDING_SCREENSHOT_APP: std::sync::Mutex<Option<SonicLinuxApp>> =
+    std::sync::Mutex::new(None);
+
+fn take_pending_screenshot_app() -> SonicLinuxApp {
+    PENDING_SCREENSHOT_APP
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_else(|| SonicLinuxApp::new_headless(detect_workspace_root()))
+}
+
+/// Renders a 1440x900 headless PNG screenshot of a custom `SonicLinuxApp` state.
+pub fn render_app_screenshot(
+    app: SonicLinuxApp,
+    output_path: &std::path::Path,
+) -> Result<(), String> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create screenshot directory: {e}"))?;
+    }
+    if let Ok(mut guard) = PENDING_SCREENSHOT_APP.lock() {
+        *guard = Some(app);
+    }
+    let spec = AppSpec {
+        min_size: Some((1080.0, 680.0)),
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        on_key: Some(on_key),
+        ..AppSpec::new(
+            "Sonic — Verification",
+            (1440.0, 900.0),
+            take_pending_screenshot_app,
+            workbench_view,
+        )
+    };
+    let args = vec![
+        "--size".to_owned(),
+        "1440x900".to_owned(),
+        "--scale".to_owned(),
+        "1".to_owned(),
+        "--frames".to_owned(),
+        "8".to_owned(),
+        "--snap".to_owned(),
+        output_path.to_string_lossy().into_owned(),
+    ];
+    rune::App::new(spec)
+        .args(args)
+        .try_run_report()
+        .map(|_| ())
+        .map_err(|e| format!("rune headless screenshot render failed: {e}"))
 }
 
 /// Renders a 1440x900 headless PNG screenshot of `sonic-desktop` via `rune-headless`.

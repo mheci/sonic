@@ -25,6 +25,7 @@ use crate::inbox::{
     AttachmentKind, FilesystemAccessPreset, InboxState, InboxThread, ThreadNetworkPolicy,
     ThreadSandboxPolicy, TimelineEntry, TimelineEntryKind, TurnAttachment,
 };
+use crate::mcp_research::{McpSessionPool, execute_mcp_or_research_tool, is_mcp_or_research_tool};
 use crate::opencode_parity::{
     ArtifactKind, BackgroundJobManager, TodoItem, TodoPriority, TodoStatus, TurnSnapshotCollector,
     apply_unified_patch, auto_format_file, discover_directory_instructions, list_session_artifacts,
@@ -292,6 +293,9 @@ pub struct ToolExecutionContext {
     pub soul_global_path: PathBuf,
     pub browseros_mcp_url: Option<String>,
     pub browseros_mcp_enabled: bool,
+    pub mcp_servers: Vec<sonic_agent::McpServerConfig>,
+    pub mcp_pool: Arc<McpSessionPool>,
+    pub attached_media_paths: Vec<PathBuf>,
     pub blast_radius: BlastRadiusConfig,
     pub blast_tracker: TurnBlastRadiusTracker,
     pub snapshot_collector: TurnSnapshotCollector,
@@ -321,6 +325,9 @@ impl Default for ToolExecutionContext {
             soul_global_path: default_global_soul_path(),
             browseros_mcp_url: None,
             browseros_mcp_enabled: true,
+            mcp_servers: Vec::new(),
+            mcp_pool: Arc::new(McpSessionPool::new()),
+            attached_media_paths: Vec::new(),
             blast_radius: BlastRadiusConfig::default(),
             blast_tracker: TurnBlastRadiusTracker::new(),
             snapshot_collector: TurnSnapshotCollector::new(),
@@ -351,6 +358,9 @@ pub struct TurnPromptContext {
     pub mode_label: String,
     pub subagent_focus: Option<String>,
     pub browseros_mcp_status: Option<String>,
+    pub mcp_servers_summary: Vec<String>,
+    pub research_intent_detected: bool,
+    pub media_paths_hint: Vec<String>,
     pub discovered_instructions: Vec<(String, String)>,
     pub session_todos: Vec<TodoItem>,
     pub active_goal: Option<String>,
@@ -813,6 +823,32 @@ pub fn build_thread_chat_messages_with_context(
         sys.push_str(&format!("\nDetected web browser / MCP: {bos_status}"));
     }
 
+    if !ctx.mcp_servers_summary.is_empty() {
+        sys.push_str(
+            "\n\n# Connected & Auto-Discovered MCP App Servers (drive any external app via `mcp_list_servers`, `mcp_list_tools`, `mcp_call_tool`, `mcp_read_resource`)\n",
+        );
+        for line in ctx.mcp_servers_summary.iter().take(24) {
+            sys.push_str(&format!("- {line}\n"));
+        }
+    }
+
+    if ctx.research_intent_detected || !ctx.media_paths_hint.is_empty() {
+        sys.push_str(
+            "\n\n# Research, Forensics, Reverse Lookup & Source Attribution Playbook\n\
+             The user is asking for media/content identification, reverse lookup, metadata forensics, primary sources, or external app driving via MCP. You HAVE ALL tools required — ALWAYS execute them instead of guessing:\n\
+             1. For ANY local image or video path (or attached media), inspect forensics with `media_inspect_metadata` (EXIF/GPS/XMP/PNG/C2PA/dHash/ffprobe). For videos, extract keyframes and subtitles with `video_extract_frames`.\n\
+             2. Run `reverse_image_search` on the image/frame (supports live BrowserOS MCP Playwright visual upload to Yandex Images, SauceNAO, TinEye, and Google Lens, plus Trace.moe anime/video frame matching and web cross-checks).\n\
+             3. Verify candidate source pages using `web_fetch_metadata` (OpenGraph, JSON-LD creator/date, canonical URL, embedded media URLs, Wayback snapshots), `content_identify` (Wikipedia/Crossref/MusicBrainz/AniList/web), `web_search`, or direct `browseros_run` / `mcp_call_tool`.\n\
+             4. NEVER omit verified source URLs in your final reply — always copy the exact clickable Markdown link(s) `[Source Title](https://...)` verbatim from tool results, preferring primary artist/creator pages (ArtStation, Pixiv, DeviantArt, Facebook/Twitter/Instagram artist posts, Wikipedia, official pages) over wallpaper mirrors. When the user asks to show or print a copy of an image in the timeline chat, ALWAYS include the exact Markdown image line `![Caption](<local_path>)` returned by `reverse_image_search` or `download_media_copy` so Sonic renders the image directly in the timeline.\n",
+        );
+        if !ctx.media_paths_hint.is_empty() {
+            sys.push_str("Active media file path(s) available for immediate tool inspection:\n");
+            for p in ctx.media_paths_hint.iter().take(8) {
+                sys.push_str(&format!("- `{p}`\n"));
+            }
+        }
+    }
+
     if let Some(ref goal) = ctx.active_goal
         && !goal.trim().is_empty()
     {
@@ -1131,7 +1167,14 @@ pub fn build_system_prompt_with_template(
          23. list_sessions: {{\"query\": \"...\"}} / read_session: {{\"id\": \"...\", \"max_turns\": 20}} / search_sessions: {{\"query\": \"...\"}} — inspects, searches, and cites work done in other local Sonic sessions.\n\
          24. read_soul: {{\"scope\": \"all\"}} / update_soul: {{\"content\": \"...\", \"mode\": \"append\"|\"replace\", \"scope\": \"global\"|\"project\"}} — reads or updates the user's persistent SOUL.md persona & preferences.\n\
          25. browser_status: {{}} / browseros_run: {{\"code\": \"await page.goto('https://...'); return await page.ariaSnapshot()\"}} — inspects detected web browsers and runs Playwright scripts via BrowserOS MCP (browseros-neo).\n\
-         26. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
+         26. mcp_list_servers: {{}} / mcp_list_tools: {{\"server\": \"...\"}} / mcp_call_tool: {{\"server\": \"...\", \"tool\": \"...\", \"arguments\": {{...}}}} / mcp_list_resources: {{\"server\": \"...\"}} / mcp_read_resource: {{\"server\": \"...\", \"uri\": \"...\"}} — discovers and drives ANY external desktop/local/HTTP app over Model Context Protocol (MCP).\n\
+         27. media_inspect_metadata: {{\"path\": \"...\"}} — forensic metadata extractor (EXIF, GPS, XMP, PNG/SD/ComfyUI/C2PA chunks, WebP, MP4/ffprobe streams, SHA-256, 64-bit dHash).\n\
+         28. video_extract_frames: {{\"path\": \"...\", \"count\": 6, \"timestamps\": [\"00:00:05\"], \"extract_subtitles\": true}} — extracts video keyframes as PNGs and embedded subtitles for visual/reverse lookup.\n\
+         29. reverse_image_search: {{\"path\": \"...\", \"url\": \"...\", \"engines\": [\"all\"], \"hint_query\": \"...\"}} — multi-engine visual reverse lookup (live BrowserOS Yandex/SauceNAO/TinEye/Lens upload, Trace.moe frame matching, web cross-check, and local timeline copy staging).\n\
+         30. web_fetch_metadata: {{\"url\": \"https://...\", \"include_wayback\": true}} — fetches canonical URL, OpenGraph, Twitter Card, JSON-LD creator/date, embedded image/video URLs, Wayback snapshots, and clean page text.\n\
+         31. content_identify: {{\"query\": \"...\", \"kind\": \"auto\"|\"academic\"|\"media\"|\"music\"|\"general\"}} — cross-checks Wikipedia, Crossref, MusicBrainz, AniList, and ranked web search for authoritative primary sources.\n\
+         32. download_media_copy: {{\"url\": \"https://...\", \"path\": \"...\", \"caption\": \"...\"}} — stages a verified image locally and returns `![Caption](<local_path>)` so Sonic renders it inline in the timeline chat.\n\
+         33. system_info: {{}} — reports host OS, CPU cores, architecture, workspace path, and active blast-radius guardrails.\n\n\
          {HERMES_TOOL_CATALOG_PROMPT}\n\n\
          Remember previous turns in this conversation. If a tool returns SANDBOX BLOCKED or BLAST RADIUS BLOCKED, explain clearly which guardrail triggered so the user can review or adjust it in the header pill or Settings -> Safety & Limits.",
         if policy.block_secrets {
@@ -1579,6 +1622,9 @@ pub async fn execute_sandboxed_tool_with_context(
         if let Some(outcome) = bridge.try_execute_tool(call) {
             return outcome;
         }
+    }
+    if is_mcp_or_research_tool(&call.name) {
+        return execute_mcp_or_research_tool(call, policy, workspace_root, http, ctx, t0).await;
     }
     match call.name.as_str() {
         "list_sessions" => return exec_list_sessions(call, workspace_root, ctx, t0),

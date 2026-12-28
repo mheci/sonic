@@ -30,6 +30,7 @@ use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
 use crate::config::BlastRadiusConfig;
 use crate::harness::{DiagSeverity, DiagnosticItem};
 use crate::inbox::ThreadSandboxPolicy;
+use crate::mcp_research::McpSessionPool;
 use crate::opencode_parity::{
     BackgroundJobInfo, BackgroundJobManager, BackgroundJobStatus, PendingQuestion, QuestionOption,
     SnapshotFileEntry, TodoItem, TurnSnapshot, TurnSnapshotCollector, parse_all_tool_calls,
@@ -214,6 +215,8 @@ pub struct PendingChatTurn {
     pub soul_global_path: PathBuf,
     pub browseros_mcp_url: Option<String>,
     pub browseros_mcp_enabled: bool,
+    pub mcp_servers: Vec<sonic_agent::McpServerConfig>,
+    pub attached_media_paths: Vec<PathBuf>,
     pub blast_radius: BlastRadiusConfig,
     pub auto_format_on_edit: bool,
     pub initial_todos: Vec<TodoItem>,
@@ -258,6 +261,8 @@ pub struct SendChatCommand {
     pub soul_global_path: PathBuf,
     pub browseros_mcp_url: Option<String>,
     pub browseros_mcp_enabled: bool,
+    pub mcp_servers: Vec<sonic_agent::McpServerConfig>,
+    pub attached_media_paths: Vec<PathBuf>,
     pub blast_radius: BlastRadiusConfig,
     pub auto_format_on_edit: bool,
     pub initial_todos: Vec<TodoItem>,
@@ -717,6 +722,7 @@ impl DaemonBridge {
                         Arc::new(Mutex::new(None));
                     let cancel_gen = Arc::new(AtomicBool::new(false));
                     let bg_jobs = BackgroundJobManager::new();
+                    let mcp_pool = Arc::new(McpSessionPool::new());
                     let perm_engine = std::env::current_dir()
                         .ok()
                         .and_then(|cwd| PermissionPolicyEngine::load_for_workspace(cwd).ok())
@@ -773,6 +779,8 @@ impl DaemonBridge {
                                     soul_global_path,
                                     browseros_mcp_url,
                                     browseros_mcp_enabled,
+                                    mcp_servers,
+                                    attached_media_paths,
                                     blast_radius,
                                     auto_format_on_edit,
                                     initial_todos,
@@ -786,6 +794,7 @@ impl DaemonBridge {
                                 let w = waker.clone();
                                 let cancel = cancel_gen.clone();
                                 let jobs = bg_jobs.clone();
+                                let pool = mcp_pool.clone();
                                 let gate = perm_gate.clone();
                                 tokio::spawn(async move {
                                     let turn = AgenticTurnInput {
@@ -806,6 +815,9 @@ impl DaemonBridge {
                                         soul_global_path,
                                         browseros_mcp_url,
                                         browseros_mcp_enabled,
+                                        mcp_servers,
+                                        mcp_pool: pool,
+                                        attached_media_paths,
                                         blast_radius,
                                         auto_format_on_edit,
                                         initial_todos,
@@ -827,6 +839,7 @@ impl DaemonBridge {
                                     server_url: safe_server.clone(),
                                     managed_slot: managed_server.clone(),
                                     bg_jobs: bg_jobs.clone(),
+                                    mcp_pool: mcp_pool.clone(),
                                     perm_gate: perm_gate.clone(),
                                     cancel: cancel_gen.clone(),
                                     evt_tx: evt_tx.clone(),
@@ -1551,6 +1564,7 @@ struct EngineSpawnCtx {
     server_url: String,
     managed_slot: Arc<Mutex<Option<tokio::process::Child>>>,
     bg_jobs: BackgroundJobManager,
+    mcp_pool: Arc<McpSessionPool>,
     perm_gate: PermissionGateContext,
     cancel: Arc<AtomicBool>,
     evt_tx: Sender<DaemonEvent>,
@@ -1563,6 +1577,7 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
     let server_url = ctx.server_url.as_str();
     let managed_slot = ctx.managed_slot;
     let bg_jobs = ctx.bg_jobs;
+    let mcp_pool = ctx.mcp_pool;
     let perm_gate = ctx.perm_gate;
     let cancel = ctx.cancel;
     let evt_tx = &ctx.evt_tx;
@@ -1824,6 +1839,9 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
             soul_global_path: pending.soul_global_path,
             browseros_mcp_url: pending.browseros_mcp_url,
             browseros_mcp_enabled: pending.browseros_mcp_enabled,
+            mcp_servers: pending.mcp_servers,
+            mcp_pool,
+            attached_media_paths: pending.attached_media_paths,
             blast_radius: pending.blast_radius,
             auto_format_on_edit: pending.auto_format_on_edit,
             initial_todos: pending.initial_todos,
@@ -1906,6 +1924,9 @@ struct AgenticTurnInput {
     soul_global_path: PathBuf,
     browseros_mcp_url: Option<String>,
     browseros_mcp_enabled: bool,
+    mcp_servers: Vec<sonic_agent::McpServerConfig>,
+    mcp_pool: Arc<McpSessionPool>,
+    attached_media_paths: Vec<PathBuf>,
     blast_radius: BlastRadiusConfig,
     auto_format_on_edit: bool,
     initial_todos: Vec<TodoItem>,
@@ -1994,16 +2015,48 @@ pub fn build_permission_request(
             }
             PermissionCheckRequest::file_ops("apply_patch", paths)
         }
-        "http_get" | "web_search" | "network_check" => {
+        "http_get"
+        | "web_search"
+        | "network_check"
+        | "reverse_image_search"
+        | "web_fetch_metadata"
+        | "content_identify"
+        | "download_media_copy" => {
             let target = call
                 .arguments
                 .get("url")
+                .or_else(|| call.arguments.get("path"))
                 .or_else(|| call.arguments.get("host"))
                 .or_else(|| call.arguments.get("query"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .trim();
             PermissionCheckRequest::network(name, target)
+        }
+        "media_inspect_metadata" | "video_extract_frames" => {
+            let path = call
+                .arguments
+                .get("path")
+                .or_else(|| call.arguments.get("file_path"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(".")
+                .trim();
+            PermissionCheckRequest::file_op(name, path)
+        }
+        "mcp_call_tool" => {
+            let server = call
+                .arguments
+                .get("server")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("mcp")
+                .trim();
+            let tool = call
+                .arguments
+                .get("tool")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("call")
+                .trim();
+            PermissionCheckRequest::network("mcp_call_tool", format!("{server}:{tool}"))
         }
         "codemode_exec" => {
             let code = call
@@ -2593,6 +2646,9 @@ async fn run_agentic_chat_turn(
                         soul_global_path: turn.soul_global_path.clone(),
                         browseros_mcp_url: turn.browseros_mcp_url.clone(),
                         browseros_mcp_enabled: turn.browseros_mcp_enabled,
+                        mcp_servers: turn.mcp_servers.clone(),
+                        mcp_pool: turn.mcp_pool.clone(),
+                        attached_media_paths: turn.attached_media_paths.clone(),
                         blast_radius: turn.blast_radius.clone(),
                         blast_tracker: blast_tracker.clone(),
                         snapshot_collector: snapshot_collector.clone(),
