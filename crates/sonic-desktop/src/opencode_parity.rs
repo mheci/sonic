@@ -246,27 +246,93 @@ fn parse_repaired_tool_payload(inner: &str, raw: &str) -> Option<ParsedToolCall>
     })
 }
 
+/// Extracts top-level balanced `{ ... }` JSON object slices from `text`, properly honoring
+/// double-quoted string escapes (`\"`, `\\`).
+fn extract_balanced_json_objects(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(start) = obj_start.take()
+                {
+                    out.push((start, &text[start..=i]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Recover a truncated trailing `{ ...` object that was missing its final `}`
+    if depth > 0
+        && let Some(start) = obj_start
+    {
+        out.push((start, text[start..].trim()));
+    }
+    out
+}
+
 /// Parses ALL tool calls from an assistant response (preserving source order) with automatic
-/// JSON repair so independent tool calls can execute in parallel.
+/// JSON repair so independent tool calls can execute in parallel — even when small local LLMs
+/// omit intermediate `</tool_call>` closing tags or pack multiple JSON objects into one tag.
 #[must_use]
 pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     let mut found: Vec<(usize, ParsedToolCall)> = Vec::new();
 
-    // 1. All `<tool_call>...</tool_call>` blocks
+    // 1. All `<tool_call>...</tool_call>` blocks (also handles unclosed `<tool_call>` followed
+    //    directly by another `<tool_call>`, or multiple JSON objects inside one `<tool_call>`!)
     let mut cursor = 0;
     while let Some(rel) = response[cursor..].find("<tool_call>") {
         let start = cursor + rel;
-        let after = &response[start + "<tool_call>".len()..];
-        let (end_rel, advance) = match after.find("</tool_call>") {
-            Some(e) => (e, "<tool_call>".len() + e + "</tool_call>".len()),
-            None => (after.len(), "<tool_call>".len() + after.len()),
+        let body_start = start + "<tool_call>".len();
+        let after = &response[body_start..];
+        let next_close = after.find("</tool_call>");
+        let next_open = after.find("<tool_call>");
+        let (end_rel, advance) = match (next_close, next_open) {
+            (Some(c), Some(o)) if o < c => (o, "<tool_call>".len() + o),
+            (Some(c), _) => (c, "<tool_call>".len() + c + "</tool_call>".len()),
+            (None, Some(o)) => (o, "<tool_call>".len() + o),
+            (None, None) => (after.len(), "<tool_call>".len() + after.len()),
         };
         let inner = after[..end_rel].trim();
-        if let Some(parsed) = parse_repaired_tool_payload(
-            inner,
-            &response[start..start + "<tool_call>".len() + end_rel],
-        ) {
+        if let Some(parsed) =
+            parse_repaired_tool_payload(inner, &response[start..body_start + end_rel])
+        {
             found.push((start, parsed));
+        } else {
+            // Multiple JSON objects packed into one `<tool_call>` or trailing prose inside tag
+            for (rel_obj, obj_slice) in extract_balanced_json_objects(inner) {
+                if let Some(parsed) = parse_repaired_tool_payload(obj_slice, obj_slice) {
+                    found.push((body_start + rel_obj, parsed));
+                }
+            }
         }
         cursor = start + advance.max(1);
     }
@@ -275,10 +341,15 @@ pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     cursor = 0;
     while let Some(rel) = response[cursor..].find("<|call>") {
         let start = cursor + rel;
-        let after = &response[start + "<|call>".len()..];
-        let (end_rel, advance) = match after.find("<call|>") {
-            Some(e) => (e, "<|call>".len() + e + "<call|>".len()),
-            None => (after.len(), "<|call>".len() + after.len()),
+        let body_start = start + "<|call>".len();
+        let after = &response[body_start..];
+        let next_close = after.find("<call|>");
+        let next_open = after.find("<|call>");
+        let (end_rel, advance) = match (next_close, next_open) {
+            (Some(c), Some(o)) if o < c => (o, "<|call>".len() + o),
+            (Some(c), _) => (c, "<|call>".len() + c + "<call|>".len()),
+            (None, Some(o)) => (o, "<|call>".len() + o),
+            (None, None) => (after.len(), "<|call>".len() + after.len()),
         };
         let inner = after[..end_rel].trim();
         let body = inner.strip_prefix("call:").unwrap_or(inner).trim();
@@ -311,6 +382,12 @@ pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
             let inner = after[..end_rel].trim();
             if let Some(parsed) = parse_repaired_tool_payload(inner, inner) {
                 found.push((start, parsed));
+            } else {
+                for (rel_obj, obj_slice) in extract_balanced_json_objects(inner) {
+                    if let Some(parsed) = parse_repaired_tool_payload(obj_slice, obj_slice) {
+                        found.push((start + rel_obj, parsed));
+                    }
+                }
             }
             cursor = start + "```tool_call".len() + end_rel + 3;
         } else {
@@ -327,15 +404,17 @@ pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
             let after = &response[start + "```json".len()..];
             if let Some(end_rel) = after.find("```") {
                 let inner = after[..end_rel].trim();
-                if let Some(parsed) = parse_repaired_tool_payload(inner, inner)
-                    && parsed
-                        .name
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                    && parsed.arguments.is_object()
-                    && inner.contains("\"arguments\"")
-                {
-                    found.push((start, parsed));
+                for (rel_obj, obj_slice) in extract_balanced_json_objects(inner) {
+                    if let Some(parsed) = parse_repaired_tool_payload(obj_slice, obj_slice)
+                        && parsed
+                            .name
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                        && parsed.arguments.is_object()
+                        && obj_slice.contains("\"arguments\"")
+                    {
+                        found.push((start + rel_obj, parsed));
+                    }
                 }
                 cursor = start + "```json".len() + end_rel + 3;
             } else {
@@ -372,6 +451,22 @@ pub fn parse_all_tool_calls(response: &str) -> Vec<ParsedToolCall> {
                         ));
                     }
                 }
+            }
+        }
+    }
+
+    // 6. Last-resort bare JSON tool object fallback (`{"name": "tool_name", "arguments": {...}}`)
+    if found.is_empty() && response.contains("\"arguments\"") && response.contains("\"name\"") {
+        for (pos, obj_slice) in extract_balanced_json_objects(response) {
+            if let Some(parsed) = parse_repaired_tool_payload(obj_slice, obj_slice)
+                && parsed
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && parsed.arguments.is_object()
+                && obj_slice.contains("\"arguments\"")
+            {
+                found.push((pos, parsed));
             }
         }
     }
@@ -2068,6 +2163,20 @@ mod tests {
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
         assert_eq!(calls[1].name, "grep_files");
         assert_eq!(calls[1].arguments["pattern"], "TODO");
+
+        // Regression test: small local LLMs frequently open multiple `<tool_call>` tags and only
+        // emit a single `</tool_call>` at the very end (or pack multiple JSON objects in one tag).
+        let unclosed_multi = "thought\nI will execute the three necessary tools again, ensuring no extra commentary.<tool_call>{\"name\": \"media_inspect_metadata\", \"arguments\": {\"path\": \"D:\\\\images\\\\sample.jpeg\"}}\n<tool_call>{\"name\": \"reverse_image_search\", \"arguments\": {\"path\": \"D:\\\\images\\\\sample.jpeg\"}}\n<tool_call>{\"name\": \"find_similar_images\", \"arguments\": {\"path\": \"D:\\\\images\\\\sample.jpeg\"}}\n</tool_call>";
+        let calls3 = parse_all_tool_calls(unclosed_multi);
+        assert_eq!(
+            calls3.len(),
+            3,
+            "Must parse all 3 unclosed parallel tool calls"
+        );
+        assert_eq!(calls3[0].name, "media_inspect_metadata");
+        assert_eq!(calls3[1].name, "reverse_image_search");
+        assert_eq!(calls3[2].name, "find_similar_images");
+        assert_eq!(calls3[1].arguments["path"], r"D:\images\sample.jpeg");
     }
 
     #[test]

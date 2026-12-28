@@ -2561,14 +2561,16 @@ pub fn detect_stalled_tool_intent(
         );
     }
 
-    // Even after 1+ tool calls, if the model emits a short trailing "Let me now fetch..." promise without calling a tool
-    if clean.len() < 420
-        && (expresses_deferred_intent || mentions_tool_name)
+    // After 1 tool call has executed, only nudge if the model explicitly wrote a short
+    // trailing promise without links/images — never loop aggressively after multiple tools ran.
+    if tools_executed == 1
+        && clean.len() < 320
+        && expresses_deferred_intent
         && !lower.contains("http://")
         && !lower.contains("https://")
     {
         return Some(
-            "You indicated a next tool step without executing it. Emit the `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` block now, or if you have all needed data, give your complete, thorough final answer with all links and images."
+            "You indicated a next tool step without executing it. Either emit the `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` block now, or present your complete final answer using the tool results already gathered."
                 .to_owned(),
         );
     }
@@ -2626,6 +2628,8 @@ async fn run_agentic_chat_turn(
     const MAX_TOOL_STEPS: usize = 12;
     let mut total_tokens: u64 = 0;
     let mut tools_executed: usize = 0;
+    let mut executed_call_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut continuation_nudges: usize = 0;
     let mut visual_nudges: usize = 0;
     let mut auto_similar_fallback_done = false;
@@ -2798,6 +2802,50 @@ async fn run_agentic_chat_turn(
                         return;
                     }
 
+                    // Deduplicate identical repeated tool calls in the same turn so small local
+                    // LLMs can never get trapped re-executing the exact same tool call forever.
+                    let mut fresh_calls: Vec<ParsedToolCall> = Vec::new();
+                    let mut dup_calls: Vec<ParsedToolCall> = Vec::new();
+                    for c in calls {
+                        let sig = format!(
+                            "{}:{}",
+                            c.name,
+                            serde_json::to_string(&c.arguments).unwrap_or_default()
+                        );
+                        if executed_call_keys.insert(sig) {
+                            fresh_calls.push(c);
+                        } else {
+                            dup_calls.push(c);
+                        }
+                    }
+
+                    if fresh_calls.is_empty() {
+                        let dup_names = dup_calls
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: Some(MessageContent::Text(reply)),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                        turn.messages.push(ChatMessage {
+                            role: ChatRole::User,
+                            content: Some(MessageContent::Text(format!(
+                                "<system-update>\nYou already ran `{dup_names}` with those exact arguments earlier in this turn and received their full results above. Do NOT call any more tools — write your rich, expressive final response to the user right now using the results already gathered above, including all verified Markdown links and image embeds.\n</system-update>"
+                            ))),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                        waker();
+                        continue;
+                    }
+
+                    let calls = fresh_calls;
                     let names_label = calls
                         .iter()
                         .map(|c| c.name.as_str())
@@ -4023,6 +4071,8 @@ fn strip_thought_tags_for_display(raw: &str) -> String {
         ("<|thought>", "<thought|>"),
         ("<think>", "</think>"),
         ("<thought>", "</thought>"),
+        ("<tool_call>", "</tool_call>"),
+        ("<|call>", "<call|>"),
     ] {
         while let Some(a) = s.find(open) {
             if let Some(b_rel) = s[a + open.len()..].find(close) {
@@ -4032,6 +4082,31 @@ fn strip_thought_tags_for_display(raw: &str) -> String {
                 s.truncate(a);
                 break;
             }
+        }
+    }
+    // Strip leaked bare Gemma 4 `thought\n...` preamble when `sonic-server` omitted `<|channel>`
+    // delimiter tokens around an internal reasoning block.
+    let trimmed = s.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("thought\r\n")
+        .or_else(|| trimmed.strip_prefix("thought\n"))
+    {
+        let lower_rest = rest.to_ascii_lowercase();
+        if let Some(split_pos) = rest.rfind("\n\n") {
+            let tail = rest[split_pos + 2..].trim();
+            if !tail.is_empty()
+                && !tail.to_ascii_lowercase().starts_with("i will execute")
+                && !tail.to_ascii_lowercase().starts_with("the user is ")
+            {
+                return tail.to_owned();
+            }
+        }
+        if lower_rest.starts_with("the user ")
+            || lower_rest.starts_with("i need to ")
+            || lower_rest.starts_with("i must ")
+            || lower_rest.starts_with("i will execute")
+        {
+            return String::new();
         }
     }
     s.trim().to_owned()
