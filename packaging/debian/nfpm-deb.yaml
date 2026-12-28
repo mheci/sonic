@@ -6,7 +6,7 @@ version: "${SONIC_VERSION}"
 release: "1"
 section: devel
 priority: optional
-maintainer: "Sonic Contributors <maintainers@sonic.dev>"
+maintainer: "mheci <274998646+mheci@users.noreply.github.com>"
 description: |
   Local-first native desktop agentic coding harness.
   Sonic bundles the sonic CLI, sonic-agentd local daemon, and sonic-desktop

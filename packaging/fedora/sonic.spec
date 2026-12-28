@@ -75,5 +75,5 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/sonic.desktop
 %{_datadir}/icons/hicolor/512x512/apps/sonic.png
 
 %changelog
-* Sun Dec 27 2026 Sonic Contributors <maintainers@sonic.dev> - 0.1.0-1
+* Sun Dec 27 2026 mheci <274998646+mheci@users.noreply.github.com> - 0.1.0-1
 - Initial Fedora Stable release bundling sonic, sonic-agentd, and sonic-desktop.

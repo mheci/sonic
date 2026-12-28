@@ -6,7 +6,7 @@
     <packageSourceUrl>https://github.com/mheci/sonic/tree/main/packaging/windows/chocolatey</packageSourceUrl>
     <owners>Sonic Contributors</owners>
     <title>Sonic</title>
-    <authors>Sonic Contributors</authors>
+    <authors>mheci</authors>
     <projectUrl>https://github.com/mheci/sonic</projectUrl>
     <iconUrl>https://raw.githubusercontent.com/mheci/sonic/main/assets/logo/sonic-128.png</iconUrl>
     <copyright>Copyright (c) 2026 Sonic Contributors</copyright>

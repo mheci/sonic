@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: sonic
-Upstream-Contact: Sonic Contributors <maintainers@sonic.dev>
+Upstream-Contact: mheci <274998646+mheci@users.noreply.github.com>
 Source: https://github.com/mheci/sonic
 
 Files: *

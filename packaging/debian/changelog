@@ -4,4 +4,4 @@ sonic (0.1.0-1) stable; urgency=medium
   * Bundles sonic CLI, sonic-agentd local daemon, and sonic-desktop native Rune GPU shell.
   * Adds desktop entry, sonic:// URI handler, hicolor icon set, and man page.
 
- -- Sonic Contributors <maintainers@sonic.dev>  Sun, 27 Dec 2026 00:00:00 +0000
+ -- mheci <274998646+mheci@users.noreply.github.com>  Sun, 27 Dec 2026 00:00:00 +0000

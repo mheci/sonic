@@ -1,7 +1,7 @@
 Source: sonic
 Section: devel
 Priority: optional
-Maintainer: Sonic Contributors <maintainers@sonic.dev>
+Maintainer: mheci <274998646+mheci@users.noreply.github.com>
 Build-Depends:
  debhelper-compat (= 13),
  cargo,
