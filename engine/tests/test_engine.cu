@@ -1,9 +1,13 @@
 #include "sonic/cuda_utils.h"
 #include "sonic/engine.h"
+#include "sonic/ggml_iq_dequant.h"
 #include "sonic/gguf.h"
 #include "sonic/json.h"
 #include "sonic/kernels.h"
 #include "sonic/kv_cache.h"
+#include "sonic/multimodal.h"
+#include "sonic/muse_eagle.h"
+#include "sonic/muse_kernels.h"
 #include "sonic/safetensors.h"
 #include "sonic/sonic_format.h"
 #include "sonic/sparse_kv.h"
@@ -699,6 +703,3109 @@ void test_roofline_qa_kernels() {
             cublasLtMatmulDescDestroy(op);
             cublasLtDestroy(lt);
         }
+    }
+}
+
+void fill_valid_ggml_iq_matrix(sonic::DType dt, std::vector<uint8_t>& buf, int N, int K, std::mt19937& rng) {
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    const size_t bs = sonic::dtype_block_size(dt);
+    const size_t ts = sonic::dtype_type_size(dt);
+    const size_t nb_row = static_cast<size_t>(K) / bs;
+    const size_t total_blocks = static_cast<size_t>(N) * nb_row;
+    buf.resize(total_blocks * ts);
+    for (uint8_t& b : buf) {
+        b = static_cast<uint8_t>(byte_dist(rng));
+    }
+
+    for (size_t b = 0; b < total_blocks; ++b) {
+        uint8_t* blk = buf.data() + b * ts;
+        const __half h_d = __float2half(0.02f * static_cast<float>(1 + (b % 4)));
+        const __half h_dm = __float2half(0.01f * static_cast<float>(1 + (b % 3)));
+        uint16_t d_u16 = 0, dm_u16 = 0;
+        std::memcpy(&d_u16, &h_d, sizeof(uint16_t));
+        std::memcpy(&dm_u16, &h_dm, sizeof(uint16_t));
+
+        switch (dt) {
+            case sonic::DType::Q2_0:
+            case sonic::DType::IQ1_S:
+            case sonic::DType::IQ2_XXS:
+            case sonic::DType::IQ2_XS:
+            case sonic::DType::IQ2_S:
+            case sonic::DType::IQ3_XXS:
+            case sonic::DType::IQ3_S:
+            case sonic::DType::IQ4_NL:
+            case sonic::DType::IQ4_XS:
+                std::memcpy(blk, &d_u16, sizeof(uint16_t));
+                break;
+            case sonic::DType::Q2_K:
+                std::memcpy(blk + 80, &d_u16, sizeof(uint16_t));
+                std::memcpy(blk + 82, &dm_u16, sizeof(uint16_t));
+                break;
+            case sonic::DType::Q3_K:
+                std::memcpy(blk + 108, &d_u16, sizeof(uint16_t));
+                break;
+            case sonic::DType::TQ1_0:
+                for (int i = 0; i < 48; ++i) {
+                    blk[i] = static_cast<uint8_t>(blk[i] % 243u);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    blk[48 + j] = static_cast<uint8_t>((blk[48 + j] % 81u) * 3u);
+                }
+                std::memcpy(blk + 52, &d_u16, sizeof(uint16_t));
+                break;
+            case sonic::DType::TQ2_0:
+                for (int i = 0; i < 64; ++i) {
+                    const uint8_t v = blk[i];
+                    blk[i] = static_cast<uint8_t>(
+                        (v % 3u) |
+                        (((v >> 2) % 3u) << 2) |
+                        (((v >> 4) % 3u) << 4) |
+                        (((v >> 6) % 3u) << 6));
+                }
+                std::memcpy(blk + 64, &d_u16, sizeof(uint16_t));
+                break;
+            case sonic::DType::IQ1_M: {
+                uint16_t sc[4] = {};
+                std::memcpy(sc, blk + 48, sizeof(sc));
+                sc[0] = static_cast<uint16_t>((sc[0] & 0x0FFFu) | ((d_u16 & 0x000Fu) << 12));
+                sc[1] = static_cast<uint16_t>((sc[1] & 0x0FFFu) | ((d_u16 & 0x00F0u) << 8));
+                sc[2] = static_cast<uint16_t>((sc[2] & 0x0FFFu) | ((d_u16 & 0x0F00u) << 4));
+                sc[3] = static_cast<uint16_t>((sc[3] & 0x0FFFu) | (d_u16 & 0xF000u));
+                std::memcpy(blk + 48, sc, sizeof(sc));
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+void test_muse_ggml_iq_ext_quants() {
+    std::printf("[TEST] Muse-Glimmer all 14 extended GGML IQ/K/TQ dequantizers + Wave-5 FP16 TC & GEMV...\n");
+    const sonic::DType kAll14[] = {
+        sonic::DType::Q2_0,    sonic::DType::Q2_K,    sonic::DType::Q3_K,    sonic::DType::IQ1_S,
+        sonic::DType::IQ1_M,   sonic::DType::IQ2_XXS, sonic::DType::IQ2_XS,  sonic::DType::IQ2_S,
+        sonic::DType::IQ3_XXS, sonic::DType::IQ3_S,   sonic::DType::IQ4_NL,  sonic::DType::IQ4_XS,
+        sonic::DType::TQ1_0,   sonic::DType::TQ2_0,
+    };
+
+    std::mt19937 rng(20261228);
+    std::uniform_real_distribution<float> x_dist(-0.8f, 0.8f);
+
+    // 1. CPU vs GPU F32/F16 dequant + M=1,4 direct GEMV across all 14 types at odd N=37, K=512
+    {
+        constexpr int N = 37;
+        constexpr int K = 512;
+        constexpr int M_MAX = 4;
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+        for (float& v : h_x) v = x_dist(rng);
+
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_f32(static_cast<size_t>(N) * K * sizeof(float));
+        sonic::CudaBuffer d_f16(static_cast<size_t>(N) * K * sizeof(__half));
+        sonic::CudaBuffer d_y(static_cast<size_t>(M_MAX) * N * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+
+        std::vector<uint8_t> h_raw;
+        std::vector<float> h_cpu(static_cast<size_t>(N) * K);
+        std::vector<float> h_gpu(static_cast<size_t>(N) * K);
+        std::vector<__half> h_gpu16(static_cast<size_t>(N) * K);
+
+        for (sonic::DType dt : kAll14) {
+            EXPECT_TRUE(sonic::kernels::is_ggml_iq_or_ext_quant(dt), "is_ggml_iq_or_ext_quant true for all 14 types");
+            fill_valid_ggml_iq_matrix(dt, h_raw, N, K, rng);
+
+            sonic::CudaBuffer d_w(h_raw.size());
+            SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice));
+
+            EXPECT_TRUE(sonic::kernels::dequantize_ggml_iq_matrix_cpu(h_raw.data(), dt, h_cpu.data(), N, K),
+                        "dequantize_ggml_iq_matrix_cpu succeeded");
+            EXPECT_TRUE(sonic::kernels::dequantize_ggml_iq_to_f32_gpu(d_w.data(), dt, d_f32.as<float>(), N, K, nullptr),
+                        "dequantize_ggml_iq_to_f32_gpu succeeded");
+            EXPECT_TRUE(sonic::kernels::dequantize_ggml_iq_to_f16_gpu(d_w.data(), dt, d_f16.data(), N, K, nullptr),
+                        "dequantize_ggml_iq_to_f16_gpu succeeded");
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            SONIC_CUDA_CHECK(cudaMemcpy(h_gpu.data(), d_f32.data(), d_f32.size(), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_gpu16.data(), d_f16.data(), d_f16.size(), cudaMemcpyDeviceToHost));
+
+            bool all_finite = true;
+            float max_f32_err = 0.0f;
+            float max_f16_err = 0.0f;
+            for (size_t i = 0; i < h_cpu.size(); ++i) {
+                if (!std::isfinite(h_cpu[i]) || !std::isfinite(h_gpu[i])) {
+                    all_finite = false;
+                    break;
+                }
+                max_f32_err = std::max(max_f32_err, std::fabs(h_cpu[i] - h_gpu[i]));
+                const float ref16 = __half2float(__float2half(h_cpu[i]));
+                max_f16_err = std::max(max_f16_err, std::fabs(ref16 - __half2float(h_gpu16[i])));
+            }
+            EXPECT_TRUE(all_finite, "GGML IQ dequant produces strictly finite outputs");
+            EXPECT_NEAR(max_f32_err, 0.0f, 1e-5f, "GGML IQ CPU vs GPU F32 dequant exact parity");
+            EXPECT_NEAR(max_f16_err, 0.0f, 1e-3f, "GGML IQ CPU vs GPU F16 dequant exact parity");
+
+            for (int tm : {1, 4}) {
+                EXPECT_TRUE(sonic::kernels::matmul_ggml_iq_f32_gpu(
+                                d_w.data(), dt, d_x.as<float>(), d_y.as<float>(), tm, N, K, nullptr),
+                            "matmul_ggml_iq_f32_gpu succeeded");
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(static_cast<size_t>(tm) * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                double max_mag = 1e-4, max_err = 0.0;
+                for (int m = 0; m < tm; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            ref += static_cast<double>(h_cpu[static_cast<size_t>(r) * K + k]) *
+                                   static_cast<double>(h_x[static_cast<size_t>(m) * K + k]);
+                        }
+                        max_mag = std::max(max_mag, std::fabs(ref));
+                        max_err = std::max(max_err, std::fabs(static_cast<double>(h_y[static_cast<size_t>(m) * N + r]) - ref));
+                    }
+                }
+                EXPECT_NEAR(max_err / max_mag, 0.0, 2.5e-3, "matmul_ggml_iq_f32_gpu M=1,4 relative parity");
+            }
+        }
+    }
+
+    // 2. Wave-5 IQ1_S / IQ1_M FP16 Tensor Core & IQ2_XXS GEMV parity (M = 1, 4, 8, 16, odd N=73, CUDA Graph replay)
+    {
+        constexpr int N = 73;
+        constexpr int K = 2048;
+        constexpr int M_MAX = 16;
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+        for (float& v : h_x) v = x_dist(rng);
+
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_y(static_cast<size_t>(M_MAX) * N * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+
+        cudaStream_t cap_stream = nullptr;
+        SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+
+        std::vector<uint8_t> h_raw;
+        std::vector<float> h_cpu(static_cast<size_t>(N) * K);
+        for (sonic::DType dt : {sonic::DType::IQ1_S, sonic::DType::IQ1_M, sonic::DType::IQ2_XXS}) {
+            fill_valid_ggml_iq_matrix(dt, h_raw, N, K, rng);
+            EXPECT_TRUE(sonic::kernels::dequantize_ggml_iq_matrix_cpu(h_raw.data(), dt, h_cpu.data(), N, K),
+                        "Wave-5 IQ CPU reference dequant");
+
+            sonic::CudaBuffer d_w(h_raw.size());
+            SONIC_CUDA_CHECK(cudaMemcpy(d_w.data(), h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice));
+
+            std::vector<float> h_y1_eager;
+            std::vector<float> h_y16_eager(static_cast<size_t>(M_MAX) * N, 0.0f);
+            for (int tm : {1, 4, 8, 16}) {
+                EXPECT_TRUE(sonic::kernels::matmul_ggml_iq_f32_gpu(
+                                d_w.data(), dt, d_x.as<float>(), d_y.as<float>(), tm, N, K, nullptr),
+                            "Wave-5 IQ matmul M=1,4,8,16");
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(static_cast<size_t>(tm) * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                if (tm == 1) {
+                    h_y1_eager = h_y;
+                }
+                if (tm == 16) {
+                    h_y16_eager = h_y;
+                }
+
+                double max_mag = 1e-4, max_err = 0.0;
+                for (int m = 0; m < tm; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double ref = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            ref += static_cast<double>(h_cpu[static_cast<size_t>(r) * K + k]) *
+                                   static_cast<double>(h_x[static_cast<size_t>(m) * K + k]);
+                        }
+                        max_mag = std::max(max_mag, std::fabs(ref));
+                        max_err = std::max(max_err, std::fabs(static_cast<double>(h_y[static_cast<size_t>(m) * N + r]) - ref));
+                    }
+                }
+                // IQ1_S/IQ1_M align M=1 input rounding with M=2..16 block-scaled FP16 HMMA for bit-exact speculative parity.
+                const double tol = (dt == sonic::DType::IQ2_XXS) ? 2e-4 : 2.5e-3;
+                EXPECT_NEAR(max_err / max_mag, 0.0, tol, "Wave-5 IQ1_S/IQ1_M TC & IQ2_XXS GEMV accuracy");
+            }
+            // Enforce strict M=1 vs M=16 row-0 speculative parity (< 1e-5 relative error across all IQ types)
+            {
+                double max_m = 1e-4, max_d = 0.0;
+                for (int r = 0; r < N; ++r) {
+                    max_m = std::max(max_m, std::fabs(static_cast<double>(h_y16_eager[r])));
+                    max_d = std::max(max_d, std::fabs(static_cast<double>(h_y1_eager[r]) - static_cast<double>(h_y16_eager[r])));
+                }
+                EXPECT_NEAR(max_d / max_m, 0.0, 1e-5, "Wave-13.6 IQ M=1 vs M=16 speculative exact parity");
+            }
+
+            // CUDA Graph capture & 3x replay bit-exact determinism at M=16, odd N=73
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t graph_exec = nullptr;
+            SONIC_CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
+            const bool cap_ok = sonic::kernels::matmul_ggml_iq_f32_gpu(
+                d_w.data(), dt, d_x.as<float>(), d_y.as<float>(), M_MAX, N, K, cap_stream);
+            SONIC_CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
+            EXPECT_TRUE(cap_ok && graph != nullptr, "Wave-5 IQ CUDA Graph capture succeeded");
+            SONIC_CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, 0));
+
+            d_y.zero();
+            for (int rep = 0; rep < 3; ++rep) {
+                SONIC_CUDA_CHECK(cudaGraphLaunch(graph_exec, cap_stream));
+            }
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+
+            std::vector<float> h_y16_graph(static_cast<size_t>(M_MAX) * N);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_y16_graph.data(), d_y.data(), h_y16_graph.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            EXPECT_TRUE(std::memcmp(h_y16_eager.data(), h_y16_graph.data(), h_y16_eager.size() * sizeof(float)) == 0,
+                        "Wave-5 IQ CUDA Graph replay 0-ULP bit-exact match vs eager");
+
+            SONIC_CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+            SONIC_CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+        SONIC_CUDA_CHECK(cudaStreamDestroy(cap_stream));
+    }
+}
+
+void test_muse_wht64_and_hypernova_quants() {
+    std::printf("[TEST] Orthogonal WHT-64 + Hypernova Q2_LM64/LM128/TQ1_256/VQ8_256/VQ8_128 + SwiGLU + QKVG...\n");
+    std::mt19937 rng(987654);
+    std::normal_distribution<float> w_dist(0.0f, 0.35f);
+    std::uniform_real_distribution<float> x_dist(-0.75f, 0.75f);
+
+    // 1. Orthogonal WHT-64 CPU & GPU parity, energy preservation, and H^2 = I round-trip
+    {
+        constexpr int N = 33;
+        constexpr int K = 256;
+        std::vector<float> h_orig(static_cast<size_t>(N) * K);
+        double orig_l2 = 0.0;
+        for (float& v : h_orig) {
+            v = x_dist(rng);
+            orig_l2 += static_cast<double>(v) * v;
+        }
+
+        std::vector<float> h_cpu = h_orig;
+        sonic::CudaBuffer d_gpu(h_orig.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_gpu.data(), h_orig.data(), d_gpu.size(), cudaMemcpyHostToDevice));
+
+        sonic::kernels::fwht64_inplace_cpu(h_cpu.data(), N, K);
+        sonic::kernels::fwht64_inplace_gpu(d_gpu.as<float>(), N, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> h_gpu_fwd(h_orig.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(h_gpu_fwd.data(), d_gpu.data(), d_gpu.size(), cudaMemcpyDeviceToHost));
+
+        float max_fwd_diff = 0.0f;
+        double rot_l2 = 0.0;
+        for (size_t i = 0; i < h_orig.size(); ++i) {
+            max_fwd_diff = std::max(max_fwd_diff, std::fabs(h_cpu[i] - h_gpu_fwd[i]));
+            rot_l2 += static_cast<double>(h_cpu[i]) * h_cpu[i];
+        }
+        EXPECT_NEAR(max_fwd_diff, 0.0f, 1e-5f, "fwht64_inplace_cpu vs fwht64_inplace_gpu forward parity");
+        EXPECT_NEAR(std::fabs(rot_l2 - orig_l2) / std::max(orig_l2, 1.0), 0.0, 1e-5, "WHT-64 orthogonal L2 norm preservation");
+
+        // Second application must invert back to original (H^T = H, H^2 = I)
+        sonic::kernels::fwht64_inplace_cpu(h_cpu.data(), N, K);
+        sonic::kernels::fwht64_inplace_gpu(d_gpu.as<float>(), N, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_gpu_rt(h_orig.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(h_gpu_rt.data(), d_gpu.data(), d_gpu.size(), cudaMemcpyDeviceToHost));
+
+        float max_cpu_rt = 0.0f;
+        float max_gpu_rt = 0.0f;
+        for (size_t i = 0; i < h_orig.size(); ++i) {
+            max_cpu_rt = std::max(max_cpu_rt, std::fabs(h_cpu[i] - h_orig[i]));
+            max_gpu_rt = std::max(max_gpu_rt, std::fabs(h_gpu_rt[i] - h_orig[i]));
+        }
+        EXPECT_NEAR(max_cpu_rt, 0.0f, 1e-5f, "fwht64_inplace_cpu round-trip max_err < 1e-5");
+        EXPECT_NEAR(max_gpu_rt, 0.0f, 1e-5f, "fwht64_inplace_gpu round-trip max_err < 1e-5");
+    }
+
+    // Shared synthetic inputs for Hypernova weight formats (N=128, K=512, M_MAX=16)
+    constexpr int N = 128;
+    constexpr int K = 512;
+    constexpr int M_MAX = 16;
+    const int n_q8 = K / 32;
+
+    std::vector<float> h_w(static_cast<size_t>(N) * K);
+    std::vector<float> h_w_up_src(static_cast<size_t>(N) * K);
+    for (float& v : h_w) v = w_dist(rng);
+    for (float& v : h_w_up_src) v = w_dist(rng);
+
+    std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+    for (float& v : h_x) v = x_dist(rng);
+
+    sonic::CudaBuffer d_w_src(h_w.size() * sizeof(float));
+    sonic::CudaBuffer d_w_up_src(h_w_up_src.size() * sizeof(float));
+    sonic::CudaBuffer d_x_rot(h_x.size() * sizeof(float));
+    sonic::CudaBuffer d_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_q8) * sizeof(sonic::kernels::BlockQ8_1));
+    sonic::CudaBuffer d_y(static_cast<size_t>(M_MAX) * N * sizeof(float));
+    sonic::CudaBuffer d_f16(static_cast<size_t>(N) * K * sizeof(__half));
+
+    SONIC_CUDA_CHECK(cudaMemcpy(d_w_src.data(), h_w.data(), d_w_src.size(), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_w_up_src.data(), h_w_up_src.data(), d_w_up_src.size(), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_x_rot.data(), h_x.data(), d_x_rot.size(), cudaMemcpyHostToDevice));
+
+    // Rotate X by WHT-64 and quantize to BlockQ8_1
+    sonic::kernels::fwht64_inplace_gpu(d_x_rot.as<float>(), M_MAX, K, nullptr);
+    sonic::kernels::quantize_f32_to_q8_1(d_x_rot.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), M_MAX, K, nullptr);
+    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<sonic::kernels::BlockQ8_1> h_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_q8));
+    SONIC_CUDA_CHECK(cudaMemcpy(h_xq8.data(), d_xq8.data(), d_xq8.size(), cudaMemcpyDeviceToHost));
+    std::vector<float> h_xq8_f32(static_cast<size_t>(M_MAX) * K);
+    for (int m = 0; m < M_MAX; ++m) {
+        for (int b = 0; b < n_q8; ++b) {
+            const auto& blk = h_xq8[static_cast<size_t>(m) * static_cast<size_t>(n_q8) + static_cast<size_t>(b)];
+            for (int j = 0; j < 32; ++j) {
+                h_xq8_f32[static_cast<size_t>(m) * K + static_cast<size_t>(b * 32 + j)] =
+                    blk.d * static_cast<float>(blk.qs[j]);
+            }
+        }
+    }
+
+    auto check_matmul_vs_dequant = [&](const std::vector<float>& w_rot, const std::vector<float>& y_gpu,
+                                       int tm, double tol, const char* label) {
+        double max_mag = 1e-4, max_err = 0.0;
+        for (int m = 0; m < tm; ++m) {
+            for (int r = 0; r < N; ++r) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    ref += static_cast<double>(w_rot[static_cast<size_t>(r) * K + k]) *
+                           static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * K + k]);
+                }
+                max_mag = std::max(max_mag, std::fabs(ref));
+                max_err = std::max(max_err, std::fabs(static_cast<double>(y_gpu[static_cast<size_t>(m) * N + r]) - ref));
+            }
+        }
+        EXPECT_NEAR(max_err / max_mag, 0.0, tol, label);
+    };
+
+    auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+            na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+            nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return dot / std::max(std::sqrt(na * nb), 1e-12);
+    };
+
+    // 2. SONIC_Q2_LM64, SONIC_Q2_LM128, SONIC_TQ1_256 pack + dequant + matmul (M = 1, 8, 16)
+    sonic::CudaBuffer d_q2_64(sonic::sonic_q2_lm64_bytes(N, K));
+    sonic::CudaBuffer d_q2_64_up(sonic::sonic_q2_lm64_bytes(N, K));
+    sonic::CudaBuffer d_q2_128(sonic::sonic_q2_lm128_bytes(N, K));
+    sonic::CudaBuffer d_tq1(sonic::sonic_tq1_256_bytes(N, K));
+
+    sonic::kernels::quantize_f32_to_sonic_q2_lm64_gpu(d_w_src.as<float>(), d_q2_64.data(), N, K, true, nullptr);
+    sonic::kernels::quantize_f32_to_sonic_q2_lm64_gpu(d_w_up_src.as<float>(), d_q2_64_up.data(), N, K, true, nullptr);
+    sonic::kernels::quantize_f32_to_sonic_q2_lm128_gpu(d_w_src.as<float>(), d_q2_128.data(), N, K, true, nullptr);
+    sonic::kernels::quantize_f32_to_sonic_tq1_256_gpu(d_w_src.as<float>(), d_tq1.data(), N, K, true, nullptr);
+    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+    {
+        struct FmtCase {
+            sonic::SonicWeightFormat fmt;
+            void* d_buf;
+            size_t nbytes;
+            double min_cos;
+            const char* name;
+        };
+        const FmtCase cases[] = {
+            {sonic::SonicWeightFormat::SONIC_Q2_LM64,  d_q2_64.data(),  d_q2_64.size(),  0.92, "SONIC_Q2_LM64"},
+            {sonic::SonicWeightFormat::SONIC_Q2_LM128, d_q2_128.data(), d_q2_128.size(), 0.91, "SONIC_Q2_LM128"},
+            {sonic::SonicWeightFormat::SONIC_TQ1_256,  d_tq1.data(),    d_tq1.size(),    0.85, "SONIC_TQ1_256"},
+        };
+
+        std::vector<float> h_w_rot(static_cast<size_t>(N) * K);
+        std::vector<float> h_w_inv(static_cast<size_t>(N) * K);
+        std::vector<__half> h_f16(static_cast<size_t>(N) * K);
+
+        for (const auto& c : cases) {
+            std::vector<uint8_t> h_packed(c.nbytes);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_packed.data(), c.d_buf, c.nbytes, cudaMemcpyDeviceToHost));
+
+            if (c.fmt == sonic::SonicWeightFormat::SONIC_Q2_LM64) {
+                sonic::kernels::dequant_sonic_q2_lm64_to_f32_cpu(h_packed.data(), h_w_rot.data(), N, K, false);
+                sonic::kernels::dequant_sonic_q2_lm64_to_f32_cpu(h_packed.data(), h_w_inv.data(), N, K, true);
+                sonic::kernels::dequant_sonic_q2_lm64_to_f16_gpu(c.d_buf, d_f16.data(), N, K, nullptr);
+            } else if (c.fmt == sonic::SonicWeightFormat::SONIC_Q2_LM128) {
+                sonic::kernels::dequant_sonic_q2_lm128_to_f32_cpu(h_packed.data(), h_w_rot.data(), N, K, false);
+                sonic::kernels::dequant_sonic_q2_lm128_to_f32_cpu(h_packed.data(), h_w_inv.data(), N, K, true);
+                sonic::kernels::dequant_sonic_q2_lm128_to_f16_gpu(c.d_buf, d_f16.data(), N, K, nullptr);
+            } else {
+                sonic::kernels::dequant_sonic_tq1_256_to_f32_cpu(h_packed.data(), h_w_rot.data(), N, K, false);
+                sonic::kernels::dequant_sonic_tq1_256_to_f32_cpu(h_packed.data(), h_w_inv.data(), N, K, true);
+                sonic::kernels::dequant_sonic_tq1_256_to_f16_gpu(c.d_buf, d_f16.data(), N, K, nullptr);
+            }
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            SONIC_CUDA_CHECK(cudaMemcpy(h_f16.data(), d_f16.data(), d_f16.size(), cudaMemcpyDeviceToHost));
+
+            EXPECT_TRUE(cosine_sim(h_w, h_w_inv) >= c.min_cos, "Hypernova WHT-64 quantize+inverse reconstruction cosine similarity");
+
+            float max_f16_err = 0.0f;
+            for (size_t i = 0; i < h_w_rot.size(); ++i) {
+                max_f16_err = std::max(max_f16_err, std::fabs(h_w_rot[i] - __half2float(h_f16[i])));
+            }
+            EXPECT_NEAR(max_f16_err, 0.0f, 2e-3f, "Hypernova GPU F16 vs CPU F32 dequant parity");
+
+            for (int tm : {1, 8, 16}) {
+                if (c.fmt == sonic::SonicWeightFormat::SONIC_Q2_LM64) {
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(c.d_buf, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), tm, N, K, nullptr);
+                } else if (c.fmt == sonic::SonicWeightFormat::SONIC_Q2_LM128) {
+                    sonic::kernels::matmul_sonic_q2_lm128_q8_1(c.d_buf, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), tm, N, K, nullptr);
+                } else {
+                    sonic::kernels::matmul_sonic_tq1_256_q8_1(c.d_buf, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), tm, N, K, nullptr);
+                }
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_y(static_cast<size_t>(tm) * N);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                check_matmul_vs_dequant(h_w_rot, h_y, tm, 5e-4, c.name);
+            }
+        }
+    }
+
+    // 3. SONIC_VQ8_256 & SONIC_VQ8_128 GPU K-means++ codebook training + slab quantize + matmul (M = 1, 8, 16)
+    sonic::CudaBuffer d_vq256(sonic::sonic_vq8_256_bytes(N, K));
+    sonic::CudaBuffer d_vq256_up(sonic::sonic_vq8_256_bytes(N, K));
+    sonic::CudaBuffer d_vq128(sonic::sonic_vq8_128_bytes(N, K));
+    d_vq256.zero();
+    d_vq256_up.zero();
+    d_vq128.zero();
+
+    auto build_vq8_gpu = [&](const sonic::CudaBuffer& src_f32, sonic::CudaBuffer& dst_vq, int gs) {
+        size_t off_codes = 0, off_qsc = 0, off_row_sc = 0, tot = 0;
+        sonic::sonic_vq8_layout(N, K, gs, off_codes, off_qsc, off_row_sc, tot);
+        uint8_t* base = dst_vq.as<uint8_t>();
+        auto* d_cb_lo = reinterpret_cast<uint32_t*>(base);
+        auto* d_cb_hi = reinterpret_cast<uint32_t*>(base + 1024u);
+        auto* d_codes = reinterpret_cast<uint16_t*>(base + off_codes);
+        auto* d_qsc   = base + off_qsc;
+        auto* d_rsc   = reinterpret_cast<float*>(base + off_row_sc);
+        sonic::kernels::train_sonic_vq8_codebook_gpu(src_f32.as<float>(), N, K, gs, true, d_cb_lo, d_cb_hi, nullptr);
+        sonic::kernels::quantize_f32_slab_to_sonic_vq8_gpu(
+            src_f32.as<float>(), d_cb_lo, d_cb_hi, d_codes, d_qsc, d_rsc, N, K, gs, true, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    build_vq8_gpu(d_w_src, d_vq256, 256);
+    build_vq8_gpu(d_w_up_src, d_vq256_up, 256);
+    build_vq8_gpu(d_w_src, d_vq128, 128);
+
+    for (int gs : {256, 128}) {
+        sonic::CudaBuffer& dvq = (gs == 256) ? d_vq256 : d_vq128;
+        std::vector<uint8_t> h_vq(dvq.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(h_vq.data(), dvq.data(), dvq.size(), cudaMemcpyDeviceToHost));
+
+        std::vector<float> h_w_rot(static_cast<size_t>(N) * K);
+        std::vector<float> h_w_inv(static_cast<size_t>(N) * K);
+        sonic::kernels::dequant_sonic_vq8_to_f32_cpu(h_vq.data(), h_w_rot.data(), N, K, gs, false);
+        sonic::kernels::dequant_sonic_vq8_to_f32_cpu(h_vq.data(), h_w_inv.data(), N, K, gs, true);
+
+        const double vq_cos = cosine_sim(h_w, h_w_inv);
+        EXPECT_TRUE(vq_cos >= 0.93, "SONIC_VQ8 GPU K-means++ codebook + slab quantize cosine similarity >= 0.93");
+
+        sonic::kernels::dequant_sonic_vq8_to_f16_gpu(dvq.data(), d_f16.data(), N, K, gs, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__half> h_f16(static_cast<size_t>(N) * K);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_f16.data(), d_f16.data(), d_f16.size(), cudaMemcpyDeviceToHost));
+        float max_f16_err = 0.0f;
+        for (size_t i = 0; i < h_w_rot.size(); ++i) {
+            max_f16_err = std::max(max_f16_err, std::fabs(h_w_rot[i] - __half2float(h_f16[i])));
+        }
+        EXPECT_NEAR(max_f16_err, 0.0f, 2e-3f, "SONIC_VQ8 GPU F16 vs CPU F32 dequant parity");
+
+        for (int tm : {1, 8, 16}) {
+            sonic::kernels::matmul_sonic_vq8_q8_1(
+                dvq.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), tm, N, K, gs, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_y(static_cast<size_t>(tm) * N);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            check_matmul_vs_dequant(h_w_rot, h_y, tm, 5e-4, (gs == 256) ? "SONIC_VQ8_256 matmul" : "SONIC_VQ8_128 matmul");
+        }
+    }
+
+    // 4. Fused matmul_sonic_q2_gate_up_swiglu parity (Q2_LM64 & VQ8_256, M = 1, 8, 16, Y_f32 + WHT-64 Y_q8)
+    {
+        const int n_out_q8 = N / 32;
+        sonic::CudaBuffer d_yg_ref(static_cast<size_t>(M_MAX) * N * sizeof(float));
+        sonic::CudaBuffer d_yu_ref(static_cast<size_t>(M_MAX) * N * sizeof(float));
+        sonic::CudaBuffer d_sw_f32(static_cast<size_t>(M_MAX) * N * sizeof(float));
+        sonic::CudaBuffer d_sw_q8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_out_q8) * sizeof(sonic::kernels::BlockQ8_1));
+
+        for (bool use_vq8 : {false, true}) {
+            const void* wg = use_vq8 ? d_vq256.data() : d_q2_64.data();
+            const void* wu = use_vq8 ? d_vq256_up.data() : d_q2_64_up.data();
+            const auto fmt = use_vq8 ? sonic::SonicWeightFormat::SONIC_VQ8_256
+                                     : sonic::SonicWeightFormat::SONIC_Q2_LM64;
+
+            for (int tm : {1, 8, 16}) {
+                if (use_vq8) {
+                    sonic::kernels::matmul_sonic_vq8_q8_1(wg, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yg_ref.as<float>(), tm, N, K, 256, nullptr);
+                    sonic::kernels::matmul_sonic_vq8_q8_1(wu, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yu_ref.as<float>(), tm, N, K, 256, nullptr);
+                } else {
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(wg, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yg_ref.as<float>(), tm, N, K, nullptr);
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(wu, d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yu_ref.as<float>(), tm, N, K, nullptr);
+                }
+                sonic::kernels::matmul_sonic_q2_gate_up_swiglu(
+                    wg, fmt, wu, fmt, d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    d_sw_f32.as<float>(), d_sw_q8.as<sonic::kernels::BlockQ8_1>(),
+                    tm, N, K, /*apply_wht64=*/true, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+                std::vector<float> h_g(static_cast<size_t>(tm) * N);
+                std::vector<float> h_u(static_cast<size_t>(tm) * N);
+                std::vector<float> h_swf(static_cast<size_t>(tm) * N);
+                std::vector<sonic::kernels::BlockQ8_1> h_swq(static_cast<size_t>(tm) * static_cast<size_t>(n_out_q8));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_g.data(), d_yg_ref.data(), h_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_u.data(), d_yu_ref.data(), h_u.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_swf.data(), d_sw_f32.data(), h_swf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_swq.data(), d_sw_q8.data(), h_swq.size() * sizeof(sonic::kernels::BlockQ8_1), cudaMemcpyDeviceToHost));
+
+                std::vector<float> h_ref_sw(static_cast<size_t>(tm) * N);
+                double max_f32_mag = 1e-4, max_f32_err = 0.0;
+                for (size_t i = 0; i < h_ref_sw.size(); ++i) {
+                    const float gv = h_g[i];
+                    const float silu_g = gv / (1.0f + std::exp(-gv));
+                    const float sw = silu_g * h_u[i];
+                    h_ref_sw[i] = sw;
+                    max_f32_mag = std::max(max_f32_mag, static_cast<double>(std::fabs(sw)));
+                    max_f32_err = std::max(max_f32_err, static_cast<double>(std::fabs(h_swf[i] - sw)));
+                }
+                EXPECT_NEAR(max_f32_err / max_f32_mag, 0.0, 2e-4, "matmul_sonic_q2_gate_up_swiglu Y_f32 parity");
+
+                // Y_q8 holds Q8_1(WHT64(silu(gate) * up))
+                sonic::kernels::fwht64_inplace_cpu(h_ref_sw.data(), tm, N);
+                double max_q8_mag = 1e-4, max_q8_err = 0.0;
+                for (int m = 0; m < tm; ++m) {
+                    for (int b = 0; b < n_out_q8; ++b) {
+                        const auto& blk = h_swq[static_cast<size_t>(m) * static_cast<size_t>(n_out_q8) + static_cast<size_t>(b)];
+                        for (int j = 0; j < 32; ++j) {
+                            const float ref_v = h_ref_sw[static_cast<size_t>(m) * N + static_cast<size_t>(b * 32 + j)];
+                            const float got_v = blk.d * static_cast<float>(blk.qs[j]);
+                            max_q8_mag = std::max(max_q8_mag, static_cast<double>(std::fabs(ref_v)));
+                            max_q8_err = std::max(max_q8_err, static_cast<double>(std::fabs(got_v - ref_v)));
+                        }
+                    }
+                }
+                EXPECT_NEAR(max_q8_err / max_q8_mag, 0.0, 1.5e-2, "matmul_sonic_q2_gate_up_swiglu WHT-64 Y_q8 parity");
+            }
+        }
+    }
+
+    // 5. Fused single-launch matmul_muse_qkvg_m1 parity (mixed VQ8_256 + Q2_LM64 + Q4_G32 KV)
+    {
+        constexpr int NKV = 64;
+        sonic::CudaBuffer d_wk_q4(sonic::sonic_q4_g32_bytes(NKV, K));
+        sonic::CudaBuffer d_wv_q4(sonic::sonic_q4_g32_bytes(NKV, K));
+        sonic::kernels::quantize_f32_to_sonic_q4_g32(d_w_src.as<float>(), d_wk_q4.data(), NKV, K, nullptr);
+        sonic::kernels::quantize_f32_to_sonic_q4_g32(d_w_up_src.as<float>(), d_wv_q4.data(), NKV, K, nullptr);
+
+        sonic::CudaBuffer d_yq_f(N * sizeof(float)), d_yg_f(N * sizeof(float));
+        sonic::CudaBuffer d_yk_f(NKV * sizeof(float)), d_yv_f(NKV * sizeof(float));
+        sonic::CudaBuffer d_yq_r(N * sizeof(float)), d_yg_r(N * sizeof(float));
+        sonic::CudaBuffer d_yk_r(NKV * sizeof(float)), d_yv_r(NKV * sizeof(float));
+
+        sonic::kernels::matmul_muse_qkvg_m1(
+            d_vq256.data(), sonic::SonicWeightFormat::SONIC_VQ8_256, d_yq_f.as<float>(), N,
+            d_q2_64_up.data(), sonic::SonicWeightFormat::SONIC_Q2_LM64, d_yg_f.as<float>(), N,
+            d_wk_q4.data(), sonic::SonicWeightFormat::SONIC_Q4_G32, d_yk_f.as<float>(), NKV,
+            d_wv_q4.data(), sonic::SonicWeightFormat::SONIC_Q4_G32, d_yv_f.as<float>(), NKV,
+            d_xq8.as<sonic::kernels::BlockQ8_1>(), K, nullptr);
+
+        sonic::kernels::matmul_sonic_vq8_q8_1(d_vq256.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yq_r.as<float>(), 1, N, K, 256, nullptr);
+        sonic::kernels::matmul_sonic_q2_lm64_q8_1(d_q2_64_up.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yg_r.as<float>(), 1, N, K, nullptr);
+        sonic::kernels::matmul_sonic_q4_g32_q8_1(d_wk_q4.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yk_r.as<float>(), 1, NKV, K, 0.0f, nullptr);
+        sonic::kernels::matmul_sonic_q4_g32_q8_1(d_wv_q4.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_yv_r.as<float>(), 1, NKV, K, 0.0f, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto max_vec_diff = [](const sonic::CudaBuffer& a, const sonic::CudaBuffer& b, int n) -> float {
+            std::vector<float> ha(static_cast<size_t>(n)), hb(static_cast<size_t>(n));
+            SONIC_CUDA_CHECK(cudaMemcpy(ha.data(), a.data(), ha.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(hb.data(), b.data(), hb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float md = 0.0f;
+            for (int i = 0; i < n; ++i) md = std::max(md, std::fabs(ha[i] - hb[i]));
+            return md;
+        };
+        EXPECT_NEAR(max_vec_diff(d_yq_f, d_yq_r, N),   0.0f, 1e-4f, "matmul_muse_qkvg_m1 Q (VQ8_256) parity");
+        EXPECT_NEAR(max_vec_diff(d_yg_f, d_yg_r, N),   0.0f, 1e-4f, "matmul_muse_qkvg_m1 Gate (Q2_LM64) parity");
+        EXPECT_NEAR(max_vec_diff(d_yk_f, d_yk_r, NKV), 0.0f, 1e-4f, "matmul_muse_qkvg_m1 K (Q4_G32) parity");
+        EXPECT_NEAR(max_vec_diff(d_yv_f, d_yv_r, NKV), 0.0f, 1e-4f, "matmul_muse_qkvg_m1 V (Q4_G32) parity");
+    }
+}
+
+void test_muse_q4_g32_tc_hot_lm_lora_and_chat() {
+    std::printf("[TEST] Wave-5 Q4_G32 INT8 TC + Hot-LM Argmax/Logits + Rank-1/Sparse LoRA + Muse-Glimmer Chat...\n");
+    std::mt19937 rng(424242);
+    std::normal_distribution<float> w_dist(0.0f, 0.30f);
+    std::uniform_real_distribution<float> x_dist(-0.7f, 0.7f);
+
+    // 1. Wave-5 matmul_sonic_q4_g32_q8_1 INT8 Tensor Core (M = 1, 8, 16; N = 256, 768, 1280; softcap = 0 & 20)
+    {
+        constexpr int K = 512;
+        constexpr int M_MAX = 16;
+        constexpr int N_MAX = 1280;
+        const int n_q8 = K / 32;
+
+        std::vector<float> h_w_src(static_cast<size_t>(N_MAX) * K);
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+        for (float& v : h_w_src) v = w_dist(rng);
+        for (float& v : h_x) v = x_dist(rng);
+
+        sonic::CudaBuffer d_w_src(h_w_src.size() * sizeof(float));
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_q8) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_y(static_cast<size_t>(M_MAX) * N_MAX * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_w_src.data(), h_w_src.data(), d_w_src.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::quantize_f32_to_q8_1(d_x.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), M_MAX, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<sonic::kernels::BlockQ8_1> h_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_q8));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_xq8.data(), d_xq8.data(), d_xq8.size(), cudaMemcpyDeviceToHost));
+        std::vector<float> h_xq8_f32(static_cast<size_t>(M_MAX) * K);
+        for (int m = 0; m < M_MAX; ++m) {
+            for (int b = 0; b < n_q8; ++b) {
+                const auto& blk = h_xq8[static_cast<size_t>(m) * static_cast<size_t>(n_q8) + static_cast<size_t>(b)];
+                for (int j = 0; j < 32; ++j) {
+                    h_xq8_f32[static_cast<size_t>(m) * K + static_cast<size_t>(b * 32 + j)] =
+                        blk.d * static_cast<float>(blk.qs[j]);
+                }
+            }
+        }
+
+        for (int N : {256, 768, 1280}) {
+            size_t off_sc = 0, q4_tot = 0;
+            sonic::sonic_q4_g32_layout(N, K, off_sc, q4_tot);
+            sonic::CudaBuffer d_q4(q4_tot);
+            sonic::CudaBuffer d_q4_f16(static_cast<size_t>(N) * K * sizeof(__half));
+            sonic::kernels::quantize_f32_to_sonic_q4_g32(d_w_src.as<float>(), d_q4.data(), N, K, nullptr);
+            sonic::kernels::dequant_sonic_q4_g32_to_f16(d_q4.data(), d_q4_f16.data(), N, K, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<uint8_t> h_q4(q4_tot);
+            std::vector<__half> h_wf16(static_cast<size_t>(N) * K);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_q4.data(), d_q4.data(), q4_tot, cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_wf16.data(), d_q4_f16.data(), d_q4_f16.size(), cudaMemcpyDeviceToHost));
+
+            // Exact FP32 CPU dequantization of SONIC_Q4_G32 (avoids 10-bit FP16 product rounding)
+            std::vector<float> h_wf32(static_cast<size_t>(N) * K);
+            const size_t total_grps = static_cast<size_t>(N) * static_cast<size_t>(n_q8);
+            float max_q4_f16_err = 0.0f;
+            for (size_t g = 0; g < total_grps; ++g) {
+                const uint8_t* qs_g = h_q4.data() + g * 16u;
+                __half h_d;
+                std::memcpy(&h_d, h_q4.data() + off_sc + g * 2u, sizeof(__half));
+                const float d = __half2float(h_d);
+                float* dst_g = h_wf32.data() + g * 32u;
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t bv = qs_g[i];
+                    dst_g[i]      = d * static_cast<float>(static_cast<int>(bv & 0x0Fu) - 8);
+                    dst_g[16 + i] = d * static_cast<float>(static_cast<int>(bv >> 4) - 8);
+                }
+            }
+            for (size_t i = 0; i < h_wf32.size(); ++i) {
+                max_q4_f16_err = std::max(max_q4_f16_err,
+                                          std::fabs(__half2float(__float2half(h_wf32[i])) - __half2float(h_wf16[i])));
+            }
+            EXPECT_NEAR(max_q4_f16_err, 0.0f, 1e-4f, "dequant_sonic_q4_g32_to_f16 exact FP16 parity");
+
+            for (float cap : {0.0f, 20.0f}) {
+                for (int tm : {1, 8, 16}) {
+                    sonic::kernels::matmul_sonic_q4_g32_q8_1(
+                        d_q4.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), tm, N, K, cap, nullptr);
+                    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<float> h_y(static_cast<size_t>(tm) * N);
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                    double max_mag = 1e-4, max_err = 0.0;
+                    for (int m = 0; m < tm; ++m) {
+                        for (int r = 0; r < N; ++r) {
+                            double dot = 0.0;
+                            for (int k = 0; k < K; ++k) {
+                                dot += static_cast<double>(h_wf32[static_cast<size_t>(r) * K + k]) *
+                                       static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * K + k]);
+                            }
+                            const double ref = (cap > 0.0f)
+                                                   ? (static_cast<double>(cap) * std::tanh(dot / static_cast<double>(cap)))
+                                                   : dot;
+                            max_mag = std::max(max_mag, std::fabs(ref));
+                            max_err = std::max(max_err, std::fabs(static_cast<double>(h_y[static_cast<size_t>(m) * N + r]) - ref));
+                        }
+                    }
+                    EXPECT_NEAR(max_err / max_mag, 0.0, 1e-5, "Wave-5 matmul_sonic_q4_g32_q8_1 INT8 TC exact parity");
+
+                    if (N == 768 && tm == 16 && cap == 20.0f) {
+                        cudaStream_t gs = nullptr;
+                        cudaGraph_t gr = nullptr;
+                        cudaGraphExec_t ge = nullptr;
+                        SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+                        SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+                        sonic::kernels::matmul_sonic_q4_g32_q8_1(
+                            d_q4.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_y.as<float>(), tm, N, K, cap, gs);
+                        SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+                        SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+                        d_y.zero();
+                        for (int rep = 0; rep < 3; ++rep) {
+                            SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                        }
+                        SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                        std::vector<float> h_y_gr(static_cast<size_t>(tm) * N);
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_y_gr.data(), d_y.data(), h_y_gr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        EXPECT_TRUE(std::memcmp(h_y.data(), h_y_gr.data(), h_y.size() * sizeof(float)) == 0,
+                                    "Wave-5 matmul_sonic_q4_g32_q8_1 CUDA Graph replay 0-ULP bit-exact match");
+                        SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+                        SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+                        SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. matmul_sonic_q2_lm_argmax & matmul_sonic_vq8_hot_logits (Q3_G64 & VQ8_256, M=1,8,16, n_total_rows, top2, scale+softcap)
+    {
+        constexpr int N_TOTAL = 2048;
+        constexpr int N_SLICE = 768;
+        constexpr int K = 512;
+        constexpr int M_MAX = 16;
+        const int n_q8 = K / 32;
+
+        std::vector<float> h_w_src(static_cast<size_t>(N_TOTAL) * K);
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+        for (float& v : h_w_src) v = w_dist(rng);
+        for (float& v : h_x) v = x_dist(rng);
+
+        std::vector<int32_t> h_hot_ids(N_TOTAL);
+        for (int i = 0; i < N_TOTAL; ++i) h_hot_ids[static_cast<size_t>(i)] = 100000 + i * 3;
+
+        sonic::CudaBuffer d_w_src(h_w_src.size() * sizeof(float));
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_q8) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_hot_ids(h_hot_ids.size() * sizeof(int32_t));
+        sonic::CudaBuffer d_out_id(M_MAX * sizeof(int32_t));
+        sonic::CudaBuffer d_out_top2(M_MAX * sizeof(int32_t));
+        sonic::CudaBuffer d_out_margin(M_MAX * sizeof(float));
+        sonic::CudaBuffer d_scratch(1024ULL * 1024ULL);
+        sonic::CudaBuffer d_logits(static_cast<size_t>(M_MAX) * N_TOTAL * sizeof(float));
+
+        SONIC_CUDA_CHECK(cudaMemcpy(d_w_src.data(), h_w_src.data(), d_w_src.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_hot_ids.data(), h_hot_ids.data(), d_hot_ids.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::quantize_f32_to_q8_1(d_x.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), M_MAX, K, nullptr);
+
+        sonic::CudaBuffer d_q3(sonic::sonic_q3_g64_bytes(N_TOTAL, K));
+        sonic::kernels::quantize_f32_to_sonic_q3_g64(d_w_src.as<float>(), d_q3.data(), N_TOTAL, K, nullptr);
+
+        sonic::CudaBuffer d_vq(sonic::sonic_vq8_256_bytes(N_TOTAL, K));
+        d_vq.zero();
+        {
+            size_t oc = 0, oq = 0, orw = 0, tot = 0;
+            sonic::sonic_vq8_layout(N_TOTAL, K, 256, oc, oq, orw, tot);
+            uint8_t* base = d_vq.as<uint8_t>();
+            sonic::kernels::train_sonic_vq8_codebook_gpu(
+                d_w_src.as<float>(), N_TOTAL, K, 256, false,
+                reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u), nullptr);
+            sonic::kernels::quantize_f32_slab_to_sonic_vq8_gpu(
+                d_w_src.as<float>(),
+                reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u),
+                reinterpret_cast<uint16_t*>(base + oc), base + oq, reinterpret_cast<float*>(base + orw),
+                N_TOTAL, K, 256, false, nullptr);
+        }
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<sonic::kernels::BlockQ8_1> h_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(n_q8));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_xq8.data(), d_xq8.data(), d_xq8.size(), cudaMemcpyDeviceToHost));
+        std::vector<float> h_xq8_f32(static_cast<size_t>(M_MAX) * K);
+        for (int m = 0; m < M_MAX; ++m) {
+            for (int b = 0; b < n_q8; ++b) {
+                const auto& blk = h_xq8[static_cast<size_t>(m) * static_cast<size_t>(n_q8) + static_cast<size_t>(b)];
+                for (int j = 0; j < 32; ++j) {
+                    h_xq8_f32[static_cast<size_t>(m) * K + static_cast<size_t>(b * 32 + j)] =
+                        blk.d * static_cast<float>(blk.qs[j]);
+                }
+            }
+        }
+
+        for (bool is_vq8 : {false, true}) {
+            const void* d_whot = is_vq8 ? d_vq.data() : d_q3.data();
+            const auto fmt = is_vq8 ? sonic::SonicWeightFormat::SONIC_VQ8_256
+                                    : sonic::SonicWeightFormat::SONIC_Q3_G64;
+
+            std::vector<float> h_w_deq(static_cast<size_t>(N_TOTAL) * K);
+            if (is_vq8) {
+                std::vector<uint8_t> h_packed(d_vq.size());
+                SONIC_CUDA_CHECK(cudaMemcpy(h_packed.data(), d_vq.data(), d_vq.size(), cudaMemcpyDeviceToHost));
+                sonic::kernels::dequant_sonic_vq8_to_f32_cpu(h_packed.data(), h_w_deq.data(), N_TOTAL, K, 256, false);
+            } else {
+                std::vector<uint8_t> h_packed(d_q3.size());
+                SONIC_CUDA_CHECK(cudaMemcpy(h_packed.data(), d_q3.data(), d_q3.size(), cudaMemcpyDeviceToHost));
+                sonic::kernels::dequant_sonic_q3_g64_to_f32_cpu(h_packed.data(), h_w_deq.data(), N_TOTAL, K);
+            }
+
+            // Precompute exact raw logits [M_MAX, N_TOTAL]
+            std::vector<float> raw_ref(static_cast<size_t>(M_MAX) * N_TOTAL);
+            for (int m = 0; m < M_MAX; ++m) {
+                for (int r = 0; r < N_TOTAL; ++r) {
+                    double dot = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        dot += static_cast<double>(h_w_deq[static_cast<size_t>(r) * K + k]) *
+                               static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * K + k]);
+                    }
+                    raw_ref[static_cast<size_t>(m) * N_TOTAL + static_cast<size_t>(r)] = static_cast<float>(dot);
+                }
+            }
+
+            for (bool sliced : {false, true}) {
+                const int n_hot = sliced ? N_SLICE : N_TOTAL;
+                const int n_tot_arg = sliced ? N_TOTAL : -1;
+                const float lscale = 0.75f;
+                const float lcap = 30.0f;
+
+                for (int tm : {1, 8, 16}) {
+                    sonic::kernels::matmul_sonic_q2_lm_argmax(
+                        d_whot, fmt, d_hot_ids.as<int32_t>(), n_hot,
+                        d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                        d_out_id.as<int32_t>(), d_out_margin.as<float>(), d_scratch.data(),
+                        tm, K, nullptr, d_out_top2.as<int32_t>(), n_tot_arg);
+
+                    sonic::kernels::matmul_sonic_vq8_hot_logits(
+                        d_whot, fmt, d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                        d_logits.as<float>(), tm, n_hot, K, lscale, lcap, nullptr, n_tot_arg);
+                    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+                    std::vector<int32_t> h_id(static_cast<size_t>(tm)), h_top2(static_cast<size_t>(tm));
+                    std::vector<float> h_margin(static_cast<size_t>(tm));
+                    std::vector<float> h_log(static_cast<size_t>(tm) * static_cast<size_t>(n_hot));
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_id.data(), d_out_id.data(), h_id.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_top2.data(), d_out_top2.data(), h_top2.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_margin.data(), d_out_margin.data(), h_margin.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_log.data(), d_logits.data(), h_log.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                    float max_log_err = 0.0f;
+                    for (int m = 0; m < tm; ++m) {
+                        float best1 = -1e30f, best2 = -1e30f;
+                        int idx1 = -1, idx2 = -1;
+                        for (int r = 0; r < n_hot; ++r) {
+                            const float rv = raw_ref[static_cast<size_t>(m) * N_TOTAL + static_cast<size_t>(r)];
+                            if (rv > best1) {
+                                best2 = best1; idx2 = idx1;
+                                best1 = rv;    idx1 = r;
+                            } else if (rv > best2) {
+                                best2 = rv;    idx2 = r;
+                            }
+                            const float exp_log = lcap * std::tanh((rv * lscale) / lcap);
+                            const float got_log = h_log[static_cast<size_t>(m) * static_cast<size_t>(n_hot) + static_cast<size_t>(r)];
+                            max_log_err = std::max(max_log_err, std::fabs(got_log - exp_log));
+                        }
+                        const float exp_margin = best1 - best2;
+                        EXPECT_NEAR(h_margin[static_cast<size_t>(m)], exp_margin, 5e-3f,
+                                    "matmul_sonic_q2_lm_argmax top1-top2 margin accuracy");
+                        if (exp_margin > 5e-3f) {
+                            EXPECT_TRUE(h_id[static_cast<size_t>(m)] == h_hot_ids[static_cast<size_t>(idx1)],
+                                        "matmul_sonic_q2_lm_argmax top-1 hot_id exactness");
+                        }
+                        EXPECT_TRUE(h_top2[static_cast<size_t>(m)] >= 100000 &&
+                                    h_top2[static_cast<size_t>(m)] < 100000 + n_hot * 3 &&
+                                    h_top2[static_cast<size_t>(m)] != h_id[static_cast<size_t>(m)],
+                                    "matmul_sonic_q2_lm_argmax d_out_top2 valid distinct runner-up within prefix");
+                        if (idx2 >= 0) {
+                            // Verify runner-up value matches best2 closely even on near-ties
+                            const int got_r2 = (h_top2[static_cast<size_t>(m)] - 100000) / 3;
+                            const float got_v2 = raw_ref[static_cast<size_t>(m) * N_TOTAL + static_cast<size_t>(got_r2)];
+                            EXPECT_NEAR(got_v2, best2, 5e-3f, "matmul_sonic_q2_lm_argmax top-2 logit value parity");
+                        }
+                    }
+                    EXPECT_NEAR(max_log_err, 0.0f, 5e-3f, "matmul_sonic_vq8_hot_logits logit_scale + softcap + prefix slice parity");
+                }
+            }
+        }
+    }
+
+    // 3. apply_lora_rank1_f32 & apply_lora_rank1_sparse_f32 exact parity vs FP32 CPU reference
+    {
+        constexpr int M_MAX = 16;
+        constexpr int N = 320;
+        constexpr int K = 512;
+        const float scale = 0.375f;
+
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+        std::vector<float> h_a(K), h_b(N);
+        std::vector<float> h_y_base(static_cast<size_t>(M_MAX) * N);
+        for (float& v : h_x) v = x_dist(rng);
+        for (float& v : h_a) v = w_dist(rng);
+        for (float& v : h_b) v = w_dist(rng);
+        for (float& v : h_y_base) v = x_dist(rng);
+
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_a(h_a.size() * sizeof(float));
+        sonic::CudaBuffer d_b(h_b.size() * sizeof(float));
+        sonic::CudaBuffer d_y(h_y_base.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_a.data(), h_a.data(), d_a.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_b.data(), h_b.data(), d_b.size(), cudaMemcpyHostToDevice));
+
+        for (int tm : {1, 8, 16}) {
+            SONIC_CUDA_CHECK(cudaMemcpy(d_y.data(), h_y_base.data(),
+                                        static_cast<size_t>(tm) * N * sizeof(float), cudaMemcpyHostToDevice));
+            sonic::kernels::apply_lora_rank1_f32(
+                d_x.as<float>(), d_a.as<float>(), d_b.as<float>(), d_y.as<float>(), scale, tm, N, K, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_y(static_cast<size_t>(tm) * N);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            float max_err = 0.0f;
+            for (int m = 0; m < tm; ++m) {
+                double dot = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    dot += static_cast<double>(h_x[static_cast<size_t>(m) * K + k]) * static_cast<double>(h_a[static_cast<size_t>(k)]);
+                }
+                const float coeff = static_cast<float>(static_cast<double>(scale) * dot);
+                for (int n = 0; n < N; ++n) {
+                    const float exp_v = h_y_base[static_cast<size_t>(m) * N + n] + coeff * h_b[static_cast<size_t>(n)];
+                    max_err = std::max(max_err, std::fabs(h_y[static_cast<size_t>(m) * N + n] - exp_v));
+                }
+            }
+            EXPECT_NEAR(max_err, 0.0f, 1e-5f, "apply_lora_rank1_f32 exact parity vs FP32 CPU reference");
+        }
+
+        // Sparse active-neuron Rank-1 LoRA add (with trailing inactive slots past *d_active_count)
+        constexpr int N_ALL = 64;
+        constexpr int N_ACT = 37;
+        const float sp_scale = -0.42f;
+        std::vector<int32_t> h_idx(N_ALL);
+        std::vector<float> h_vals(N_ALL);
+        for (int i = 0; i < N_ALL; ++i) {
+            h_idx[static_cast<size_t>(i)] = (i * 13 + 7) % K;
+            h_vals[static_cast<size_t>(i)] = (i < N_ACT) ? x_dist(rng) : 1000.0f; // poison past N_ACT!
+        }
+        const int32_t h_cnt = N_ACT;
+
+        sonic::CudaBuffer d_idx(h_idx.size() * sizeof(int32_t));
+        sonic::CudaBuffer d_vals(h_vals.size() * sizeof(float));
+        sonic::CudaBuffer d_cnt(sizeof(int32_t));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_idx.data(), h_idx.data(), d_idx.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_vals.data(), h_vals.data(), d_vals.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_cnt.data(), &h_cnt, sizeof(int32_t), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_y.data(), h_y_base.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+
+        sonic::kernels::apply_lora_rank1_sparse_f32(
+            d_idx.as<int32_t>(), d_vals.as<float>(), d_cnt.as<int32_t>(),
+            d_a.as<float>(), d_b.as<float>(), d_y.as<float>(), sp_scale, N, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> h_ysp(N);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_ysp.data(), d_y.data(), N * sizeof(float), cudaMemcpyDeviceToHost));
+        double sp_dot = 0.0;
+        for (int i = 0; i < N_ACT; ++i) {
+            sp_dot += static_cast<double>(h_vals[static_cast<size_t>(i)]) *
+                      static_cast<double>(h_a[static_cast<size_t>(h_idx[static_cast<size_t>(i)])]);
+        }
+        const float sp_coeff = static_cast<float>(static_cast<double>(sp_scale) * sp_dot);
+        float max_sp_err = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            const float exp_v = h_y_base[static_cast<size_t>(n)] + sp_coeff * h_b[static_cast<size_t>(n)];
+            max_sp_err = std::max(max_sp_err, std::fabs(h_ysp[static_cast<size_t>(n)] - exp_v));
+        }
+        EXPECT_NEAR(max_sp_err, 0.0f, 1e-5f, "apply_lora_rank1_sparse_f32 exact parity vs FP32 CPU reference");
+    }
+
+    // 4. ChatTemplateKind::MUSE_GLIMMER formatting & special-token encoding test (zero external model files)
+    {
+        const std::string json_path = (std::filesystem::temp_directory_path() / "sonic_test_muse_tok.json").string();
+        {
+            std::ofstream ofs(json_path, std::ios::binary);
+            ofs << R"({
+  "model": {
+    "type": "BPE",
+    "vocab": {
+      "<|begin_of_text|>": 0,
+      "<|end_of_text|>": 1,
+      "<|start|>": 2,
+      "<|message|>": 3,
+      "<|eot|>": 4,
+      "<|eom|>": 5,
+      "Hello": 6,
+      "world": 7
+    },
+    "merges": []
+  },
+  "added_tokens": [
+    {"id": 0, "content": "<|begin_of_text|>", "special": true},
+    {"id": 1, "content": "<|end_of_text|>", "special": true},
+    {"id": 2, "content": "<|start|>", "special": true},
+    {"id": 3, "content": "<|message|>", "special": true},
+    {"id": 4, "content": "<|eot|>", "special": true},
+    {"id": 5, "content": "<|eom|>", "special": true}
+  ]
+})";
+        }
+
+        sonic::Tokenizer tok;
+        EXPECT_TRUE(tok.load_from_tokenizer_json(json_path).ok, "Muse-Glimmer synthetic tokenizer.json load");
+        std::filesystem::remove(json_path);
+
+        EXPECT_TRUE(tok.template_kind() == sonic::ChatTemplateKind::MUSE_GLIMMER,
+                    "Tokenizer auto-detects ChatTemplateKind::MUSE_GLIMMER");
+        EXPECT_TRUE(tok.eot_id() == 4, "Muse-Glimmer eot_id matches <|eot|>");
+
+        // Verify official Meta Superintelligence Labs default system header + to=user (non-thinking)
+        const std::vector<sonic::ChatMessage> single_user = {{"user", "Solve 2+2"}};
+        const std::string fmt_no_think = tok.format_chat(single_user, "", /*add_generation_prompt=*/true, /*enable_thinking=*/false);
+        const std::string exp_recip =
+            "Use the appropriate recipient for each message:\n\n"
+            "- \"self\": private reasoning and tool planning.\n"
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+            "including messages sent to the user before or between tool calls.\n"
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+            "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+            "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>";
+        const std::string exp_sys_base =
+            "<|start|>system<|message|>"
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+            "Knowledge cutoff: 2026-02-28.\n\n";
+        const std::string exp_sys_no_think = exp_sys_base + "Reasoning strength: 8.\n\n" + exp_recip;
+        const std::string exp_sys_think    = exp_sys_base + "Reasoning strength: 512.\n\n" + exp_recip;
+        EXPECT_TRUE(fmt_no_think == exp_sys_no_think + "<|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=user<|message|>",
+                    "Muse-Glimmer default MSL system header + to=user generation prompt");
+
+        // Verify enable_thinking=true emits Reasoning strength: 512 + <|start|>assistant to=self<|message|>
+        const std::string fmt_think = tok.format_chat(single_user, "", /*add_generation_prompt=*/true, /*enable_thinking=*/true);
+        EXPECT_TRUE(fmt_think == exp_sys_think + "<|start|>user<|message|>Solve 2+2<|eot|><|start|>assistant to=self<|message|>",
+                    "Muse-Glimmer enable_thinking=true emits assistant to=self prompt");
+
+        // Verify custom system header preserves MSL preamble/recipients, strips prior assistant thinking, and formats follow-up turn
+        const std::vector<sonic::ChatMessage> multi_turn = {
+            {"system", "Be concise."},
+            {"user", "Hi"},
+            {"assistant", "<|start|>assistant to=self<|message|>internal chain of thought<|eom|><|start|>assistant to=user<|message|>Hello!"},
+            {"user", "Next?"},
+        };
+        const std::string fmt_multi = tok.format_chat(multi_turn, "", /*add_generation_prompt=*/true, /*enable_thinking=*/false);
+        const std::string exp_multi =
+            exp_sys_base + "Be concise.\n\nReasoning strength: 8.\n\n" + exp_recip +
+            "<|start|>user<|message|>Hi<|eot|>"
+            "<|start|>assistant to=user<|message|>Hello!<|eot|>"
+            "<|start|>user<|message|>Next?<|eot|>"
+            "<|start|>assistant to=user<|message|>";
+        EXPECT_TRUE(fmt_multi == exp_multi,
+                    "Muse-Glimmer multi-turn custom system + prior assistant to=self thinking strip");
+
+        // Verify special structural delimiters encode as single control token IDs
+        const auto enc_ctrl = tok.encode("<|start|><|message|><|eom|><|eot|>", /*add_bos=*/false, /*parse_special=*/true);
+        EXPECT_TRUE(enc_ctrl.size() == 4 && enc_ctrl[0] == 2 && enc_ctrl[1] == 3 && enc_ctrl[2] == 5 && enc_ctrl[3] == 4,
+                    "Muse-Glimmer structural tokens encode to exact control IDs");
+
+        // Also verify GGUF v3 load_from_gguf auto-detects ChatTemplateKind::MUSE_GLIMMER
+        const std::string gguf_tok_path = (std::filesystem::temp_directory_path() / "sonic_test_muse_tok.gguf").string();
+        {
+            std::ofstream ofs(gguf_tok_path, std::ios::binary);
+            auto w_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+            auto w_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+            auto w_str = [&](const std::string& s) {
+                w_u64(s.size());
+                ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+            ofs.write("GGUF", 4);
+            w_u32(3); // version
+            w_u64(0); // 0 tensors
+            w_u64(3); // 3 kvs
+            w_str("tokenizer.ggml.model");
+            w_u32(8); // STRING
+            w_str("gpt2");
+            w_str("tokenizer.ggml.pre");
+            w_u32(8); // STRING
+            w_str("llama4");
+            w_str("tokenizer.ggml.tokens");
+            w_u32(9); // ARRAY
+            w_u32(8); // elem STRING
+            const char* toks[] = {"<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eot|>", "<|eom|>", "Hi", "!"};
+            w_u64(8);
+            for (const char* t : toks) w_str(t);
+            while (ofs.tellp() % 32 != 0) ofs.put(0);
+        }
+        {
+            sonic::GGUFFile gf;
+            EXPECT_TRUE(gf.open(gguf_tok_path).ok, "Muse-Glimmer synthetic GGUF open");
+            sonic::Tokenizer gtok;
+            EXPECT_TRUE(gtok.load_from_gguf(gf).ok, "Muse-Glimmer synthetic GGUF tokenizer load");
+            EXPECT_TRUE(gtok.template_kind() == sonic::ChatTemplateKind::MUSE_GLIMMER,
+                        "GGUF Tokenizer auto-detects ChatTemplateKind::MUSE_GLIMMER");
+            EXPECT_TRUE(gtok.format_chat(single_user, "", true, true) == fmt_think,
+                        "GGUF Muse-Glimmer format_chat parity with tokenizer.json");
+            gf.close();
+        }
+        std::filesystem::remove(gguf_tok_path);
+    }
+}
+
+void set_test_env(const char* key, const char* val) {
+#ifdef _WIN32
+    _putenv_s(key, val ? val : "");
+#else
+    if (val && val[0] != '\0') setenv(key, val, 1);
+    else unsetenv(key);
+#endif
+}
+
+class EagleTestMockModel final : public sonic::InferenceModel {
+public:
+    sonic::ModelConfig cfg_;
+    sonic::CudaBuffer d_embd_f32_; // [n_emb_rows, D]
+    sonic::CudaBuffer d_hot_vq8_;  // [n_hot, D] SONIC_VQ8_256 (with WHT-64)
+    sonic::CudaBuffer d_hot_ids_;  // [n_hot]
+    std::vector<int32_t> h_hot_ids_;
+    bool has_wht64_ = true;
+    float logit_scale_ = 0.25f;
+    int n_emb_rows_ = 64;
+
+    EagleTestMockModel(int D, int n_hot, int n_vocab, bool has_wht64, float logit_scale)
+        : has_wht64_(has_wht64), logit_scale_(logit_scale) {
+        cfg_.n_embd = D;
+        cfg_.n_vocab = n_vocab;
+        cfg_.logit_scale = logit_scale;
+        h_hot_ids_.resize(static_cast<size_t>(n_hot));
+        for (int i = 0; i < n_hot; ++i) h_hot_ids_[static_cast<size_t>(i)] = i;
+        d_hot_ids_.allocate(static_cast<size_t>(n_hot) * sizeof(int32_t));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_hot_ids_.data(), h_hot_ids_.data(),
+                                    static_cast<size_t>(n_hot) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        d_embd_f32_.allocate(static_cast<size_t>(n_emb_rows_) * static_cast<size_t>(D) * sizeof(float));
+        d_hot_vq8_.allocate(sonic::sonic_vq8_256_bytes(n_hot, D));
+        d_hot_vq8_.zero();
+    }
+
+    const sonic::ModelConfig& config() const override { return cfg_; }
+    sonic::KVCacheConfig build_kv_config(int, sonic::KVCacheDType, sonic::MemoryTierMode) const override { return {}; }
+    sonic::Status load_gguf(const sonic::GGUFFile&, sonic::TieredMemoryManager&) override { return sonic::Status::Ok(); }
+    sonic::Status load_safetensors(const sonic::SafetensorsModel&, sonic::TieredMemoryManager&) override { return sonic::Status::Ok(); }
+    void unload() override {}
+    sonic::Status forward(const sonic::ForwardRequest&, sonic::PagedKVCache&, cudaStream_t, sonic::ForwardResult&) override {
+        return sonic::Status::Ok();
+    }
+    sonic::ManagedTensor* token_embd_tensor() const override { return nullptr; }
+    uint32_t cuda_graph_hits() const override { return 0; }
+
+    sonic::HotLmView hot_lm_view() const override {
+        sonic::HotLmView hv{};
+        hv.d_weight = d_hot_vq8_.data();
+        hv.d_ids = d_hot_ids_.as<int32_t>();
+        hv.h_ids = h_hot_ids_.data();
+        hv.n_hot = static_cast<int>(h_hot_ids_.size());
+        hv.format = static_cast<uint32_t>(sonic::SonicWeightFormat::SONIC_VQ8_256);
+        hv.has_wht64 = has_wht64_;
+        hv.logit_scale = logit_scale_;
+        return hv;
+    }
+
+    sonic::Status gather_normed_embeddings_gpu(const int32_t* h_tokens, int n_tokens,
+                                               float* d_out_f32, cudaStream_t stream) override {
+        const int D = cfg_.n_embd;
+        for (int i = 0; i < n_tokens; ++i) {
+            const int tid = std::max(0, h_tokens[i]) % n_emb_rows_;
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(
+                d_out_f32 + static_cast<size_t>(i) * static_cast<size_t>(D),
+                d_embd_f32_.as<float>() + static_cast<size_t>(tid) * static_cast<size_t>(D),
+                static_cast<size_t>(D) * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream));
+        }
+        return sonic::Status::Ok();
+    }
+};
+
+void test_muse_eagle_v3_fused_e2e() {
+    std::printf("[TEST] Wave-7/8 EAGLE-3 v3 Train + Fused Q4_G32 Head + Mapped E_proj_table E2E...\n");
+    constexpr int D = 256;
+    constexpr int E = 128;
+    constexpr int N_HOT = 512;
+    constexpr int N_VOCAB = 600;
+    constexpr int N_SEQS = 10;
+    constexpr int SEQ_LEN = 32;
+    constexpr float LOGIT_SCALE = 0.25f;
+
+    std::mt19937 rng(20261228u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::normal_distribution<float> nd_bg(0.0f, 0.02f);
+
+    auto f32_to_u16 = [](float v) -> uint16_t {
+        __half h = __float2half(v);
+        uint16_t b = 0;
+        std::memcpy(&b, &h, sizeof(b));
+        return b;
+    };
+
+    std::vector<float> emb_table(static_cast<size_t>(64) * D);
+    for (int v = 0; v < 64; ++v) {
+        double ss = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const float x = nd(rng);
+            emb_table[static_cast<size_t>(v) * D + d] = x;
+            ss += static_cast<double>(x) * x;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(D) + 1e-6));
+        for (int d = 0; d < D; ++d) emb_table[static_cast<size_t>(v) * D + d] *= inv;
+    }
+
+    // Build SONIC_VQ8_256 (WHT-64) Hot-LM head mirroring real Muse-Glimmer!
+    std::vector<float> lm_src_f32(static_cast<size_t>(N_HOT) * D);
+    for (float& v : lm_src_f32) v = nd_bg(rng);
+    for (int v = 0; v < 32; ++v) {
+        const int nxt = (v + 1) % 32;
+        for (int d = 0; d < D; ++d) {
+            const float ev = emb_table[static_cast<size_t>(v) * D + d];
+            lm_src_f32[static_cast<size_t>(nxt) * D + d] = ev * 0.14f;
+            if (v == 5) {
+                lm_src_f32[static_cast<size_t>(40) * D + d] = ev * 0.125f;
+                lm_src_f32[static_cast<size_t>(41) * D + d] = ev * 0.110f;
+            }
+        }
+    }
+
+    EagleTestMockModel mock(D, N_HOT, N_VOCAB, /*has_wht64=*/true, LOGIT_SCALE);
+    SONIC_CUDA_CHECK(cudaMemcpy(mock.d_embd_f32_.data(), emb_table.data(),
+                                emb_table.size() * sizeof(float), cudaMemcpyHostToDevice));
+    {
+        sonic::CudaBuffer d_lm_src(lm_src_f32.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_lm_src.data(), lm_src_f32.data(), d_lm_src.size(), cudaMemcpyHostToDevice));
+        size_t oc = 0, oq = 0, orw = 0, tot = 0;
+        sonic::sonic_vq8_layout(N_HOT, D, 256, oc, oq, orw, tot);
+        uint8_t* base = mock.d_hot_vq8_.as<uint8_t>();
+        sonic::kernels::train_sonic_vq8_codebook_gpu(
+            d_lm_src.as<float>(), N_HOT, D, 256, /*apply_wht64=*/true,
+            reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u), nullptr);
+        sonic::kernels::quantize_f32_slab_to_sonic_vq8_gpu(
+            d_lm_src.as<float>(),
+            reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u),
+            reinterpret_cast<uint16_t*>(base + oc), base + oq, reinterpret_cast<float*>(base + orw),
+            N_HOT, D, 256, /*apply_wht64=*/true, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+    // Prepare pre-scaled unrotated FP16 Hot-LM rows for training KL distillation
+    std::vector<uint8_t> h_vq8_packed(mock.d_hot_vq8_.size());
+    SONIC_CUDA_CHECK(cudaMemcpy(h_vq8_packed.data(), mock.d_hot_vq8_.data(), h_vq8_packed.size(), cudaMemcpyDeviceToHost));
+    std::vector<float> h_lm_deq(static_cast<size_t>(N_HOT) * D);
+    sonic::kernels::dequant_sonic_vq8_to_f32_cpu(h_vq8_packed.data(), h_lm_deq.data(), N_HOT, D, 256, /*inverse_wht64=*/true);
+    std::vector<uint16_t> h_lm_scaled_f16(static_cast<size_t>(N_HOT) * D);
+    for (size_t i = 0; i < h_lm_deq.size(); ++i) h_lm_scaled_f16[i] = f32_to_u16(h_lm_deq[i] * LOGIT_SCALE);
+    sonic::CudaBuffer d_hot_train_f16(h_lm_scaled_f16.size() * sizeof(uint16_t));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_hot_train_f16.data(), h_lm_scaled_f16.data(), d_hot_train_f16.size(), cudaMemcpyHostToDevice));
+
+    // Synthetic multi-layer hidden sequences (L2+L25+L51) with non-zero loss_start_t masking
+    const size_t total_elems = static_cast<size_t>(N_SEQS) * SEQ_LEN * D;
+    std::vector<uint16_t> h_low(total_elems), h_mid(total_elems), h_high(total_elems), e_seq(total_elems);
+    std::vector<int32_t> loss_start_t(N_SEQS, 0);
+    std::uniform_int_distribution<int> tok_dist(0, 31);
+    for (int s = 0; s < N_SEQS; ++s) {
+        loss_start_t[static_cast<size_t>(s)] = (s % 2 == 0) ? 8 : 0;
+        int tok = tok_dist(rng);
+        for (int t = 0; t < SEQ_LEN; ++t) {
+            const size_t row = static_cast<size_t>(s) * SEQ_LEN + t;
+            const int prev = (tok + 31) % 32;
+            const int nxt  = (tok + 1) % 32;
+            for (int d = 0; d < D; ++d) {
+                const float ev = emb_table[static_cast<size_t>(tok) * D + d];
+                const float pv = emb_table[static_cast<size_t>(prev) * D + d];
+                e_seq[row * D + d]  = f32_to_u16(ev);
+                h_low[row * D + d]  = f32_to_u16(0.85f * ev + 0.52f * pv);
+                h_mid[row * D + d]  = f32_to_u16(0.92f * ev + 0.39f * pv);
+                h_high[row * D + d] = f32_to_u16(0.968f * ev + 0.25f * pv);
+            }
+            tok = nxt;
+        }
+    }
+
+    const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "sonic_test_eagle_v3_fused.bin";
+    struct TempFileGuard {
+        std::filesystem::path p;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } guard{tmp_path};
+
+    sonic::MuseEagleTrainOptions opts;
+    opts.cfg.d_model = D;
+    opts.cfg.d_e = E;
+    opts.cfg.n_heads = 2;
+    opts.cfg.n_kv_heads = 1;
+    opts.cfg.head_dim = 64;
+    opts.cfg.n_ff = 256;
+    opts.cfg.n_layers = 2;
+    opts.cfg.use_multi_layer = 1;
+    opts.cfg.draft_hot_k = N_HOT;
+    opts.epochs = 2;
+    opts.batch_seqs = 4;
+    opts.seq_len = SEQ_LEN;
+    opts.lr = 1.5e-3f;
+    opts.weight_decay = 0.04f;
+    opts.l1_loss_weight = 0.15f;
+    opts.cos_loss_weight = 0.15f;
+    opts.ce_loss_weight = 1.0f;
+    opts.kl_temperature = 1.0f;
+    opts.rollout_steps = 3;
+    opts.n_val_seqs = 2;
+    opts.verbose = false;
+
+    sonic::Status tr_st = sonic::train_muse_eagle_gpu(
+        h_low.data(), h_mid.data(), h_high.data(), e_seq.data(), nullptr, loss_start_t.data(),
+        N_SEQS, SEQ_LEN, d_hot_train_f16.data(), N_HOT, opts, tmp_path.string());
+    EXPECT_TRUE(tr_st.ok, "train_muse_eagle_gpu (d_model=256, d_e=128, L=2, l1_w=0.15, n_val_seqs=2) succeeded");
+    EXPECT_TRUE(std::filesystem::exists(tmp_path) && std::filesystem::file_size(tmp_path) > sizeof(sonic::MuseEagleFileHeader),
+                "SNCE v3 temp checkpoint written cleanly");
+
+    sonic::CudaStream stream;
+    stream.create();
+    sonic::CudaBuffer d_hl(4u * D * sizeof(float)), d_hm(4u * D * sizeof(float)), d_hh(4u * D * sizeof(float));
+    std::vector<float> hl4(4 * D), hm4(4 * D), hh4(4 * D);
+    for (int t = 0; t < 4; ++t) {
+        const int tok = t + 1;
+        const int prev = t;
+        for (int d = 0; d < D; ++d) {
+            const float ev = emb_table[static_cast<size_t>(tok) * D + d];
+            const float pv = emb_table[static_cast<size_t>(prev) * D + d];
+            hl4[static_cast<size_t>(t) * D + d] = 0.85f * ev + 0.52f * pv;
+            hm4[static_cast<size_t>(t) * D + d] = 0.92f * ev + 0.39f * pv;
+            hh4[static_cast<size_t>(t) * D + d] = 0.968f * ev + 0.25f * pv;
+        }
+    }
+    SONIC_CUDA_CHECK(cudaMemcpy(d_hl.data(), hl4.data(), hl4.size() * sizeof(float), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_hm.data(), hm4.data(), hm4.size() * sizeof(float), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_hh.data(), hh4.data(), hh4.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const int32_t next_toks[4] = {2, 3, 4, 5};
+
+    // (a) Fused Q4_G32 draft head + zero-copy mapped E_proj_table
+    set_test_env("SONIC_EAGLE_NO_FUSE", "0");
+    set_test_env("SONIC_EAGLE_FP16", "0");
+    sonic::SonicMuseEagle eagle_fused;
+    EXPECT_TRUE(eagle_fused.load(tmp_path.string(), 256).ok, "SonicMuseEagle::load SNCE v3 succeeded");
+    EXPECT_TRUE(eagle_fused.prepare_for_target(mock, stream.get()).ok, "SonicMuseEagle::prepare_for_target succeeded");
+    EXPECT_TRUE(eagle_fused.advance_kv(mock, d_hl.as<float>(), d_hm.as<float>(), d_hh.as<float>(),
+                                       next_toks, 4, 0, stream.get()).ok,
+                "SonicMuseEagle::advance_kv succeeded");
+    EXPECT_TRUE(eagle_fused.kv_len() == 4, "SonicMuseEagle kv_len == 4 after advance_kv");
+
+    sonic::MuseEagleTreeOut tree_fused;
+    EXPECT_TRUE(eagle_fused.draft_tree(mock, d_hl.as<float>() + 3 * D, d_hm.as<float>() + 3 * D,
+                                       d_hh.as<float>() + 3 * D, 5, 4, 4, 3, 2, stream.get(), tree_fused).ok,
+                "SonicMuseEagle::draft_tree (fused, branch_depth=2) succeeded");
+    EXPECT_TRUE(eagle_fused.kv_len() == 4, "SonicMuseEagle::draft_tree restored kv_len == 4");
+    EXPECT_TRUE(tree_fused.k_spine == 4 && tree_fused.top1.size() == 4 &&
+                tree_fused.top2.size() == 4 && tree_fused.top3.size() == 4 &&
+                tree_fused.margin.size() == 4 && tree_fused.margin13.size() == 4,
+                "draft_tree populated top1/top2/top3/margin/margin13");
+    EXPECT_TRUE(tree_fused.n_branches > 0 && tree_fused.branch_depth == 2 &&
+                static_cast<int>(tree_fused.br_toks.size()) == 2 * tree_fused.n_branches &&
+                static_cast<int>(tree_fused.br_rank.size()) == tree_fused.n_branches,
+                "draft_tree populated depth-2 branches and br_rank");
+    for (int s = 0; s < 4; ++s) {
+        EXPECT_TRUE(tree_fused.top1[static_cast<size_t>(s)] >= 0 && tree_fused.top1[static_cast<size_t>(s)] < N_HOT,
+                    "fused top1 valid vocab ID");
+        EXPECT_TRUE(tree_fused.top2[static_cast<size_t>(s)] != tree_fused.top1[static_cast<size_t>(s)],
+                    "fused top2 distinct from top1");
+        EXPECT_TRUE(tree_fused.top3[static_cast<size_t>(s)] != tree_fused.top1[static_cast<size_t>(s)] &&
+                    tree_fused.top3[static_cast<size_t>(s)] != tree_fused.top2[static_cast<size_t>(s)],
+                    "fused top3 distinct from top1 & top2");
+        EXPECT_TRUE(tree_fused.margin[static_cast<size_t>(s)] >= -1e-5f &&
+                    tree_fused.margin13[static_cast<size_t>(s)] >= tree_fused.margin[static_cast<size_t>(s)] - 1e-4f,
+                    "calibrated margin13 >= margin >= 0");
+    }
+    for (int r : tree_fused.br_rank) {
+        EXPECT_TRUE(r == 2 || r == 3, "draft_tree br_rank entries are 2 or 3");
+    }
+
+    // Verify cold-token fallback (tok=550 >= N_HOT=512)
+    sonic::MuseEagleTreeOut tree_cold;
+    EXPECT_TRUE(eagle_fused.draft_tree(mock, d_hl.as<float>() + 3 * D, d_hm.as<float>() + 3 * D,
+                                       d_hh.as<float>() + 3 * D, 550, 4, 3, 2, 1, stream.get(), tree_cold).ok &&
+                tree_cold.k_spine == 3,
+                "SonicMuseEagle cold-token fallback succeeded");
+
+    // (b) Unfused reference (SONIC_EAGLE_NO_FUSE=1) parity check
+    set_test_env("SONIC_EAGLE_NO_FUSE", "1");
+    sonic::SonicMuseEagle eagle_unfused;
+    EXPECT_TRUE(eagle_unfused.load(tmp_path.string(), 256).ok, "SonicMuseEagle::load unfused succeeded");
+    EXPECT_TRUE(eagle_unfused.advance_kv(mock, d_hl.as<float>(), d_hm.as<float>(), d_hh.as<float>(),
+                                         next_toks, 4, 0, stream.get()).ok,
+                "SonicMuseEagle::advance_kv unfused succeeded");
+    sonic::MuseEagleTreeOut tree_unfused;
+    EXPECT_TRUE(eagle_unfused.draft_tree(mock, d_hl.as<float>() + 3 * D, d_hm.as<float>() + 3 * D,
+                                         d_hh.as<float>() + 3 * D, 5, 4, 4, 3, 2, stream.get(), tree_unfused).ok,
+                "SonicMuseEagle::draft_tree unfused succeeded");
+    set_test_env("SONIC_EAGLE_NO_FUSE", "0");
+
+    // Verify fused vs unfused agreement on well-separated predictions + calibrated margin parity
+    for (int s = 0; s < 4; ++s) {
+        if (tree_unfused.margin[static_cast<size_t>(s)] > 0.15f) {
+            EXPECT_TRUE(tree_fused.top1[static_cast<size_t>(s)] == tree_unfused.top1[static_cast<size_t>(s)],
+                        "Fused W_fused Q4_G32 top1 matches unfused W_hot @ W_out");
+        }
+        EXPECT_NEAR(tree_fused.margin[static_cast<size_t>(s)],
+                    tree_unfused.margin[static_cast<size_t>(s)], 0.25f,
+                    "Fused vs unfused calibrated logit_scale margin parity");
+    }
+}
+
+void test_muse_wave7_dual_and_wave8_griffin() {
+    std::printf("[TEST] Wave-7 Dual-VQ8 / Dual-Q4_G32 & Wave-8 All-7 GRIFFIN Sparse FFN GPU Kernels...\n");
+    std::mt19937 rng(20261229u);
+    std::normal_distribution<float> w_dist(0.0f, 0.35f);
+    std::uniform_real_distribution<float> x_dist(-0.8f, 0.8f);
+
+    auto quant_vq8_gpu = [](const std::vector<float>& h_w, int N, int K, int grp, bool wht,
+                            sonic::CudaBuffer& d_out, std::vector<float>& h_deq_out) {
+        const size_t bytes = (grp == 128) ? sonic::sonic_vq8_128_bytes(N, K) : sonic::sonic_vq8_256_bytes(N, K);
+        d_out.allocate(bytes);
+        d_out.zero();
+        sonic::CudaBuffer d_src(h_w.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_src.data(), h_w.data(), d_src.size(), cudaMemcpyHostToDevice));
+        size_t oc = 0, oq = 0, orw = 0, tot = 0;
+        sonic::sonic_vq8_layout(N, K, grp, oc, oq, orw, tot);
+        uint8_t* base = d_out.as<uint8_t>();
+        sonic::kernels::train_sonic_vq8_codebook_gpu(
+            d_src.as<float>(), N, K, grp, wht,
+            reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u), nullptr);
+        sonic::kernels::quantize_f32_slab_to_sonic_vq8_gpu(
+            d_src.as<float>(),
+            reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u),
+            reinterpret_cast<uint16_t*>(base + oc), base + oq, reinterpret_cast<float*>(base + orw),
+            N, K, grp, wht, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint8_t> h_packed(bytes);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_packed.data(), d_out.data(), bytes, cudaMemcpyDeviceToHost));
+        h_deq_out.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
+        sonic::kernels::dequant_sonic_vq8_to_f32_cpu(h_packed.data(), h_deq_out.data(), N, K, grp, /*inverse_wht64=*/wht);
+    };
+
+    auto decode_q8_host = [](const sonic::CudaBuffer& d_xq8, int M, int K, std::vector<float>& out_f32) {
+        const int nb = K / 32;
+        std::vector<sonic::kernels::BlockQ8_1> h_q8(static_cast<size_t>(M) * static_cast<size_t>(nb));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_q8.data(), d_xq8.data(), h_q8.size() * sizeof(sonic::kernels::BlockQ8_1), cudaMemcpyDeviceToHost));
+        out_f32.resize(static_cast<size_t>(M) * static_cast<size_t>(K));
+        for (int m = 0; m < M; ++m) {
+            for (int b = 0; b < nb; ++b) {
+                const auto& blk = h_q8[static_cast<size_t>(m) * nb + b];
+                for (int j = 0; j < 32; ++j) {
+                    out_f32[static_cast<size_t>(m) * K + b * 32 + j] = blk.d * static_cast<float>(blk.qs[j]);
+                }
+            }
+        }
+    };
+
+    auto silu_d = [](double v) -> double {
+        return v / (1.0 + std::exp(-v));
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. Wave-7 Dual-Matrix SONIC_VQ8 (256+128) & SONIC_Q4_G32 (M=1,8,16 + CUDA Graph)
+    // ------------------------------------------------------------------------
+    {
+        constexpr int M_MAX = 16;
+        constexpr int K = 512;
+        constexpr int N_VQ = 512;
+        constexpr int N_Q4 = 256;
+
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * K);
+        for (float& v : h_x) v = x_dist(rng);
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_xq8(static_cast<size_t>(M_MAX) * (K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::quantize_f32_to_q8_1(d_x.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), M_MAX, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_xq8_f32;
+        decode_q8_host(d_xq8, M_MAX, K, h_xq8_f32);
+
+        // (a) matmul_sonic_vq8_dual_q8_1 (SONIC_VQ8_256 + SONIC_VQ8_128)
+        std::vector<float> h_wa(static_cast<size_t>(N_VQ) * K), h_wb(static_cast<size_t>(N_VQ) * K);
+        for (float& v : h_wa) v = w_dist(rng);
+        for (float& v : h_wb) v = w_dist(rng);
+        sonic::CudaBuffer d_wa_vq, d_wb_vq;
+        std::vector<float> h_wa_deq, h_wb_deq;
+        quant_vq8_gpu(h_wa, N_VQ, K, 256, false, d_wa_vq, h_wa_deq);
+        quant_vq8_gpu(h_wb, N_VQ, K, 128, false, d_wb_vq, h_wb_deq);
+
+        sonic::CudaBuffer d_ya(static_cast<size_t>(M_MAX) * N_VQ * sizeof(float));
+        sonic::CudaBuffer d_yb(static_cast<size_t>(M_MAX) * N_VQ * sizeof(float));
+
+        for (int tm : {1, 8, 16}) {
+            sonic::kernels::matmul_sonic_vq8_dual_q8_1(
+                d_wa_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_256,
+                d_wb_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_128,
+                d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                d_ya.as<float>(), d_yb.as<float>(), tm, N_VQ, K, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_ya(static_cast<size_t>(tm) * N_VQ), h_yb(static_cast<size_t>(tm) * N_VQ);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_ya.data(), d_ya.data(), h_ya.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_yb.data(), d_yb.data(), h_yb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            double err_a = 0.0, mag_a = 1e-4, err_b = 0.0, mag_b = 1e-4;
+            for (int m = 0; m < tm; ++m) {
+                for (int r = 0; r < N_VQ; ++r) {
+                    double da = 0.0, db = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * K + k]);
+                        da += static_cast<double>(h_wa_deq[static_cast<size_t>(r) * K + k]) * xv;
+                        db += static_cast<double>(h_wb_deq[static_cast<size_t>(r) * K + k]) * xv;
+                    }
+                    mag_a = std::max(mag_a, std::fabs(da));
+                    mag_b = std::max(mag_b, std::fabs(db));
+                    err_a = std::max(err_a, std::fabs(static_cast<double>(h_ya[static_cast<size_t>(m) * N_VQ + r]) - da));
+                    err_b = std::max(err_b, std::fabs(static_cast<double>(h_yb[static_cast<size_t>(m) * N_VQ + r]) - db));
+                }
+            }
+            EXPECT_NEAR(err_a / mag_a, 0.0, 1e-4, "Wave-7 matmul_sonic_vq8_dual_q8_1 (256) parity");
+            EXPECT_NEAR(err_b / mag_b, 0.0, 1e-4, "Wave-7 matmul_sonic_vq8_dual_q8_1 (128) parity");
+
+            if (tm == 16) {
+                cudaStream_t gs = nullptr;
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+                SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+                sonic::kernels::matmul_sonic_vq8_dual_q8_1(
+                    d_wa_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_256,
+                    d_wb_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_128,
+                    d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    d_ya.as<float>(), d_yb.as<float>(), tm, N_VQ, K, gs);
+                SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+                SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+                d_ya.zero(); d_yb.zero();
+                for (int rep = 0; rep < 2; ++rep) SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                std::vector<float> h_ya_g(h_ya.size()), h_yb_g(h_yb.size());
+                SONIC_CUDA_CHECK(cudaMemcpy(h_ya_g.data(), d_ya.data(), h_ya_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_yb_g.data(), d_yb.data(), h_yb_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double ga = 0.0, gb = 0.0;
+                for (size_t i = 0; i < h_ya.size(); ++i) {
+                    ga = std::max(ga, std::fabs(static_cast<double>(h_ya[i]) - static_cast<double>(h_ya_g[i])));
+                    gb = std::max(gb, std::fabs(static_cast<double>(h_yb[i]) - static_cast<double>(h_yb_g[i])));
+                }
+                EXPECT_NEAR(ga / mag_a, 0.0, 1e-5, "Wave-7 matmul_sonic_vq8_dual_q8_1 CUDA Graph A parity");
+                EXPECT_NEAR(gb / mag_b, 0.0, 1e-5, "Wave-7 matmul_sonic_vq8_dual_q8_1 CUDA Graph B parity");
+                SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+                SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+                SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+            }
+        }
+
+        // (b) matmul_sonic_q4_g32_dual_q8_1 (N=256, K=512, M=1,8,16 + CUDA Graph)
+        std::vector<float> h_ka(static_cast<size_t>(N_Q4) * K), h_kb(static_cast<size_t>(N_Q4) * K);
+        for (float& v : h_ka) v = w_dist(rng);
+        for (float& v : h_kb) v = w_dist(rng);
+        size_t q4_osc = 0, q4_tot = 0;
+        sonic::sonic_q4_g32_layout(N_Q4, K, q4_osc, q4_tot);
+        sonic::CudaBuffer d_ka_src(h_ka.size() * sizeof(float)), d_kb_src(h_kb.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_ka_src.data(), h_ka.data(), d_ka_src.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_kb_src.data(), h_kb.data(), d_kb_src.size(), cudaMemcpyHostToDevice));
+        sonic::CudaBuffer d_ka_q4(q4_tot), d_kb_q4(q4_tot);
+        sonic::kernels::quantize_f32_to_sonic_q4_g32(d_ka_src.as<float>(), d_ka_q4.data(), N_Q4, K, nullptr);
+        sonic::kernels::quantize_f32_to_sonic_q4_g32(d_kb_src.as<float>(), d_kb_q4.data(), N_Q4, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto decode_q4 = [&](const sonic::CudaBuffer& dq4, std::vector<float>& out_f32) {
+            std::vector<uint8_t> raw(q4_tot);
+            SONIC_CUDA_CHECK(cudaMemcpy(raw.data(), dq4.data(), q4_tot, cudaMemcpyDeviceToHost));
+            out_f32.resize(static_cast<size_t>(N_Q4) * K);
+            const size_t n_grp = static_cast<size_t>(N_Q4) * static_cast<size_t>(K / 32);
+            for (size_t g = 0; g < n_grp; ++g) {
+                const uint8_t* qs = raw.data() + g * 16u;
+                __half hd;
+                std::memcpy(&hd, raw.data() + q4_osc + g * 2u, sizeof(__half));
+                const float d = __half2float(hd);
+                float* dst = out_f32.data() + g * 32u;
+                for (int i = 0; i < 16; ++i) {
+                    dst[i]      = d * static_cast<float>(static_cast<int>(qs[i] & 0x0Fu) - 8);
+                    dst[16 + i] = d * static_cast<float>(static_cast<int>(qs[i] >> 4) - 8);
+                }
+            }
+        };
+        std::vector<float> h_ka_deq, h_kb_deq;
+        decode_q4(d_ka_q4, h_ka_deq);
+        decode_q4(d_kb_q4, h_kb_deq);
+
+        for (int tm : {1, 8, 16}) {
+            sonic::kernels::matmul_sonic_q4_g32_dual_q8_1(
+                d_ka_q4.data(), d_kb_q4.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                d_ya.as<float>(), d_yb.as<float>(), tm, N_Q4, K, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_ya(static_cast<size_t>(tm) * N_Q4), h_yb(static_cast<size_t>(tm) * N_Q4);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_ya.data(), d_ya.data(), h_ya.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_yb.data(), d_yb.data(), h_yb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            double err_a = 0.0, mag_a = 1e-4, err_b = 0.0, mag_b = 1e-4;
+            for (int m = 0; m < tm; ++m) {
+                for (int r = 0; r < N_Q4; ++r) {
+                    double da = 0.0, db = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * K + k]);
+                        da += static_cast<double>(h_ka_deq[static_cast<size_t>(r) * K + k]) * xv;
+                        db += static_cast<double>(h_kb_deq[static_cast<size_t>(r) * K + k]) * xv;
+                    }
+                    mag_a = std::max(mag_a, std::fabs(da));
+                    mag_b = std::max(mag_b, std::fabs(db));
+                    err_a = std::max(err_a, std::fabs(static_cast<double>(h_ya[static_cast<size_t>(m) * N_Q4 + r]) - da));
+                    err_b = std::max(err_b, std::fabs(static_cast<double>(h_yb[static_cast<size_t>(m) * N_Q4 + r]) - db));
+                }
+            }
+            EXPECT_NEAR(err_a / mag_a, 0.0, 1e-4, "Wave-7 matmul_sonic_q4_g32_dual_q8_1 A parity");
+            EXPECT_NEAR(err_b / mag_b, 0.0, 1e-4, "Wave-7 matmul_sonic_q4_g32_dual_q8_1 B parity");
+
+            if (tm == 16) {
+                cudaStream_t gs = nullptr;
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+                SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+                sonic::kernels::matmul_sonic_q4_g32_dual_q8_1(
+                    d_ka_q4.data(), d_kb_q4.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    d_ya.as<float>(), d_yb.as<float>(), tm, N_Q4, K, gs);
+                SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+                SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+                d_ya.zero(); d_yb.zero();
+                for (int rep = 0; rep < 2; ++rep) SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                std::vector<float> h_ya_g(h_ya.size()), h_yb_g(h_yb.size());
+                SONIC_CUDA_CHECK(cudaMemcpy(h_ya_g.data(), d_ya.data(), h_ya_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_yb_g.data(), d_yb.data(), h_yb_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                EXPECT_TRUE(std::memcmp(h_ya.data(), h_ya_g.data(), h_ya.size() * sizeof(float)) == 0 &&
+                            std::memcmp(h_yb.data(), h_yb_g.data(), h_yb.size() * sizeof(float)) == 0,
+                            "Wave-7 matmul_sonic_q4_g32_dual_q8_1 CUDA Graph 0-ULP bit-exact match");
+                SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+                SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+                SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Wave-8 ALL 7 GRIFFIN Prompt-Flocking Sparse FFN Kernels (M=1,8,16 + CUDA Graph)
+    // ------------------------------------------------------------------------
+    {
+        constexpr int N_FF = 1024;
+        constexpr int K_KEEP = 512;
+        constexpr int D_OUT = 512;
+        constexpr int M_MAX = 16;
+
+        // (1) muse_griffin_accum_scores_gpu (reset=true then reset=false)
+        std::vector<float> h_act1(4u * N_FF), h_act2(3u * N_FF);
+        for (float& v : h_act1) v = x_dist(rng);
+        for (float& v : h_act2) v = x_dist(rng);
+        sonic::CudaBuffer d_act1(h_act1.size() * sizeof(float)), d_act2(h_act2.size() * sizeof(float));
+        sonic::CudaBuffer d_scores(N_FF * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_act1.data(), h_act1.data(), d_act1.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_act2.data(), h_act2.data(), d_act2.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::muse_griffin_accum_scores_gpu(d_act1.as<float>(), d_scores.as<float>(), 4, N_FF, true, nullptr);
+        sonic::kernels::muse_griffin_accum_scores_gpu(d_act2.as<float>(), d_scores.as<float>(), 3, N_FF, false, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_sc(N_FF);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_sc.data(), d_scores.data(), h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_sc_err = 0.0f;
+        for (int n = 0; n < N_FF; ++n) {
+            double ref = 0.0;
+            for (int m = 0; m < 4; ++m) { double v = h_act1[static_cast<size_t>(m) * N_FF + n]; ref += v * v; }
+            for (int m = 0; m < 3; ++m) { double v = h_act2[static_cast<size_t>(m) * N_FF + n]; ref += v * v; }
+            max_sc_err = std::max(max_sc_err, std::fabs(h_sc[static_cast<size_t>(n)] - static_cast<float>(ref)));
+        }
+        EXPECT_NEAR(max_sc_err, 0.0f, 1e-4f, "Wave-8 muse_griffin_accum_scores_gpu reset+accum parity");
+
+        // (2) muse_griffin_select_top_k_gpu (exact ascending tie-broken top-K + k_keep >= n_ff)
+        std::vector<float> h_tie_scores(N_FF);
+        for (int n = 0; n < N_FF; ++n) {
+            if (n < 200) h_tie_scores[static_cast<size_t>(n)] = 10.0f + static_cast<float>(n) * 0.01f;
+            else if (n >= 400 && n < 750) h_tie_scores[static_cast<size_t>(n)] = 5.0f; // 350 exact boundary ties!
+            else h_tie_scores[static_cast<size_t>(n)] = static_cast<float>(n % 17) * 0.1f;
+        }
+        SONIC_CUDA_CHECK(cudaMemcpy(d_scores.data(), h_tie_scores.data(), h_tie_scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+        sonic::CudaBuffer d_active_idx(N_FF * sizeof(int32_t));
+        d_active_idx.zero();
+        sonic::CudaBuffer d_sel_scratch(256u * 1024u);
+        sonic::kernels::muse_griffin_select_top_k_gpu(
+            d_scores.as<float>(), N_FF, K_KEEP, d_active_idx.as<int32_t>(), d_sel_scratch.data(), nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<int32_t> h_idx(K_KEEP);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_idx.data(), d_active_idx.data(), h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        std::vector<int32_t> ref_order(N_FF);
+        for (int i = 0; i < N_FF; ++i) ref_order[static_cast<size_t>(i)] = i;
+        std::stable_sort(ref_order.begin(), ref_order.end(), [&](int32_t a, int32_t b) {
+            if (h_tie_scores[static_cast<size_t>(a)] != h_tie_scores[static_cast<size_t>(b)]) {
+                return h_tie_scores[static_cast<size_t>(a)] > h_tie_scores[static_cast<size_t>(b)];
+            }
+            return a < b; // lower ID wins ties!
+        });
+        std::vector<int32_t> ref_idx(ref_order.begin(), ref_order.begin() + K_KEEP);
+        std::sort(ref_idx.begin(), ref_idx.end());
+
+        bool idx_valid_range = true;
+        bool idx_asc = true;
+        for (int i = 0; i < K_KEEP; ++i) {
+            if (h_idx[static_cast<size_t>(i)] < 0 || h_idx[static_cast<size_t>(i)] >= N_FF) idx_valid_range = false;
+            if (i > 0 && !(h_idx[static_cast<size_t>(i - 1)] < h_idx[static_cast<size_t>(i)])) idx_asc = false;
+        }
+        EXPECT_TRUE(idx_valid_range && idx_asc, "Wave-8 muse_griffin_select_top_k_gpu valid range & strictly ascending");
+        EXPECT_TRUE(h_idx == ref_idx, "Wave-8 muse_griffin_select_top_k_gpu exact tie-broken match");
+        if (!idx_valid_range) {
+            h_idx = ref_idx;
+            SONIC_CUDA_CHECK(cudaMemcpy(d_active_idx.data(), h_idx.data(), h_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+
+        // Also test k_keep == N_FF
+        sonic::CudaBuffer d_all_idx(N_FF * sizeof(int32_t));
+        sonic::kernels::muse_griffin_select_top_k_gpu(
+            d_scores.as<float>(), N_FF, N_FF, d_all_idx.as<int32_t>(), d_sel_scratch.data(), nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<int32_t> h_all_idx(N_FF);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_all_idx.data(), d_all_idx.data(), h_all_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        bool all_ok = true;
+        for (int i = 0; i < N_FF; ++i) if (h_all_idx[static_cast<size_t>(i)] != i) all_ok = false;
+        EXPECT_TRUE(all_ok, "Wave-8 muse_griffin_select_top_k_gpu k_keep==n_ff identity");
+
+        // Prepare inputs for kernels (3)-(7)
+        std::vector<float> h_x(static_cast<size_t>(M_MAX) * D_OUT);
+        for (float& v : h_x) v = x_dist(rng);
+        sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+        sonic::CudaBuffer d_xq8(static_cast<size_t>(M_MAX) * (D_OUT / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        sonic::kernels::quantize_f32_to_q8_1(d_x.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), M_MAX, D_OUT, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_xq8_f32;
+        decode_q8_host(d_xq8, M_MAX, D_OUT, h_xq8_f32);
+
+        std::vector<float> h_wg(static_cast<size_t>(N_FF) * D_OUT), h_wu(static_cast<size_t>(N_FF) * D_OUT);
+        for (float& v : h_wg) v = w_dist(rng);
+        for (float& v : h_wu) v = w_dist(rng);
+        sonic::CudaBuffer d_wg_vq, d_wu_vq;
+        std::vector<float> h_wg_deq, h_wu_deq;
+        quant_vq8_gpu(h_wg, N_FF, D_OUT, 256, false, d_wg_vq, h_wg_deq);
+        quant_vq8_gpu(h_wu, N_FF, D_OUT, 128, false, d_wu_vq, h_wu_deq);
+
+        sonic::CudaBuffer d_act_out(static_cast<size_t>(M_MAX) * N_FF * sizeof(float));
+        sonic::CudaBuffer d_up_out(static_cast<size_t>(M_MAX) * N_FF * sizeof(float));
+
+        // (3) matmul_sonic_vq8_gate_up_swiglu_indexed & (4) matmul_sonic_vq8_indexed_q8_1
+        for (bool use_idx : {false, true}) {
+            const int32_t* idx_ptr = use_idx ? d_active_idx.as<int32_t>() : nullptr;
+            const int k_act = use_idx ? K_KEEP : N_FF;
+            for (int tm : {1, 8, 16}) {
+                sonic::kernels::matmul_sonic_vq8_gate_up_swiglu_indexed(
+                    d_wg_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_256,
+                    d_wu_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_128,
+                    d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    idx_ptr, k_act, d_act_out.as<float>(), tm, N_FF, D_OUT, nullptr);
+                sonic::kernels::matmul_sonic_vq8_indexed_q8_1(
+                    d_wu_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_128,
+                    d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    idx_ptr, k_act, d_up_out.as<float>(), tm, N_FF, D_OUT, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+                std::vector<float> h_act(static_cast<size_t>(tm) * k_act), h_up(static_cast<size_t>(tm) * k_act);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_act.data(), d_act_out.data(), h_act.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                SONIC_CUDA_CHECK(cudaMemcpy(h_up.data(), d_up_out.data(), h_up.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                double err_gu = 0.0, mag_gu = 1e-4, err_up = 0.0, mag_up = 1e-4;
+                for (int m = 0; m < tm; ++m) {
+                    for (int j = 0; j < k_act; ++j) {
+                        const int r = use_idx ? h_idx[static_cast<size_t>(j)] : j;
+                        double dg = 0.0, du = 0.0;
+                        for (int k = 0; k < D_OUT; ++k) {
+                            const double xv = static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * D_OUT + k]);
+                            dg += static_cast<double>(h_wg_deq[static_cast<size_t>(r) * D_OUT + k]) * xv;
+                            du += static_cast<double>(h_wu_deq[static_cast<size_t>(r) * D_OUT + k]) * xv;
+                        }
+                        const double ref_act = silu_d(dg) * du;
+                        mag_gu = std::max(mag_gu, std::fabs(ref_act));
+                        mag_up = std::max(mag_up, std::fabs(du));
+                        err_gu = std::max(err_gu, std::fabs(static_cast<double>(h_act[static_cast<size_t>(m) * k_act + j]) - ref_act));
+                        err_up = std::max(err_up, std::fabs(static_cast<double>(h_up[static_cast<size_t>(m) * k_act + j]) - du));
+                    }
+                }
+                EXPECT_NEAR(err_gu / mag_gu, 0.0, 1e-3, "Wave-8 matmul_sonic_vq8_gate_up_swiglu_indexed parity");
+                EXPECT_NEAR(err_up / mag_up, 0.0, 1e-4, "Wave-8 matmul_sonic_vq8_indexed_q8_1 parity");
+            }
+        }
+
+        // (5) muse_swiglu_indexed_gate_full_f32 (M=1,8,16)
+        {
+            std::vector<float> h_gf(static_cast<size_t>(M_MAX) * N_FF), h_uc(static_cast<size_t>(M_MAX) * K_KEEP);
+            for (float& v : h_gf) v = x_dist(rng);
+            for (float& v : h_uc) v = x_dist(rng);
+            sonic::CudaBuffer d_gf(h_gf.size() * sizeof(float)), d_uc(h_uc.size() * sizeof(float));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_gf.data(), h_gf.data(), d_gf.size(), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_uc.data(), h_uc.data(), d_uc.size(), cudaMemcpyHostToDevice));
+            for (int tm : {1, 8, 16}) {
+                sonic::kernels::muse_swiglu_indexed_gate_full_f32(
+                    d_gf.as<float>(), d_uc.as<float>(), d_active_idx.as<int32_t>(),
+                    d_act_out.as<float>(), tm, N_FF, K_KEEP, nullptr);
+                SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> h_out(static_cast<size_t>(tm) * K_KEEP);
+                SONIC_CUDA_CHECK(cudaMemcpy(h_out.data(), d_act_out.data(), h_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                double max_e = 0.0;
+                for (int m = 0; m < tm; ++m) {
+                    for (int j = 0; j < K_KEEP; ++j) {
+                        const double g = h_gf[static_cast<size_t>(m) * N_FF + h_idx[static_cast<size_t>(j)]];
+                        const double u = h_uc[static_cast<size_t>(m) * K_KEEP + j];
+                        max_e = std::max(max_e, std::fabs(static_cast<double>(h_out[static_cast<size_t>(m) * K_KEEP + j]) - silu_d(g) * u));
+                    }
+                }
+                EXPECT_NEAR(max_e, 0.0, 1e-4, "Wave-8 muse_swiglu_indexed_gate_full_f32 parity");
+            }
+        }
+
+        // (6) matmul_sonic_vq8_nm_down_indexed (WHT=0 VQ8_256 & WHT=1 VQ8_128, dense & indexed, M=1,8,16 + CUDA Graph)
+        {
+            std::vector<float> h_wd_src(static_cast<size_t>(N_FF) * D_OUT);
+            for (float& v : h_wd_src) v = w_dist(rng);
+            std::vector<float> h_xact(static_cast<size_t>(M_MAX) * N_FF);
+            for (float& v : h_xact) v = x_dist(rng);
+            sonic::CudaBuffer d_xact(h_xact.size() * sizeof(float));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_xact.data(), h_xact.data(), d_xact.size(), cudaMemcpyHostToDevice));
+            sonic::CudaBuffer d_ydown(static_cast<size_t>(M_MAX) * D_OUT * sizeof(float));
+
+            for (bool wht : {false, true}) {
+                const int grp = wht ? 128 : 256;
+                const auto fmt = wht ? sonic::SonicWeightFormat::SONIC_VQ8_128 : sonic::SonicWeightFormat::SONIC_VQ8_256;
+                sonic::CudaBuffer d_wd_nm;
+                std::vector<float> h_wd_unrot;
+                quant_vq8_gpu(h_wd_src, N_FF, D_OUT, grp, wht, d_wd_nm, h_wd_unrot);
+
+                for (bool use_idx : {false, true}) {
+                    const int32_t* idx_ptr = use_idx ? d_active_idx.as<int32_t>() : nullptr;
+                    const int k_act = use_idx ? K_KEEP : N_FF;
+                    for (int tm : {1, 8, 16}) {
+                        sonic::kernels::matmul_sonic_vq8_nm_down_indexed(
+                            d_wd_nm.data(), fmt, d_xact.as<float>(), idx_ptr, k_act,
+                            d_ydown.as<float>(), tm, N_FF, D_OUT, wht, nullptr);
+                        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                        std::vector<float> h_y(static_cast<size_t>(tm) * D_OUT);
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_ydown.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                        double max_e = 0.0, max_m = 1e-4;
+                        for (int m = 0; m < tm; ++m) {
+                            for (int j = 0; j < D_OUT; ++j) {
+                                double sum = 0.0;
+                                for (int k = 0; k < k_act; ++k) {
+                                    const int r = use_idx ? h_idx[static_cast<size_t>(k)] : k;
+                                    sum += static_cast<double>(h_xact[static_cast<size_t>(m) * k_act + k]) *
+                                           static_cast<double>(h_wd_unrot[static_cast<size_t>(r) * D_OUT + j]);
+                                }
+                                max_m = std::max(max_m, std::fabs(sum));
+                                max_e = std::max(max_e, std::fabs(static_cast<double>(h_y[static_cast<size_t>(m) * D_OUT + j]) - sum));
+                            }
+                        }
+                        EXPECT_NEAR(max_e / max_m, 0.0, 1e-3, "Wave-8 matmul_sonic_vq8_nm_down_indexed parity");
+
+                        if (wht && use_idx && tm == 16) {
+                            cudaStream_t gs = nullptr;
+                            cudaGraph_t gr = nullptr;
+                            cudaGraphExec_t ge = nullptr;
+                            SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+                            SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+                            sonic::kernels::matmul_sonic_vq8_gate_up_swiglu_indexed(
+                                d_wg_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_256,
+                                d_wu_vq.data(), sonic::SonicWeightFormat::SONIC_VQ8_128,
+                                d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                                idx_ptr, k_act, d_act_out.as<float>(), tm, N_FF, D_OUT, gs);
+                            sonic::kernels::matmul_sonic_vq8_nm_down_indexed(
+                                d_wd_nm.data(), fmt, d_xact.as<float>(), idx_ptr, k_act,
+                                d_ydown.as<float>(), tm, N_FF, D_OUT, wht, gs);
+                            SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+                            SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+                            d_ydown.zero();
+                            for (int rep = 0; rep < 2; ++rep) SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                            SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                            std::vector<float> h_yg(h_y.size());
+                            SONIC_CUDA_CHECK(cudaMemcpy(h_yg.data(), d_ydown.data(), h_yg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                            double ge_err = 0.0;
+                            for (size_t i = 0; i < h_y.size(); ++i) {
+                                ge_err = std::max(ge_err, std::fabs(static_cast<double>(h_y[i]) - static_cast<double>(h_yg[i])));
+                            }
+                            EXPECT_NEAR(ge_err / max_m, 0.0, 1e-4, "Wave-8 GRIFFIN Gate+Up+NM-Down CUDA Graph replay parity");
+                            SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+                            SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+                            SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+                        }
+                    }
+                }
+            }
+        }
+
+        // (7) apply_lora_rank1_indexed_f32 (dense & indexed, M=1,8,16 + CUDA Graph)
+        {
+            std::vector<float> h_xact(static_cast<size_t>(M_MAX) * N_FF), h_a(N_FF), h_b(D_OUT);
+            std::vector<float> h_y0(static_cast<size_t>(M_MAX) * D_OUT);
+            for (float& v : h_xact) v = x_dist(rng);
+            for (float& v : h_a) v = w_dist(rng);
+            for (float& v : h_b) v = w_dist(rng);
+            for (float& v : h_y0) v = x_dist(rng);
+
+            sonic::CudaBuffer d_xact(h_xact.size() * sizeof(float)), d_a(h_a.size() * sizeof(float));
+            sonic::CudaBuffer d_b(h_b.size() * sizeof(float)), d_y(h_y0.size() * sizeof(float));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_xact.data(), h_xact.data(), d_xact.size(), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_a.data(), h_a.data(), d_a.size(), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_b.data(), h_b.data(), d_b.size(), cudaMemcpyHostToDevice));
+            const float lora_scale = -0.35f;
+
+            for (bool use_idx : {false, true}) {
+                const int32_t* idx_ptr = use_idx ? d_active_idx.as<int32_t>() : nullptr;
+                const int k_act = use_idx ? K_KEEP : N_FF;
+                for (int tm : {1, 8, 16}) {
+                    SONIC_CUDA_CHECK(cudaMemcpy(d_y.data(), h_y0.data(), static_cast<size_t>(tm) * D_OUT * sizeof(float), cudaMemcpyHostToDevice));
+                    sonic::kernels::apply_lora_rank1_indexed_f32(
+                        idx_ptr, d_xact.as<float>(), k_act, d_a.as<float>(), d_b.as<float>(),
+                        d_y.as<float>(), lora_scale, tm, D_OUT, nullptr);
+                    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<float> h_y(static_cast<size_t>(tm) * D_OUT);
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y.data(), h_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                    double max_e = 0.0;
+                    for (int m = 0; m < tm; ++m) {
+                        double dot = 0.0;
+                        for (int k = 0; k < k_act; ++k) {
+                            const int r = use_idx ? h_idx[static_cast<size_t>(k)] : k;
+                            dot += static_cast<double>(h_xact[static_cast<size_t>(m) * k_act + k]) *
+                                   static_cast<double>(h_a[static_cast<size_t>(r)]);
+                        }
+                        const double coeff = static_cast<double>(lora_scale) * dot;
+                        for (int j = 0; j < D_OUT; ++j) {
+                            const double ref = static_cast<double>(h_y0[static_cast<size_t>(m) * D_OUT + j]) +
+                                               coeff * static_cast<double>(h_b[static_cast<size_t>(j)]);
+                            max_e = std::max(max_e, std::fabs(static_cast<double>(h_y[static_cast<size_t>(m) * D_OUT + j]) - ref));
+                        }
+                    }
+                    EXPECT_NEAR(max_e, 0.0, 1e-4, "Wave-8 apply_lora_rank1_indexed_f32 parity");
+
+                    if (use_idx && tm == 16) {
+                        cudaStream_t gs = nullptr;
+                        cudaGraph_t gr = nullptr;
+                        cudaGraphExec_t ge = nullptr;
+                        SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+                        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_y.data(), h_y0.data(), h_y.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+                        SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                        SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+                        sonic::kernels::apply_lora_rank1_indexed_f32(
+                            idx_ptr, d_xact.as<float>(), k_act, d_a.as<float>(), d_b.as<float>(),
+                            d_y.as<float>(), lora_scale, tm, D_OUT, gs);
+                        SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+                        SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+                        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_y.data(), h_y0.data(), h_y.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+                        SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                        SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                        std::vector<float> h_yg(h_y.size());
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_yg.data(), d_y.data(), h_yg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        EXPECT_TRUE(std::memcmp(h_y.data(), h_yg.data(), h_y.size() * sizeof(float)) == 0,
+                                    "Wave-8 apply_lora_rank1_indexed_f32 CUDA Graph 0-ULP bit-exact match");
+                        SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+                        SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+                        SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_muse_wave9_and_wave10_hyper_eagle_and_fused_lora() {
+    std::printf("[TEST] Wave-9/10 GPU Top-256 Gather, EAGLE-3 i8+PromptBoost+Top4, Zero-Cost Fused LoRA & CATS Scores...\n");
+    std::mt19937 rng(20261231u);
+
+    // ========================================================================
+    // 1. muse_hot_logits_topk_gather_gpu:
+    //    Exact descending top-256 + ascending-ID tie-break + explicit extra gather
+    //    (OOB < 0 / >= n_hot -> -INFINITY), boundary/massive ties, NaN/-inf/+inf/-0/+0,
+    //    K >= n_hot padding, and M=16 CUDA Graph capture & replay!
+    // ========================================================================
+    {
+        auto cpu_ordered_key = [](float v) -> uint32_t {
+            if (std::isnan(v)) return 0u;
+            if (v == 0.0f) v = 0.0f; // normalize -0.0f -> +0.0f
+            uint32_t u = 0u;
+            std::memcpy(&u, &v, sizeof(uint32_t));
+            return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+        };
+
+        // Case 1A: M=16, n_hot=4096 (>1024 radix histogram + normal & massive >1024 ties), K=256, n_extra=64
+        {
+            constexpr int M = 16, N_HOT = 4096, K = 256, N_EXTRA = 64;
+            std::normal_distribution<float> l_dist(0.0f, 3.0f);
+            std::vector<float> h_logits(static_cast<size_t>(M) * N_HOT);
+            for (int m = 0; m < M; ++m) {
+                float* row = h_logits.data() + static_cast<size_t>(m) * N_HOT;
+                for (int i = 0; i < N_HOT; ++i) row[i] = l_dist(rng);
+
+                // Inject special IEEE-754 edge values & boundary ties
+                row[17]   = std::numeric_limits<float>::infinity();
+                row[513]  = std::numeric_limits<float>::infinity();  // +inf tie -> id 17 before 513!
+                row[33]   = -std::numeric_limits<float>::infinity();
+                row[1029] = -std::numeric_limits<float>::infinity();
+                row[77]   = std::numeric_limits<float>::quiet_NaN();
+                row[2055] = -0.0f;
+                row[2056] = +0.0f;
+
+                if (m < 12) {
+                    // 90 exact boundary ties right inside top-256 -> tests fast_ge ascending-ID tie-break
+                    for (int t = 0; t < 90; ++t) {
+                        row[300 + t * 11] = 4.25f;
+                    }
+                } else {
+                    // Massive >1024 tie (1500 identical 1.75f logits) -> tests exact ascending-ID ballot scan!
+                    for (int i = 0; i < N_HOT; ++i) row[i] = -2.0f;
+                    row[5]    = 9.5f;
+                    row[2049] = 8.0f;
+                    for (int t = 0; t < 1500; ++t) {
+                        row[50 + t * 2] = 1.75f;
+                    }
+                }
+            }
+
+            std::vector<int32_t> h_extra_ids(N_EXTRA);
+            for (int e = 0; e < N_EXTRA; ++e) {
+                if (e == 0)       h_extra_ids[e] = -1;
+                else if (e == 1)  h_extra_ids[e] = -777;
+                else if (e == 2)  h_extra_ids[e] = N_HOT;
+                else if (e == 3)  h_extra_ids[e] = N_HOT + 99;
+                else if (e == 4)  h_extra_ids[e] = 0;
+                else if (e == 5)  h_extra_ids[e] = N_HOT - 1;
+                else if (e == 6)  h_extra_ids[e] = 17;   // +inf
+                else if (e == 7)  h_extra_ids[e] = 33;   // -inf
+                else if (e == 8)  h_extra_ids[e] = 77;   // NaN
+                else if (e == 9)  h_extra_ids[e] = 2055; // -0.0f
+                else              h_extra_ids[e] = (e * 61) % N_HOT;
+            }
+
+            sonic::CudaBuffer d_logits(h_logits.size() * sizeof(float));
+            sonic::CudaBuffer d_extra_ids(h_extra_ids.size() * sizeof(int32_t));
+            sonic::CudaBuffer d_out_vals(static_cast<size_t>(M) * K * sizeof(float));
+            sonic::CudaBuffer d_out_ids(static_cast<size_t>(M) * K * sizeof(int32_t));
+            sonic::CudaBuffer d_out_extra(static_cast<size_t>(M) * N_EXTRA * sizeof(float));
+
+            SONIC_CUDA_CHECK(cudaMemcpy(d_logits.data(), h_logits.data(), d_logits.size(), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_extra_ids.data(), h_extra_ids.data(), d_extra_ids.size(), cudaMemcpyHostToDevice));
+
+            sonic::kernels::muse_hot_logits_topk_gather_gpu(
+                d_logits.as<float>(), M, N_HOT, K,
+                d_extra_ids.as<int32_t>(), N_EXTRA,
+                d_out_vals.as<float>(), d_out_ids.as<int32_t>(), d_out_extra.as<float>(), nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float>   h_vals(static_cast<size_t>(M) * K);
+            std::vector<int32_t> h_ids(static_cast<size_t>(M) * K);
+            std::vector<float>   h_extra(static_cast<size_t>(M) * N_EXTRA);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_vals.data(), d_out_vals.data(), d_out_vals.size(), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_ids.data(), d_out_ids.data(), d_out_ids.size(), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_extra.data(), d_out_extra.data(), d_out_extra.size(), cudaMemcpyDeviceToHost));
+
+            bool topk_exact = true;
+            bool extra_exact = true;
+            std::vector<int32_t> order(N_HOT);
+            for (int m = 0; m < M; ++m) {
+                const float* row = h_logits.data() + static_cast<size_t>(m) * N_HOT;
+                for (int i = 0; i < N_HOT; ++i) order[static_cast<size_t>(i)] = i;
+                std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                    const uint32_t ka = cpu_ordered_key(row[a]);
+                    const uint32_t kb = cpu_ordered_key(row[b]);
+                    return (ka != kb) ? (ka > kb) : (a < b);
+                });
+                for (int k = 0; k < K; ++k) {
+                    const int32_t exp_id = order[static_cast<size_t>(k)];
+                    const float   exp_v  = row[exp_id];
+                    const int32_t got_id = h_ids[static_cast<size_t>(m) * K + k];
+                    const float   got_v  = h_vals[static_cast<size_t>(m) * K + k];
+                    if (got_id != exp_id) topk_exact = false;
+                    if (std::isnan(exp_v)) {
+                        if (!std::isnan(got_v)) topk_exact = false;
+                    } else if (cpu_ordered_key(got_v) != cpu_ordered_key(exp_v)) {
+                        topk_exact = false;
+                    }
+                }
+                for (int e = 0; e < N_EXTRA; ++e) {
+                    const int32_t eid = h_extra_ids[static_cast<size_t>(e)];
+                    const float got_e = h_extra[static_cast<size_t>(m) * N_EXTRA + e];
+                    if (eid < 0 || eid >= N_HOT) {
+                        if (!(std::isinf(got_e) && got_e < 0.0f)) extra_exact = false;
+                    } else {
+                        const float exp_e = row[eid];
+                        if (std::isnan(exp_e)) {
+                            if (!std::isnan(got_e)) extra_exact = false;
+                        } else if (std::memcmp(&got_e, &exp_e, sizeof(float)) != 0) {
+                            extra_exact = false;
+                        }
+                    }
+                }
+            }
+            EXPECT_TRUE(topk_exact, "Wave-9 muse_hot_logits_topk_gather_gpu M=16 exact descending top-256 + ascending-ID tie-break");
+            EXPECT_TRUE(extra_exact, "Wave-9 muse_hot_logits_topk_gather_gpu M=16 exact extra gather + OOB -INFINITY");
+
+            // M=16 CUDA Graph capture & 2x replay 0-ULP verification
+            cudaStream_t gs = nullptr;
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            sonic::kernels::muse_hot_logits_topk_gather_gpu(
+                d_logits.as<float>(), M, N_HOT, K,
+                d_extra_ids.as<int32_t>(), N_EXTRA,
+                d_out_vals.as<float>(), d_out_ids.as<int32_t>(), d_out_extra.as<float>(), gs);
+            SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+            d_out_vals.zero(gs);
+            d_out_ids.zero(gs);
+            d_out_extra.zero(gs);
+            SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+
+            std::vector<float>   h_vals_g(h_vals.size());
+            std::vector<int32_t> h_ids_g(h_ids.size());
+            std::vector<float>   h_extra_g(h_extra.size());
+            SONIC_CUDA_CHECK(cudaMemcpy(h_vals_g.data(), d_out_vals.data(), d_out_vals.size(), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_ids_g.data(), d_out_ids.data(), d_out_ids.size(), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_extra_g.data(), d_out_extra.data(), d_out_extra.size(), cudaMemcpyDeviceToHost));
+            EXPECT_TRUE(std::memcmp(h_vals.data(), h_vals_g.data(), h_vals.size() * sizeof(float)) == 0 &&
+                        std::memcmp(h_ids.data(), h_ids_g.data(), h_ids.size() * sizeof(int32_t)) == 0 &&
+                        std::memcmp(h_extra.data(), h_extra_g.data(), h_extra.size() * sizeof(float)) == 0,
+                        "Wave-9 muse_hot_logits_topk_gather_gpu M=16 CUDA Graph 0-ULP replay match");
+            SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+            SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+            SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+        }
+
+        // Case 1B: K > n_hot (M=2, n_hot=128 <= 1024, K=256, n_extra=0) -> padded [-inf, -1] tail!
+        {
+            constexpr int M = 2, N_HOT = 128, K = 256;
+            std::vector<float> h_logits(static_cast<size_t>(M) * N_HOT);
+            for (int m = 0; m < M; ++m) {
+                for (int i = 0; i < N_HOT; ++i) {
+                    h_logits[static_cast<size_t>(m) * N_HOT + i] = static_cast<float>((i % 32) - 16) * 0.5f;
+                }
+                h_logits[static_cast<size_t>(m) * N_HOT + 3]  = -0.0f;
+                h_logits[static_cast<size_t>(m) * N_HOT + 9]  = +0.0f;
+                h_logits[static_cast<size_t>(m) * N_HOT + 77] = std::numeric_limits<float>::quiet_NaN();
+            }
+            sonic::CudaBuffer d_logits(h_logits.size() * sizeof(float));
+            sonic::CudaBuffer d_vals(static_cast<size_t>(M) * K * sizeof(float));
+            sonic::CudaBuffer d_ids(static_cast<size_t>(M) * K * sizeof(int32_t));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_logits.data(), h_logits.data(), d_logits.size(), cudaMemcpyHostToDevice));
+            sonic::kernels::muse_hot_logits_topk_gather_gpu(
+                d_logits.as<float>(), M, N_HOT, K, nullptr, 0,
+                d_vals.as<float>(), d_ids.as<int32_t>(), nullptr, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float>   h_vals(static_cast<size_t>(M) * K);
+            std::vector<int32_t> h_ids(static_cast<size_t>(M) * K);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_vals.data(), d_vals.data(), d_vals.size(), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids.data(), d_ids.size(), cudaMemcpyDeviceToHost));
+
+            bool ok_small = true;
+            std::vector<int32_t> order(N_HOT);
+            for (int m = 0; m < M; ++m) {
+                const float* row = h_logits.data() + static_cast<size_t>(m) * N_HOT;
+                for (int i = 0; i < N_HOT; ++i) order[static_cast<size_t>(i)] = i;
+                std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                    const uint32_t ka = cpu_ordered_key(row[a]);
+                    const uint32_t kb = cpu_ordered_key(row[b]);
+                    return (ka != kb) ? (ka > kb) : (a < b);
+                });
+                for (int k = 0; k < N_HOT; ++k) {
+                    if (h_ids[static_cast<size_t>(m) * K + k] != order[static_cast<size_t>(k)]) ok_small = false;
+                }
+                for (int k = N_HOT; k < K; ++k) {
+                    const float pv = h_vals[static_cast<size_t>(m) * K + k];
+                    if (h_ids[static_cast<size_t>(m) * K + k] != -1 || !(std::isinf(pv) && pv < 0.0f)) ok_small = false;
+                }
+            }
+            EXPECT_TRUE(ok_small, "Wave-9 muse_hot_logits_topk_gather_gpu K > n_hot exact prefix & (-INFINITY, -1) padding");
+        }
+    }
+
+    // ========================================================================
+    // 2. SonicMuseEagle Wave-9/10:
+    //    train_muse_eagle_gpu_i8 (per-row INT8 + dropout + n_layers=1) -> load ->
+    //    prepare_for_target -> advance_kv -> draft_tree (top1..top4 & 0<=margin<=margin13<=margin14)
+    //    -> set_prompt_boost (runner-up flip + 56K tail ID boost!) -> clear_prompt_boost restore!
+    // ========================================================================
+    {
+        constexpr int D = 256, E = 128, N_HOT = 512, N_VOCAB = 60000;
+        constexpr int N_SEQS = 6, SEQ_LEN = 16;
+        constexpr int32_t TAIL_VOCAB_ID = 56123;
+        constexpr float LOGIT_SCALE = 0.25f;
+
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::normal_distribution<float> nd_bg(0.0f, 0.05f);
+        auto f32_to_u16 = [](float v) -> uint16_t {
+            __half h = __float2half(v);
+            uint16_t b = 0;
+            std::memcpy(&b, &h, sizeof(b));
+            return b;
+        };
+
+        std::vector<float> emb_table(static_cast<size_t>(64) * D);
+        for (int v = 0; v < 64; ++v) {
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const float x = nd(rng);
+                emb_table[static_cast<size_t>(v) * D + d] = x;
+                ss += static_cast<double>(x) * x;
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(D) + 1e-6));
+            for (int d = 0; d < D; ++d) emb_table[static_cast<size_t>(v) * D + d] *= inv;
+        }
+
+        std::vector<float> lm_src_f32(static_cast<size_t>(N_HOT) * D);
+        for (float& v : lm_src_f32) v = nd_bg(rng);
+        for (int v = 0; v < 16; ++v) {
+            const int nxt = (v + 1) % 16;
+            for (int d = 0; d < D; ++d) {
+                lm_src_f32[static_cast<size_t>(nxt) * D + d] = emb_table[static_cast<size_t>(v) * D + d] * 0.16f;
+            }
+        }
+
+        EagleTestMockModel mock(D, N_HOT, N_VOCAB, /*has_wht64=*/true, LOGIT_SCALE);
+        // Remap hot slot 500 to 56K tail vocab ID so set_prompt_boost exercises sparse 56K tail mapping!
+        mock.h_hot_ids_[500] = TAIL_VOCAB_ID;
+        SONIC_CUDA_CHECK(cudaMemcpy(mock.d_hot_ids_.data(), mock.h_hot_ids_.data(),
+                                    static_cast<size_t>(N_HOT) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(mock.d_embd_f32_.data(), emb_table.data(),
+                                    emb_table.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        {
+            sonic::CudaBuffer d_lm_src(lm_src_f32.size() * sizeof(float));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_lm_src.data(), lm_src_f32.data(), d_lm_src.size(), cudaMemcpyHostToDevice));
+            size_t oc = 0, oq = 0, orw = 0, tot = 0;
+            sonic::sonic_vq8_layout(N_HOT, D, 256, oc, oq, orw, tot);
+            uint8_t* base = mock.d_hot_vq8_.as<uint8_t>();
+            sonic::kernels::train_sonic_vq8_codebook_gpu(
+                d_lm_src.as<float>(), N_HOT, D, 256, /*apply_wht64=*/true,
+                reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u), nullptr);
+            sonic::kernels::quantize_f32_slab_to_sonic_vq8_gpu(
+                d_lm_src.as<float>(),
+                reinterpret_cast<uint32_t*>(base), reinterpret_cast<uint32_t*>(base + 1024u),
+                reinterpret_cast<uint16_t*>(base + oc), base + oq, reinterpret_cast<float*>(base + orw),
+                N_HOT, D, 256, /*apply_wht64=*/true, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        }
+
+        std::vector<uint8_t> h_vq8_packed(mock.d_hot_vq8_.size());
+        SONIC_CUDA_CHECK(cudaMemcpy(h_vq8_packed.data(), mock.d_hot_vq8_.data(), h_vq8_packed.size(), cudaMemcpyDeviceToHost));
+        std::vector<float> h_lm_deq(static_cast<size_t>(N_HOT) * D);
+        sonic::kernels::dequant_sonic_vq8_to_f32_cpu(h_vq8_packed.data(), h_lm_deq.data(), N_HOT, D, 256, /*inverse_wht64=*/true);
+        std::vector<uint16_t> h_lm_scaled_f16(static_cast<size_t>(N_HOT) * D);
+        for (size_t i = 0; i < h_lm_deq.size(); ++i) h_lm_scaled_f16[i] = f32_to_u16(h_lm_deq[i] * LOGIT_SCALE);
+        sonic::CudaBuffer d_hot_train_f16(h_lm_scaled_f16.size() * sizeof(uint16_t));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_hot_train_f16.data(), h_lm_scaled_f16.data(), d_hot_train_f16.size(), cudaMemcpyHostToDevice));
+
+        const size_t n_rows = static_cast<size_t>(N_SEQS) * SEQ_LEN;
+        std::vector<int8_t> h_low_i8(n_rows * D), h_mid_i8(n_rows * D), h_high_i8(n_rows * D), e_seq_i8(n_rows * D);
+        std::vector<float>  h_low_sc(n_rows), h_mid_sc(n_rows), h_high_sc(n_rows), e_seq_sc(n_rows);
+        auto quant_row_i8 = [&](const float* src, int8_t* dst, float& out_sc) {
+            float mx = 0.0f;
+            for (int d = 0; d < D; ++d) mx = std::max(mx, std::fabs(src[d]));
+            out_sc = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+            const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+            for (int d = 0; d < D; ++d) {
+                const int q = static_cast<int>(std::lround(src[d] * inv));
+                dst[d] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+            }
+        };
+
+        std::vector<float> tmp_e(D), tmp_l(D), tmp_m(D), tmp_h(D);
+        for (int s = 0; s < N_SEQS; ++s) {
+            int tok = s % 16;
+            for (int t = 0; t < SEQ_LEN; ++t) {
+                const size_t row = static_cast<size_t>(s) * SEQ_LEN + t;
+                const int prev = (tok + 15) % 16;
+                for (int d = 0; d < D; ++d) {
+                    const float ev = emb_table[static_cast<size_t>(tok) * D + d];
+                    const float pv = emb_table[static_cast<size_t>(prev) * D + d];
+                    tmp_e[static_cast<size_t>(d)] = ev;
+                    tmp_l[static_cast<size_t>(d)] = 0.85f * ev + 0.50f * pv;
+                    tmp_m[static_cast<size_t>(d)] = 0.92f * ev + 0.38f * pv;
+                    tmp_h[static_cast<size_t>(d)] = 0.97f * ev + 0.24f * pv;
+                }
+                quant_row_i8(tmp_e.data(), e_seq_i8.data()  + row * D, e_seq_sc[row]);
+                quant_row_i8(tmp_l.data(), h_low_i8.data()  + row * D, h_low_sc[row]);
+                quant_row_i8(tmp_m.data(), h_mid_i8.data()  + row * D, h_mid_sc[row]);
+                quant_row_i8(tmp_h.data(), h_high_i8.data() + row * D, h_high_sc[row]);
+                tok = (tok + 1) % 16;
+            }
+        }
+
+        const std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "sonic_test_eagle_v3_i8_w10.bin";
+        struct TempFileGuard {
+            std::filesystem::path p;
+            ~TempFileGuard() {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        } guard{tmp_path};
+
+        sonic::MuseEagleTrainOptions opts;
+        opts.cfg.d_model = D;
+        opts.cfg.d_e = E;
+        opts.cfg.n_heads = 2;
+        opts.cfg.n_kv_heads = 1;
+        opts.cfg.head_dim = 64;
+        opts.cfg.n_ff = 256;
+        opts.cfg.n_layers = 1; // Wide 1-layer EAGLE-3 architecture!
+        opts.cfg.use_multi_layer = 1;
+        opts.cfg.draft_hot_k = N_HOT;
+        opts.epochs = 1;
+        opts.batch_seqs = 6;
+        opts.seq_len = SEQ_LEN;
+        opts.lr = 1.5e-3f;
+        opts.l1_loss_weight = 0.0f;  // Pure KL distillation (Wave-10 default!)
+        opts.cos_loss_weight = 0.0f;
+        opts.ce_loss_weight = 1.0f;
+        opts.dropout_prob = 0.10f;
+        opts.rollout_steps = 2;
+        opts.n_val_seqs = 2;
+        opts.verbose = false;
+
+        const sonic::Status tr_st = sonic::train_muse_eagle_gpu_i8(
+            h_low_i8.data(), h_low_sc.data(),
+            h_mid_i8.data(), h_mid_sc.data(),
+            h_high_i8.data(), h_high_sc.data(),
+            e_seq_i8.data(), e_seq_sc.data(),
+            nullptr, nullptr,
+            N_SEQS, SEQ_LEN, d_hot_train_f16.data(), N_HOT, opts, tmp_path.string());
+        EXPECT_TRUE(tr_st.ok, "Wave-10 train_muse_eagle_gpu_i8 (INT8 per-row + pure KL + L=1 + dropout=0.10) succeeded");
+
+        sonic::CudaStream stream;
+        stream.create();
+        sonic::SonicMuseEagle eagle;
+        EXPECT_TRUE(eagle.load(tmp_path.string(), 128).ok, "SonicMuseEagle loaded SNCE v3 i8-trained checkpoint");
+        EXPECT_TRUE(eagle.prepare_for_target(mock, stream.get()).ok, "SonicMuseEagle::prepare_for_target succeeded");
+
+        std::vector<float> hl3(3 * D), hm3(3 * D), hh3(3 * D);
+        for (int t = 0; t < 3; ++t) {
+            const int tok = t + 1, prev = t;
+            for (int d = 0; d < D; ++d) {
+                const float ev = emb_table[static_cast<size_t>(tok) * D + d];
+                const float pv = emb_table[static_cast<size_t>(prev) * D + d];
+                hl3[static_cast<size_t>(t) * D + d] = 0.85f * ev + 0.50f * pv;
+                hm3[static_cast<size_t>(t) * D + d] = 0.92f * ev + 0.38f * pv;
+                hh3[static_cast<size_t>(t) * D + d] = 0.97f * ev + 0.24f * pv;
+            }
+        }
+        sonic::CudaBuffer d_hl(hl3.size() * sizeof(float)), d_hm(hm3.size() * sizeof(float)), d_hh(hh3.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_hl.data(), hl3.data(), d_hl.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_hm.data(), hm3.data(), d_hm.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_hh.data(), hh3.data(), d_hh.size(), cudaMemcpyHostToDevice));
+        const int32_t adv_toks[2] = {2, 3};
+        EXPECT_TRUE(eagle.advance_kv(mock, d_hl.as<float>(), d_hm.as<float>(), d_hh.as<float>(),
+                                     adv_toks, 2, 0, stream.get()).ok,
+                    "SonicMuseEagle::advance_kv succeeded");
+
+        const float* last_hl = d_hl.as<float>() + 2 * D;
+        const float* last_hm = d_hm.as<float>() + 2 * D;
+        const float* last_hh = d_hh.as<float>() + 2 * D;
+        sonic::MuseEagleTreeOut base_tree;
+        EXPECT_TRUE(eagle.draft_tree(mock, last_hl, last_hm, last_hh, /*last_tok=*/3, /*kv_pos=*/2,
+                                     /*k_spine=*/4, /*max_branches=*/3, /*branch_depth=*/2,
+                                     stream.get(), base_tree).ok,
+                    "SonicMuseEagle::draft_tree baseline succeeded");
+        EXPECT_TRUE(base_tree.top1.size() == 4 && base_tree.top2.size() == 4 &&
+                    base_tree.top3.size() == 4 && base_tree.top4.size() == 4 &&
+                    base_tree.margin.size() == 4 && base_tree.margin13.size() == 4 &&
+                    base_tree.margin14.size() == 4,
+                    "MuseEagleTreeOut populated top1..top4 and margin..margin14 [k_spine=4]");
+
+        bool rank_order_ok = true;
+        for (size_t s = 0; s < 4; ++s) {
+            const int32_t t1 = base_tree.top1[s], t2 = base_tree.top2[s];
+            const int32_t t3 = base_tree.top3[s], t4 = base_tree.top4[s];
+            if (t1 == t2 || t1 == t3 || t1 == t4 || t2 == t3 || t2 == t4 || t3 == t4) rank_order_ok = false;
+            const float m12 = base_tree.margin[s], m13 = base_tree.margin13[s], m14 = base_tree.margin14[s];
+            if (!(m12 >= -1e-5f && m13 + 1e-5f >= m12 && m14 + 1e-5f >= m13)) rank_order_ok = false;
+        }
+        EXPECT_TRUE(rank_order_ok, "MuseEagleTreeOut top1..top4 distinct & 0 <= margin <= margin13 <= margin14");
+
+        // Prompt boost 1: boost step-0 runner-up top2[0] past top1[0]!
+        const int32_t runner_up = base_tree.top2[0];
+        EXPECT_TRUE(eagle.set_prompt_boost({runner_up, -5, 999999}, base_tree.margin[0] + 2.5f, stream.get()).ok,
+                    "SonicMuseEagle::set_prompt_boost runner-up succeeded (ignoring OOB IDs)");
+        sonic::MuseEagleTreeOut boost_tree;
+        EXPECT_TRUE(eagle.draft_tree(mock, last_hl, last_hm, last_hh, 3, 2, 4, 3, 2, stream.get(), boost_tree).ok,
+                    "draft_tree with runner-up prompt boost succeeded");
+        EXPECT_TRUE(boost_tree.top1[0] == runner_up,
+                    "set_prompt_boost promoted runner-up top2[0] into top1[0]");
+
+        // Prompt boost 2: boost sparse 56K tail vocab ID (56123 at hot slot 500) into top1[0]!
+        EXPECT_TRUE(eagle.set_prompt_boost({TAIL_VOCAB_ID}, 25.0f, stream.get()).ok,
+                    "SonicMuseEagle::set_prompt_boost 56K tail ID succeeded");
+        sonic::MuseEagleTreeOut tail_tree;
+        EXPECT_TRUE(eagle.draft_tree(mock, last_hl, last_hm, last_hh, 3, 2, 4, 3, 2, stream.get(), tail_tree).ok,
+                    "draft_tree with 56K tail prompt boost succeeded");
+        EXPECT_TRUE(tail_tree.top1[0] == TAIL_VOCAB_ID,
+                    "set_prompt_boost promoted 56K tail vocab ID (56123) into top1[0]");
+
+        // Clear prompt boost -> must bit-for-bit restore baseline top1..top4 & margins!
+        eagle.clear_prompt_boost();
+        sonic::MuseEagleTreeOut restored_tree;
+        EXPECT_TRUE(eagle.draft_tree(mock, last_hl, last_hm, last_hh, 3, 2, 4, 3, 2, stream.get(), restored_tree).ok,
+                    "draft_tree after clear_prompt_boost succeeded");
+        EXPECT_TRUE(restored_tree.top1 == base_tree.top1 && restored_tree.top4 == base_tree.top4 &&
+                    restored_tree.margin == base_tree.margin && restored_tree.margin14 == base_tree.margin14,
+                    "clear_prompt_boost restored exact baseline draft_tree predictions");
+
+        // Wave-10.5 Multimodal EAGLE-3: advance_kv_f32_embd with exact token embeddings must match advance_kv!
+        eagle.reset_kv(stream.get());
+        std::vector<float> adv_emb_f32(static_cast<size_t>(2) * D);
+        for (int t = 0; t < 2; ++t) {
+            std::memcpy(adv_emb_f32.data() + static_cast<size_t>(t) * D,
+                        emb_table.data() + static_cast<size_t>(adv_toks[t]) * D,
+                        static_cast<size_t>(D) * sizeof(float));
+        }
+        sonic::CudaBuffer d_adv_emb(adv_emb_f32.size() * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_adv_emb.data(), adv_emb_f32.data(), d_adv_emb.size(), cudaMemcpyHostToDevice));
+        EXPECT_TRUE(eagle.advance_kv_f32_embd(d_hl.as<float>(), d_hm.as<float>(), d_hh.as<float>(),
+                                              d_adv_emb.as<float>(), 2, 0, stream.get()).ok,
+                    "Wave-10.5 SonicMuseEagle::advance_kv_f32_embd succeeded");
+        sonic::MuseEagleTreeOut embd_tree;
+        EXPECT_TRUE(eagle.draft_tree(mock, last_hl, last_hm, last_hh, 3, 2, 4, 3, 2, stream.get(), embd_tree).ok,
+                    "draft_tree after advance_kv_f32_embd succeeded");
+        float max_m_diff = 0.0f;
+        for (size_t s = 0; s < 4; ++s) {
+            max_m_diff = std::max(max_m_diff, std::fabs(embd_tree.margin[s] - base_tree.margin[s]));
+        }
+        EXPECT_TRUE(embd_tree.top1 == base_tree.top1 && embd_tree.top2 == base_tree.top2 &&
+                    max_m_diff < 0.02f,
+                    "Wave-10.5 advance_kv_f32_embd matches advance_kv draft_tree predictions & margins (Q8_1 tol)");
+
+        // Wave-10.6 OpenAI Vision base64 data-URI decoding ("P6\n2 2\n255\n" + 4 RGB pixels)
+        {
+            const uint8_t ppm_raw[23] = {
+                'P','6','\n','2',' ','2','\n','2','5','5','\n',
+                255,0,0,  0,255,0,  0,0,255,  255,255,0
+            };
+            static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string b64 = "data:image/x-portable-pixmap;base64,";
+            for (size_t i = 0; i < sizeof(ppm_raw); i += 3) {
+                const uint32_t v0 = ppm_raw[i];
+                const uint32_t v1 = (i + 1 < sizeof(ppm_raw)) ? ppm_raw[i + 1] : 0u;
+                const uint32_t v2 = (i + 2 < sizeof(ppm_raw)) ? ppm_raw[i + 2] : 0u;
+                const uint32_t tri = (v0 << 16) | (v1 << 8) | v2;
+                b64.push_back(kB64[(tri >> 18) & 63u]);
+                b64.push_back(kB64[(tri >> 12) & 63u]);
+                b64.push_back((i + 1 < sizeof(ppm_raw)) ? kB64[(tri >> 6) & 63u] : '=');
+                b64.push_back((i + 2 < sizeof(ppm_raw)) ? kB64[tri & 63u] : '=');
+            }
+            sonic::ImageData img;
+            EXPECT_TRUE(sonic::load_image_file(b64, img).ok, "Wave-10.6 load_image_file base64 data-URI succeeded");
+            EXPECT_TRUE(img.width == 2 && img.height == 2 && img.rgb.size() == 12,
+                        "Wave-10.6 base64 data-URI decoded exact 2x2 RGB dimensions");
+            EXPECT_NEAR(img.rgb[0], 1.0f, 1e-4, "data-URI pixel(0,0).r");
+            EXPECT_NEAR(img.rgb[4], 1.0f, 1e-4, "data-URI pixel(1,0).g");
+            EXPECT_NEAR(img.rgb[8], 1.0f, 1e-4, "data-URI pixel(0,1).b");
+            EXPECT_NEAR(img.rgb[9], 1.0f, 1e-4, "data-URI pixel(1,1).r");
+            EXPECT_NEAR(img.rgb[10], 1.0f, 1e-4, "data-URI pixel(1,1).g");
+            EXPECT_NEAR(img.rgb[11], 0.0f, 1e-4, "data-URI pixel(1,1).b");
+        }
+    }
+
+    // ========================================================================
+    // 3. Wave-10 Zero-Cost Fused Rank-1 LoRA:
+    //    (a) muse_attn_sigmoid_gate_to_q8_1 (out_f32 == nullptr + lora_a -> d_lora_scalar)
+    //        + muse_post_norm_res_next_norm_q8_1 (d_lora_scalar + lora_b)
+    //    (b) matmul_sonic_q2_gate_up_swiglu (Y_f32 == nullptr + lora_a -> d_lora_scalar,
+    //        testing both Q2_LM64 and mixed VQ8_256+VQ8_128!)
+    //        + muse_post_norm_res_next_norm_q8_1 (d_lora_scalar + lora_b)
+    //    Tested across WHT={false,true}, next_norm_w={valid,nullptr}, M={1,8,16} + M=16 CUDA Graph!
+    // ========================================================================
+    {
+        constexpr int M_MAX = 16, K = 256, N_FF = 512;
+        constexpr float POST_EPS = 1e-8f, NEXT_EPS = 1e-5f;
+        constexpr float LORA_SC_ATTN = 0.42f, LORA_SC_FFN = -0.37f;
+
+        std::uniform_real_distribution<float> x_dist(-0.9f, 0.9f);
+        std::uniform_real_distribution<float> w_dist(-0.35f, 0.35f);
+        std::uniform_real_distribution<float> n_dist(0.5f, 1.5f);
+
+        std::vector<float> h_attn(M_MAX * K), h_agate(M_MAX * K), h_res0(M_MAX * K);
+        std::vector<float> h_xin(M_MAX * K), h_post_w(K), h_next_w(K);
+        std::vector<float> h_la_attn(K), h_lb_attn(K), h_la_ffn(N_FF), h_lb_ffn(K);
+        std::vector<float> h_wo_src(K * K), h_wg_src(N_FF * K), h_wu_src(N_FF * K), h_wd_src(K * N_FF);
+        for (float& v : h_attn)    v = x_dist(rng);
+        for (float& v : h_agate)   v = x_dist(rng);
+        for (float& v : h_res0)    v = x_dist(rng);
+        for (float& v : h_xin)     v = x_dist(rng);
+        for (float& v : h_post_w)  v = n_dist(rng);
+        for (float& v : h_next_w)  v = n_dist(rng);
+        for (float& v : h_la_attn) v = w_dist(rng);
+        for (float& v : h_lb_attn) v = w_dist(rng);
+        for (float& v : h_la_ffn)  v = w_dist(rng);
+        for (float& v : h_lb_ffn)  v = w_dist(rng);
+        for (float& v : h_wo_src)  v = w_dist(rng);
+        for (float& v : h_wg_src)  v = w_dist(rng);
+        for (float& v : h_wu_src)  v = w_dist(rng);
+        for (float& v : h_wd_src)  v = w_dist(rng);
+
+        sonic::CudaBuffer d_attn(h_attn.size() * sizeof(float)), d_agate(h_agate.size() * sizeof(float));
+        sonic::CudaBuffer d_xin(h_xin.size() * sizeof(float));
+        sonic::CudaBuffer d_post_w(K * sizeof(float)), d_next_w(K * sizeof(float));
+        sonic::CudaBuffer d_la_attn(K * sizeof(float)), d_lb_attn(K * sizeof(float));
+        sonic::CudaBuffer d_la_ffn(N_FF * sizeof(float)), d_lb_ffn(K * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_attn.data(), h_attn.data(), d_attn.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_agate.data(), h_agate.data(), d_agate.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_xin.data(), h_xin.data(), d_xin.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_post_w.data(), h_post_w.data(), d_post_w.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_next_w.data(), h_next_w.data(), d_next_w.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_la_attn.data(), h_la_attn.data(), d_la_attn.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_lb_attn.data(), h_lb_attn.data(), d_lb_attn.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_la_ffn.data(), h_la_ffn.data(), d_la_ffn.size(), cudaMemcpyHostToDevice));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_lb_ffn.data(), h_lb_ffn.data(), d_lb_ffn.size(), cudaMemcpyHostToDevice));
+
+        auto pack_vq8_gpu = [](const std::vector<float>& src, int rows, int cols, int gs, bool wht, sonic::CudaBuffer& out_buf) {
+            sonic::CudaBuffer d_src(src.size() * sizeof(float));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_src.data(), src.data(), d_src.size(), cudaMemcpyHostToDevice));
+            size_t oc = 0, oq = 0, orw = 0, tot = 0;
+            sonic::sonic_vq8_layout(rows, cols, gs, oc, oq, orw, tot);
+            out_buf.allocate(tot);
+            uint8_t* b = out_buf.as<uint8_t>();
+            sonic::kernels::train_sonic_vq8_codebook_gpu(
+                d_src.as<float>(), rows, cols, gs, wht,
+                reinterpret_cast<uint32_t*>(b), reinterpret_cast<uint32_t*>(b + 1024u), nullptr);
+            sonic::kernels::quantize_f32_slab_to_sonic_vq8_gpu(
+                d_src.as<float>(), reinterpret_cast<uint32_t*>(b), reinterpret_cast<uint32_t*>(b + 1024u),
+                reinterpret_cast<uint16_t*>(b + oc), b + oq, reinterpret_cast<float*>(b + orw),
+                rows, cols, gs, wht, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        };
+
+        sonic::CudaBuffer d_mid_f32_ref(M_MAX * N_FF * sizeof(float));
+        sonic::CudaBuffer d_mid_q8_ref(M_MAX * (N_FF / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_mid_q8_fus(M_MAX * (N_FF / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_xq8_in(M_MAX * (K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_proj_ref(M_MAX * K * sizeof(float)), d_proj_fus(M_MAX * K * sizeof(float));
+        sonic::CudaBuffer d_res_ref(M_MAX * K * sizeof(float)), d_res_fus(M_MAX * K * sizeof(float));
+        sonic::CudaBuffer d_nxt_f_ref(M_MAX * K * sizeof(float)), d_nxt_f_fus(M_MAX * K * sizeof(float));
+        sonic::CudaBuffer d_nxt_q_ref(M_MAX * (K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_nxt_q_fus(M_MAX * (K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+        sonic::CudaBuffer d_lora_sc(M_MAX * sizeof(float));
+
+        for (bool wht : {false, true}) {
+            std::vector<uint8_t> h_wo_q2(sonic::sonic_q2_lm64_bytes(K, K));
+            std::vector<uint8_t> h_wd_q2(sonic::sonic_q2_lm64_bytes(K, N_FF));
+            sonic::kernels::quantize_f32_to_sonic_q2_lm64_cpu(h_wo_src.data(), h_wo_q2.data(), K, K, wht);
+            sonic::kernels::quantize_f32_to_sonic_q2_lm64_cpu(h_wd_src.data(), h_wd_q2.data(), K, N_FF, wht);
+            sonic::CudaBuffer d_wo(h_wo_q2.size()), d_wd(h_wd_q2.size());
+            SONIC_CUDA_CHECK(cudaMemcpy(d_wo.data(), h_wo_q2.data(), d_wo.size(), cudaMemcpyHostToDevice));
+            SONIC_CUDA_CHECK(cudaMemcpy(d_wd.data(), h_wd_q2.data(), d_wd.size(), cudaMemcpyHostToDevice));
+
+            // Pack FFN gate/up as Q2_LM64 when !wht and mixed VQ8_256 + VQ8_128 when wht so BOTH same & mixed TC kernels are covered!
+            sonic::CudaBuffer d_wg, d_wu;
+            sonic::SonicWeightFormat fmt_g, fmt_u;
+            if (!wht) {
+                fmt_g = sonic::SonicWeightFormat::SONIC_Q2_LM64;
+                fmt_u = sonic::SonicWeightFormat::SONIC_Q2_LM64;
+                std::vector<uint8_t> h_wg(sonic::sonic_q2_lm64_bytes(N_FF, K)), h_wu(sonic::sonic_q2_lm64_bytes(N_FF, K));
+                sonic::kernels::quantize_f32_to_sonic_q2_lm64_cpu(h_wg_src.data(), h_wg.data(), N_FF, K, false);
+                sonic::kernels::quantize_f32_to_sonic_q2_lm64_cpu(h_wu_src.data(), h_wu.data(), N_FF, K, false);
+                d_wg.allocate(h_wg.size());
+                d_wu.allocate(h_wu.size());
+                SONIC_CUDA_CHECK(cudaMemcpy(d_wg.data(), h_wg.data(), d_wg.size(), cudaMemcpyHostToDevice));
+                SONIC_CUDA_CHECK(cudaMemcpy(d_wu.data(), h_wu.data(), d_wu.size(), cudaMemcpyHostToDevice));
+            } else {
+                fmt_g = sonic::SonicWeightFormat::SONIC_VQ8_256;
+                fmt_u = sonic::SonicWeightFormat::SONIC_VQ8_128;
+                pack_vq8_gpu(h_wg_src, N_FF, K, 256, true, d_wg);
+                pack_vq8_gpu(h_wu_src, N_FF, K, 128, true, d_wu);
+            }
+            sonic::kernels::rms_norm_wht64_to_q8_1(
+                d_xin.as<float>(), d_next_w.as<float>(), nullptr, d_xq8_in.as<sonic::kernels::BlockQ8_1>(),
+                M_MAX, K, NEXT_EPS, wht, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            for (bool has_next_norm : {true, false}) {
+                const float* nw_ptr = has_next_norm ? d_next_w.as<float>() : nullptr;
+                for (int tm : {1, 8, 16}) {
+                    // (a) Attention fused Rank-1 LoRA (out_f32 == nullptr) vs unfused apply_lora_rank1_f32
+                    SONIC_CUDA_CHECK(cudaMemcpy(d_res_ref.data(), h_res0.data(), static_cast<size_t>(tm) * K * sizeof(float), cudaMemcpyHostToDevice));
+                    SONIC_CUDA_CHECK(cudaMemcpy(d_res_fus.data(), h_res0.data(), static_cast<size_t>(tm) * K * sizeof(float), cudaMemcpyHostToDevice));
+
+                    sonic::kernels::muse_attn_sigmoid_gate_to_q8_1(
+                        d_attn.as<float>(), d_agate.as<float>(), d_mid_f32_ref.as<float>(),
+                        d_mid_q8_ref.as<sonic::kernels::BlockQ8_1>(), tm, K, wht, nullptr);
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(
+                        d_wo.data(), d_mid_q8_ref.as<sonic::kernels::BlockQ8_1>(), d_proj_ref.as<float>(), tm, K, K, nullptr);
+                    sonic::kernels::apply_lora_rank1_f32(
+                        d_mid_f32_ref.as<float>(), d_la_attn.as<float>(), d_lb_attn.as<float>(),
+                        d_proj_ref.as<float>(), LORA_SC_ATTN, tm, K, K, nullptr);
+                    sonic::kernels::muse_post_norm_res_next_norm_q8_1(
+                        d_proj_ref.as<float>(), d_post_w.as<float>(), d_res_ref.as<float>(),
+                        nw_ptr, has_next_norm ? d_nxt_f_ref.as<float>() : nullptr,
+                        has_next_norm ? d_nxt_q_ref.as<sonic::kernels::BlockQ8_1>() : nullptr,
+                        tm, K, POST_EPS, NEXT_EPS, wht, nullptr);
+
+                    sonic::kernels::muse_attn_sigmoid_gate_to_q8_1(
+                        d_attn.as<float>(), d_agate.as<float>(), /*out_f32=*/nullptr,
+                        d_mid_q8_fus.as<sonic::kernels::BlockQ8_1>(), tm, K, wht, nullptr,
+                        d_la_attn.as<float>(), LORA_SC_ATTN, d_lora_sc.as<float>());
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(
+                        d_wo.data(), d_mid_q8_fus.as<sonic::kernels::BlockQ8_1>(), d_proj_fus.as<float>(), tm, K, K, nullptr);
+                    sonic::kernels::muse_post_norm_res_next_norm_q8_1(
+                        d_proj_fus.as<float>(), d_post_w.as<float>(), d_res_fus.as<float>(),
+                        nw_ptr, has_next_norm ? d_nxt_f_fus.as<float>() : nullptr,
+                        has_next_norm ? d_nxt_q_fus.as<sonic::kernels::BlockQ8_1>() : nullptr,
+                        tm, K, POST_EPS, NEXT_EPS, wht, nullptr,
+                        d_lora_sc.as<float>(), d_lb_attn.as<float>());
+                    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+                    std::vector<float> h_rr(tm * K), h_rf(tm * K);
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_rr.data(), d_res_ref.data(), h_rr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_rf.data(), d_res_fus.data(), h_rf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    float max_err_a = 0.0f;
+                    for (size_t i = 0; i < h_rr.size(); ++i) max_err_a = std::max(max_err_a, std::fabs(h_rr[i] - h_rf[i]));
+                    if (has_next_norm) {
+                        std::vector<float> h_nr(tm * K), h_nf(tm * K);
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_nr.data(), d_nxt_f_ref.data(), h_nr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_nf.data(), d_nxt_f_fus.data(), h_nf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        for (size_t i = 0; i < h_nr.size(); ++i) max_err_a = std::max(max_err_a, std::fabs(h_nr[i] - h_nf[i]));
+                    }
+                    EXPECT_NEAR(max_err_a, 0.0f, 1e-4f, "Wave-10 Fused Attn Gate + Rank-1 LoRA + PostNorm parity");
+
+                    // (b) FFN Gate+Up+SwiGLU fused Rank-1 LoRA (Y_f32 == nullptr) vs unfused apply_lora_rank1_f32
+                    SONIC_CUDA_CHECK(cudaMemcpy(d_res_ref.data(), h_res0.data(), static_cast<size_t>(tm) * K * sizeof(float), cudaMemcpyHostToDevice));
+                    SONIC_CUDA_CHECK(cudaMemcpy(d_res_fus.data(), h_res0.data(), static_cast<size_t>(tm) * K * sizeof(float), cudaMemcpyHostToDevice));
+
+                    sonic::kernels::matmul_sonic_q2_gate_up_swiglu(
+                        d_wg.data(), fmt_g, d_wu.data(), fmt_u, d_xq8_in.as<sonic::kernels::BlockQ8_1>(),
+                        d_mid_f32_ref.as<float>(), d_mid_q8_ref.as<sonic::kernels::BlockQ8_1>(),
+                        tm, N_FF, K, wht, nullptr);
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(
+                        d_wd.data(), d_mid_q8_ref.as<sonic::kernels::BlockQ8_1>(), d_proj_ref.as<float>(), tm, K, N_FF, nullptr);
+                    sonic::kernels::apply_lora_rank1_f32(
+                        d_mid_f32_ref.as<float>(), d_la_ffn.as<float>(), d_lb_ffn.as<float>(),
+                        d_proj_ref.as<float>(), LORA_SC_FFN, tm, K, N_FF, nullptr);
+                    sonic::kernels::muse_post_norm_res_next_norm_q8_1(
+                        d_proj_ref.as<float>(), d_post_w.as<float>(), d_res_ref.as<float>(),
+                        nw_ptr, has_next_norm ? d_nxt_f_ref.as<float>() : nullptr,
+                        has_next_norm ? d_nxt_q_ref.as<sonic::kernels::BlockQ8_1>() : nullptr,
+                        tm, K, POST_EPS, NEXT_EPS, wht, nullptr);
+
+                    sonic::kernels::matmul_sonic_q2_gate_up_swiglu(
+                        d_wg.data(), fmt_g, d_wu.data(), fmt_u, d_xq8_in.as<sonic::kernels::BlockQ8_1>(),
+                        /*Y_f32=*/nullptr, d_mid_q8_fus.as<sonic::kernels::BlockQ8_1>(),
+                        tm, N_FF, K, wht, nullptr,
+                        d_la_ffn.as<float>(), LORA_SC_FFN, d_lora_sc.as<float>());
+                    sonic::kernels::matmul_sonic_q2_lm64_q8_1(
+                        d_wd.data(), d_mid_q8_fus.as<sonic::kernels::BlockQ8_1>(), d_proj_fus.as<float>(), tm, K, N_FF, nullptr);
+                    sonic::kernels::muse_post_norm_res_next_norm_q8_1(
+                        d_proj_fus.as<float>(), d_post_w.as<float>(), d_res_fus.as<float>(),
+                        nw_ptr, has_next_norm ? d_nxt_f_fus.as<float>() : nullptr,
+                        has_next_norm ? d_nxt_q_fus.as<sonic::kernels::BlockQ8_1>() : nullptr,
+                        tm, K, POST_EPS, NEXT_EPS, wht, nullptr,
+                        d_lora_sc.as<float>(), d_lb_ffn.as<float>());
+                    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_rr.data(), d_res_ref.data(), h_rr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    SONIC_CUDA_CHECK(cudaMemcpy(h_rf.data(), d_res_fus.data(), h_rf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    float max_err_f = 0.0f;
+                    for (size_t i = 0; i < h_rr.size(); ++i) max_err_f = std::max(max_err_f, std::fabs(h_rr[i] - h_rf[i]));
+                    if (has_next_norm) {
+                        std::vector<float> h_nr(tm * K), h_nf(tm * K);
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_nr.data(), d_nxt_f_ref.data(), h_nr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_nf.data(), d_nxt_f_fus.data(), h_nf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        for (size_t i = 0; i < h_nr.size(); ++i) max_err_f = std::max(max_err_f, std::fabs(h_nr[i] - h_nf[i]));
+                    }
+                    EXPECT_NEAR(max_err_f, 0.0f, 1e-4f, "Wave-10 Fused FFN Gate+Up+SwiGLU + Rank-1 LoRA + PostNorm parity");
+
+                    // M=16 CUDA Graph capture & replay verification on the full fused FFN LoRA pipeline
+                    if (wht && has_next_norm && tm == 16) {
+                        cudaStream_t gs = nullptr;
+                        cudaGraph_t gr = nullptr;
+                        cudaGraphExec_t ge = nullptr;
+                        SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+                        SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+                        sonic::kernels::matmul_sonic_q2_gate_up_swiglu(
+                            d_wg.data(), fmt_g, d_wu.data(), fmt_u, d_xq8_in.as<sonic::kernels::BlockQ8_1>(),
+                            nullptr, d_mid_q8_fus.as<sonic::kernels::BlockQ8_1>(),
+                            tm, N_FF, K, wht, gs,
+                            d_la_ffn.as<float>(), LORA_SC_FFN, d_lora_sc.as<float>());
+                        sonic::kernels::matmul_sonic_q2_lm64_q8_1(
+                            d_wd.data(), d_mid_q8_fus.as<sonic::kernels::BlockQ8_1>(), d_proj_fus.as<float>(), tm, K, N_FF, gs);
+                        sonic::kernels::muse_post_norm_res_next_norm_q8_1(
+                            d_proj_fus.as<float>(), d_post_w.as<float>(), d_res_fus.as<float>(),
+                            nw_ptr, d_nxt_f_fus.as<float>(), d_nxt_q_fus.as<sonic::kernels::BlockQ8_1>(),
+                            tm, K, POST_EPS, NEXT_EPS, wht, gs,
+                            d_lora_sc.as<float>(), d_lb_ffn.as<float>());
+                        SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+                        SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+
+                        SONIC_CUDA_CHECK(cudaMemcpyAsync(d_res_fus.data(), h_res0.data(), h_rf.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+                        SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                        SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+                        std::vector<float> h_rf_g(h_rf.size());
+                        SONIC_CUDA_CHECK(cudaMemcpy(h_rf_g.data(), d_res_fus.data(), h_rf_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        float g_err = 0.0f;
+                        for (size_t i = 0; i < h_rf.size(); ++i) g_err = std::max(g_err, std::fabs(h_rf[i] - h_rf_g[i]));
+                        EXPECT_NEAR(g_err, 0.0f, 1e-5f, "Wave-10 Zero-Cost Fused Rank-1 LoRA M=16 CUDA Graph replay parity");
+                        SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+                        SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+                        SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // 4. muse_cats_silu_scores_gpu (M = 1, 8, 16, odd n_ff = 517 & aligned 1024):
+    //    d_scores[n] = max_{m=0..M-1} |silu(d_gate[m, n])|
+    // ========================================================================
+    for (int n_ff : {517, 1024}) {
+        constexpr int M_MAX = 16;
+        std::uniform_real_distribution<float> g_dist(-4.5f, 4.5f);
+        std::vector<float> h_gate(static_cast<size_t>(M_MAX) * n_ff);
+        for (float& v : h_gate) v = g_dist(rng);
+        h_gate[0] = 0.0f;
+        h_gate[static_cast<size_t>(n_ff) - 1] = -3.75f;
+
+        sonic::CudaBuffer d_gate(h_gate.size() * sizeof(float));
+        sonic::CudaBuffer d_scores(static_cast<size_t>(n_ff) * sizeof(float));
+        SONIC_CUDA_CHECK(cudaMemcpy(d_gate.data(), h_gate.data(), d_gate.size(), cudaMemcpyHostToDevice));
+
+        for (int tm : {1, 8, 16}) {
+            d_scores.zero();
+            sonic::kernels::muse_cats_silu_scores_gpu(d_gate.as<float>(), d_scores.as<float>(), tm, n_ff, nullptr);
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> h_sc(static_cast<size_t>(n_ff));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_sc.data(), d_scores.data(), d_scores.size(), cudaMemcpyDeviceToHost));
+
+            float max_e = 0.0f;
+            for (int n = 0; n < n_ff; ++n) {
+                double ref = 0.0;
+                for (int m = 0; m < tm; ++m) {
+                    const double g = h_gate[static_cast<size_t>(m) * n_ff + n];
+                    const double s = g / (1.0 + std::exp(-g));
+                    ref = std::max(ref, std::fabs(s));
+                }
+                max_e = std::max(max_e, std::fabs(h_sc[static_cast<size_t>(n)] - static_cast<float>(ref)));
+            }
+            EXPECT_NEAR(max_e, 0.0f, 1e-5f, "Wave-10 muse_cats_silu_scores_gpu exact max_m |silu(gate)| parity");
+        }
+    }
+}
+
+void test_muse_wave13_vq4_300_and_snim() {
+    std::printf("[TEST] Wave-13 SONIC_VQ4_300 CPU/GPU Kernels (M=1,8,16,64 + Dual + Fused SwiGLU+LoRA + Graph) & SNIM Round-Trip...\n");
+    constexpr int M_MAX = 64;
+    constexpr int N = 256;
+    constexpr int K = 512;
+    std::mt19937 rng(20261230u);
+    std::uniform_real_distribution<float> x_dist(-0.85f, 0.85f);
+
+    auto make_vq4_300_matrix = [](uint32_t seed, int rows, int cols,
+                                  std::vector<uint8_t>& out_packed,
+                                  std::vector<float>& out_ref_f32) {
+        std::mt19937 g(seed);
+        size_t off_c = 0, off_s = 0, off_q = 0, off_r = 0, tot = 0;
+        sonic::sonic_vq4_300_layout(rows, cols, off_c, off_s, off_q, off_r, tot);
+        out_packed.assign(tot, 0u);
+        uint8_t* cb  = out_packed.data();
+        uint8_t* cd  = out_packed.data() + off_c;
+        uint8_t* sg  = out_packed.data() + off_s;
+        uint8_t* qs  = out_packed.data() + off_q;
+        float*   rsc = reinterpret_cast<float*>(out_packed.data() + off_r);
+
+        // Deliberate zero entries in codebook[0..1] to exercise cb==0 => sign==0 invariant
+        cb[0] = 0; cb[1] = 0; cb[2] = 0; cb[3] = 0;
+        cb[4] = 0; cb[5] = 42; cb[6] = 0; cb[7] = 91;
+        for (int idx = 2; idx < 256; ++idx) {
+            for (int j = 0; j < 4; ++j) {
+                cb[idx * 4 + j] = static_cast<uint8_t>((g() % 128u));
+            }
+        }
+
+        const int n_sb = cols >> 8;
+        std::uniform_real_distribution<float> rs_dist(0.0004f, 0.0018f);
+        out_ref_f32.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+        for (int r = 0; r < rows; ++r) {
+            rsc[r] = rs_dist(g);
+            for (int sb = 0; sb < n_sb; ++sb) {
+                qs[static_cast<size_t>(r) * static_cast<size_t>(n_sb) + static_cast<size_t>(sb)] =
+                    static_cast<uint8_t>(16u + (g() % 230u));
+            }
+            for (int v = 0; v < (cols >> 2); ++v) {
+                const uint8_t idx = (v % 19 == 0)
+                                        ? static_cast<uint8_t>(v % 2)
+                                        : static_cast<uint8_t>(g() & 255u);
+                cd[static_cast<size_t>(r) * static_cast<size_t>(cols >> 2) + static_cast<size_t>(v)] = idx;
+            }
+            for (int u = 0; u < (cols >> 3); ++u) {
+                uint8_t sbyte = 0u;
+                for (int b = 0; b < 8; ++b) {
+                    const int k = u * 8 + b;
+                    const uint8_t idx = cd[static_cast<size_t>(r) * static_cast<size_t>(cols >> 2) + static_cast<size_t>(k >> 2)];
+                    const uint8_t mag = cb[static_cast<size_t>(idx) * 4u + static_cast<size_t>(k & 3)];
+                    // Enforce mandatory quantizer invariant: cb == 0 => sign bit == 0
+                    const uint8_t neg = (mag == 0u) ? 0u : static_cast<uint8_t>(g() & 1u);
+                    if (neg) sbyte |= static_cast<uint8_t>(1u << b);
+                    const float d_eff =
+                        static_cast<float>(qs[static_cast<size_t>(r) * static_cast<size_t>(n_sb) + static_cast<size_t>(k >> 8)]) *
+                        rsc[r];
+                    out_ref_f32[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(k)] =
+                        (neg ? -static_cast<float>(mag) : static_cast<float>(mag)) * d_eff;
+                }
+                sg[static_cast<size_t>(r) * static_cast<size_t>(cols >> 3) + static_cast<size_t>(u)] = sbyte;
+            }
+        }
+    };
+
+    auto decode_q8_host = [](const sonic::CudaBuffer& d_xq8, int M, int cols, std::vector<float>& out_f32) {
+        const int nb = cols / 32;
+        std::vector<sonic::kernels::BlockQ8_1> h_q8(static_cast<size_t>(M) * static_cast<size_t>(nb));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_q8.data(), d_xq8.data(), h_q8.size() * sizeof(sonic::kernels::BlockQ8_1), cudaMemcpyDeviceToHost));
+        out_f32.resize(static_cast<size_t>(M) * static_cast<size_t>(cols));
+        for (int m = 0; m < M; ++m) {
+            for (int b = 0; b < nb; ++b) {
+                const auto& blk = h_q8[static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b)];
+                for (int j = 0; j < 32; ++j) {
+                    out_f32[static_cast<size_t>(m) * static_cast<size_t>(cols) + static_cast<size_t>(b * 32 + j)] =
+                        blk.d * static_cast<float>(blk.qs[j]);
+                }
+            }
+        }
+    };
+
+    auto compute_sqnr_db = [](const std::vector<float>& ref, const std::vector<float>& got, size_t n) -> double {
+        double sig = 0.0, err = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double r = static_cast<double>(ref[i]);
+            const double d = static_cast<double>(got[i]) - r;
+            sig += r * r;
+            err += d * d;
+        }
+        return (err <= 1e-24) ? 160.0 : (10.0 * std::log10(std::max(sig, 1e-24) / err));
+    };
+
+    // 1. CPU dequant_sonic_vq4_300_to_f32_cpu (inv_wht64 = false and true)
+    std::vector<uint8_t> h_wa_packed, h_wb_packed;
+    std::vector<float> h_wa_ref, h_wb_ref;
+    make_vq4_300_matrix(1301u, N, K, h_wa_packed, h_wa_ref);
+    make_vq4_300_matrix(1302u, N, K, h_wb_packed, h_wb_ref);
+
+    std::vector<float> h_wa_cpu(static_cast<size_t>(N) * static_cast<size_t>(K));
+    std::vector<float> h_wa_wht(static_cast<size_t>(N) * static_cast<size_t>(K));
+    sonic::kernels::dequant_sonic_vq4_300_to_f32_cpu(h_wa_packed.data(), h_wa_cpu.data(), N, K, false);
+    sonic::kernels::dequant_sonic_vq4_300_to_f32_cpu(h_wa_packed.data(), h_wa_wht.data(), N, K, true);
+    float max_dq_err = 0.0f;
+    for (size_t i = 0; i < h_wa_ref.size(); ++i) {
+        max_dq_err = std::max(max_dq_err, std::fabs(h_wa_cpu[i] - h_wa_ref[i]));
+    }
+    EXPECT_NEAR(max_dq_err, 0.0f, 1e-6f, "Wave-13 dequant_sonic_vq4_300_to_f32_cpu exact match");
+
+    std::vector<float> h_wa_wht_ref = h_wa_ref;
+    sonic::kernels::fwht64_inplace_cpu(h_wa_wht_ref.data(), N, K);
+    float max_wht_err = 0.0f;
+    for (size_t i = 0; i < h_wa_wht_ref.size(); ++i) {
+        max_wht_err = std::max(max_wht_err, std::fabs(h_wa_wht[i] - h_wa_wht_ref[i]));
+    }
+    EXPECT_NEAR(max_wht_err, 0.0f, 1e-5f, "Wave-13 dequant_sonic_vq4_300_to_f32_cpu inv_wht64 match");
+
+    // Prepare GPU inputs & packed weights
+    std::vector<float> h_x(static_cast<size_t>(M_MAX) * static_cast<size_t>(K));
+    for (float& v : h_x) v = x_dist(rng);
+
+    sonic::CudaBuffer d_wa(h_wa_packed.size()), d_wb(h_wb_packed.size());
+    SONIC_CUDA_CHECK(cudaMemcpy(d_wa.data(), h_wa_packed.data(), h_wa_packed.size(), cudaMemcpyHostToDevice));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_wb.data(), h_wb_packed.data(), h_wb_packed.size(), cudaMemcpyHostToDevice));
+
+    sonic::CudaBuffer d_x(h_x.size() * sizeof(float));
+    sonic::CudaBuffer d_xq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(K / 32) * sizeof(sonic::kernels::BlockQ8_1));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+    sonic::kernels::quantize_f32_to_q8_1(d_x.as<float>(), d_xq8.as<sonic::kernels::BlockQ8_1>(), M_MAX, K, nullptr);
+    SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<float> h_xq8_f32;
+    decode_q8_host(d_xq8, M_MAX, K, h_xq8_f32);
+
+    // Precompute exact host FP32 and Q8_1 references for M_MAX rows
+    std::vector<float> h_ya_f32_ref(static_cast<size_t>(M_MAX) * static_cast<size_t>(N));
+    std::vector<float> h_ya_q8_ref(static_cast<size_t>(M_MAX) * static_cast<size_t>(N));
+    std::vector<float> h_yb_q8_ref(static_cast<size_t>(M_MAX) * static_cast<size_t>(N));
+    for (int m = 0; m < M_MAX; ++m) {
+        for (int r = 0; r < N; ++r) {
+            double af = 0.0, aq = 0.0, bq = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double wa = static_cast<double>(h_wa_ref[static_cast<size_t>(r) * K + k]);
+                const double wb = static_cast<double>(h_wb_ref[static_cast<size_t>(r) * K + k]);
+                const double xf = static_cast<double>(h_x[static_cast<size_t>(m) * K + k]);
+                const double xq = static_cast<double>(h_xq8_f32[static_cast<size_t>(m) * K + k]);
+                af += wa * xf;
+                aq += wa * xq;
+                bq += wb * xq;
+            }
+            h_ya_f32_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(af);
+            h_ya_q8_ref[static_cast<size_t>(m) * N + r]  = static_cast<float>(aq);
+            h_yb_q8_ref[static_cast<size_t>(m) * N + r]  = static_cast<float>(bq);
+        }
+    }
+
+    sonic::CudaBuffer d_ya(static_cast<size_t>(M_MAX) * static_cast<size_t>(N) * sizeof(float));
+    sonic::CudaBuffer d_yb(static_cast<size_t>(M_MAX) * static_cast<size_t>(N) * sizeof(float));
+    sonic::CudaBuffer d_yq8(static_cast<size_t>(M_MAX) * static_cast<size_t>(N / 32) * sizeof(sonic::kernels::BlockQ8_1));
+
+    // 2. matmul_sonic_vq4_300_q8_1 & matmul_sonic_vq4_300_dual_q8_1 (M = 1, 8, 16, 64 + M=16 CUDA Graph)
+    for (int tm : {1, 8, 16, 64}) {
+        const size_t n_out = static_cast<size_t>(tm) * static_cast<size_t>(N);
+        d_ya.zero();
+        sonic::kernels::matmul_sonic_vq4_300_q8_1(
+            d_wa.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_ya.as<float>(), tm, N, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_ya(n_out);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_ya.data(), d_ya.data(), n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        EXPECT_TRUE(compute_sqnr_db(h_ya_f32_ref, h_ya, n_out) >= 42.0,
+                    "Wave-13 matmul_sonic_vq4_300_q8_1 >= 42 dB vs FP32 ref");
+        EXPECT_TRUE(compute_sqnr_db(h_ya_q8_ref, h_ya, n_out) >= 100.0,
+                    "Wave-13 matmul_sonic_vq4_300_q8_1 exact Q8_1 parity");
+
+        if (tm == 16) {
+            cudaStream_t gs = nullptr;
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            SONIC_CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            SONIC_CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            sonic::kernels::matmul_sonic_vq4_300_q8_1(
+                d_wa.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(), d_ya.as<float>(), tm, N, K, gs);
+            SONIC_CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            SONIC_CUDA_CHECK(cudaGraphInstantiate(&ge, gr, 0));
+            d_ya.zero();
+            SONIC_CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(gs));
+            std::vector<float> h_ya_g(n_out);
+            SONIC_CUDA_CHECK(cudaMemcpy(h_ya_g.data(), d_ya.data(), n_out * sizeof(float), cudaMemcpyDeviceToHost));
+            EXPECT_TRUE(compute_sqnr_db(h_ya, h_ya_g, n_out) >= 120.0,
+                        "Wave-13 matmul_sonic_vq4_300_q8_1 M=16 CUDA Graph parity");
+            SONIC_CUDA_CHECK(cudaGraphExecDestroy(ge));
+            SONIC_CUDA_CHECK(cudaGraphDestroy(gr));
+            SONIC_CUDA_CHECK(cudaStreamDestroy(gs));
+        }
+
+        d_ya.zero();
+        d_yb.zero();
+        sonic::kernels::matmul_sonic_vq4_300_dual_q8_1(
+            d_wa.data(), d_wb.data(), d_xq8.as<sonic::kernels::BlockQ8_1>(),
+            d_ya.as<float>(), d_yb.as<float>(), tm, N, K, nullptr);
+        SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> h_da(n_out), h_db(n_out);
+        SONIC_CUDA_CHECK(cudaMemcpy(h_da.data(), d_ya.data(), n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        SONIC_CUDA_CHECK(cudaMemcpy(h_db.data(), d_yb.data(), n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        EXPECT_TRUE(compute_sqnr_db(h_ya_q8_ref, h_da, n_out) >= 100.0,
+                    "Wave-13 matmul_sonic_vq4_300_dual_q8_1 A parity");
+        EXPECT_TRUE(compute_sqnr_db(h_yb_q8_ref, h_db, n_out) >= 100.0,
+                    "Wave-13 matmul_sonic_vq4_300_dual_q8_1 B parity");
+    }
+
+    // 3. matmul_sonic_vq4_300_gate_up_swiglu + fused matmul_sonic_q2_gate_up_swiglu hook (M = 1, 8, 16, 64, wht=0/1 + Rank-1 LoRA)
+    std::vector<float> h_lora_a(N);
+    for (float& v : h_lora_a) v = x_dist(rng);
+    const float lora_scale = 0.35f;
+    sonic::CudaBuffer d_lora_a(h_lora_a.size() * sizeof(float));
+    sonic::CudaBuffer d_lora_sc(static_cast<size_t>(M_MAX) * sizeof(float));
+    SONIC_CUDA_CHECK(cudaMemcpy(d_lora_a.data(), h_lora_a.data(), d_lora_a.size(), cudaMemcpyHostToDevice));
+
+    std::vector<float> h_swiglu_ref(static_cast<size_t>(M_MAX) * static_cast<size_t>(N));
+    std::vector<float> h_lora_sc_ref(M_MAX, 0.0f);
+    for (int m = 0; m < M_MAX; ++m) {
+        double dot = 0.0;
+        for (int r = 0; r < N; ++r) {
+            const double g = static_cast<double>(h_ya_q8_ref[static_cast<size_t>(m) * N + r]);
+            const double u = static_cast<double>(h_yb_q8_ref[static_cast<size_t>(m) * N + r]);
+            const double act = (g / (1.0 + std::exp(-g))) * u;
+            h_swiglu_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(act);
+            dot += act * static_cast<double>(h_lora_a[static_cast<size_t>(r)]);
+        }
+        h_lora_sc_ref[static_cast<size_t>(m)] = static_cast<float>(static_cast<double>(lora_scale) * dot);
+    }
+
+    for (bool apply_wht : {false, true}) {
+        std::vector<float> h_swiglu_q8_ref = h_swiglu_ref;
+        if (apply_wht) {
+            sonic::kernels::fwht64_inplace_cpu(h_swiglu_q8_ref.data(), M_MAX, N);
+        }
+        for (int tm : {1, 8, 16, 64}) {
+            const size_t n_out = static_cast<size_t>(tm) * static_cast<size_t>(N);
+            d_ya.zero();
+            d_yq8.zero();
+            d_lora_sc.zero();
+            if (tm == 16 && apply_wht) {
+                // Exercise dispatch through matmul_sonic_q2_gate_up_swiglu(SONIC_VQ4_300, SONIC_VQ4_300)
+                sonic::kernels::matmul_sonic_q2_gate_up_swiglu(
+                    d_wa.data(), sonic::SonicWeightFormat::SONIC_VQ4_300,
+                    d_wb.data(), sonic::SonicWeightFormat::SONIC_VQ4_300,
+                    d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    d_ya.as<float>(), d_yq8.as<sonic::kernels::BlockQ8_1>(),
+                    tm, N, K, apply_wht, nullptr,
+                    d_lora_a.as<float>(), lora_scale, d_lora_sc.as<float>());
+            } else {
+                sonic::kernels::matmul_sonic_vq4_300_gate_up_swiglu(
+                    d_wa.data(), d_wb.data(),
+                    d_xq8.as<sonic::kernels::BlockQ8_1>(),
+                    d_ya.as<float>(), d_yq8.as<sonic::kernels::BlockQ8_1>(),
+                    tm, N, K, apply_wht, nullptr,
+                    d_lora_a.as<float>(), lora_scale, d_lora_sc.as<float>());
+            }
+            SONIC_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> h_act_got(n_out), h_sc_got(static_cast<size_t>(tm)), h_q8_got;
+            SONIC_CUDA_CHECK(cudaMemcpy(h_act_got.data(), d_ya.data(), n_out * sizeof(float), cudaMemcpyDeviceToHost));
+            SONIC_CUDA_CHECK(cudaMemcpy(h_sc_got.data(), d_lora_sc.data(), static_cast<size_t>(tm) * sizeof(float), cudaMemcpyDeviceToHost));
+            decode_q8_host(d_yq8, tm, N, h_q8_got);
+
+            EXPECT_TRUE(compute_sqnr_db(h_swiglu_ref, h_act_got, n_out) >= 100.0,
+                        "Wave-13 matmul_sonic_vq4_300_gate_up_swiglu unrotated Y_f32 parity");
+            EXPECT_TRUE(compute_sqnr_db(h_swiglu_q8_ref, h_q8_got, n_out) >= 42.0,
+                        "Wave-13 matmul_sonic_vq4_300_gate_up_swiglu BlockQ8_1 parity");
+            EXPECT_TRUE(compute_sqnr_db(h_lora_sc_ref, h_sc_got, static_cast<size_t>(tm)) >= 95.0,
+                        "Wave-13 matmul_sonic_vq4_300_gate_up_swiglu Rank-1 LoRA scalar parity");
+        }
+    }
+
+    // 4. SNIM ("Imatrix") binary file round-trip + fail-fast corruption/negative rejection
+    {
+        const std::filesystem::path tmp_snim = std::filesystem::temp_directory_path() / "sonic_test_wave13_imat.snim";
+        struct TempFileGuard {
+            std::filesystem::path p;
+            ~TempFileGuard() {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        } guard{tmp_snim};
+
+        sonic::SonicImatrixData src{};
+        src.n_layers = 4;
+        src.n_embd   = 64;
+        src.n_ff     = 128;
+        src.attn_in_h2.resize(static_cast<size_t>(src.n_layers) * static_cast<size_t>(src.n_embd));
+        src.ffn_in_h2.resize(static_cast<size_t>(src.n_layers) * static_cast<size_t>(src.n_embd));
+        src.ffn_mid_h2.resize(static_cast<size_t>(src.n_layers) * static_cast<size_t>(src.n_ff));
+        for (size_t i = 0; i < src.attn_in_h2.size(); ++i) src.attn_in_h2[i] = 0.05f + 0.01f * static_cast<float>(i % 17);
+        for (size_t i = 0; i < src.ffn_in_h2.size(); ++i)  src.ffn_in_h2[i]  = (i % 32 == 0) ? 450.0f : (0.1f + 0.02f * static_cast<float>(i % 11));
+        for (size_t i = 0; i < src.ffn_mid_h2.size(); ++i) src.ffn_mid_h2[i] = (i % 64 == 3) ? 6700.0f : (0.02f + 0.005f * static_cast<float>(i % 23));
+
+        EXPECT_TRUE(sonic::save_imatrix_file(tmp_snim.string(), src).ok, "Wave-13 save_imatrix_file succeeded");
+        sonic::SonicImatrixData loaded{};
+        EXPECT_TRUE(sonic::load_imatrix_file(tmp_snim.string(), loaded).ok, "Wave-13 load_imatrix_file succeeded");
+        EXPECT_TRUE(loaded.n_layers == src.n_layers && loaded.n_embd == src.n_embd && loaded.n_ff == src.n_ff,
+                    "Wave-13 SNIM dimensions match");
+        EXPECT_TRUE(loaded.attn_in_h2 == src.attn_in_h2 &&
+                    loaded.ffn_in_h2  == src.ffn_in_h2 &&
+                    loaded.ffn_mid_h2 == src.ffn_mid_h2,
+                    "Wave-13 SNIM payload bit-exact round-trip");
+
+        // Negative value rejected on save
+        sonic::SonicImatrixData bad_neg = src;
+        bad_neg.ffn_mid_h2[5] = -0.01f;
+        EXPECT_TRUE(!sonic::save_imatrix_file(tmp_snim.string(), bad_neg).ok,
+                    "Wave-13 save_imatrix_file rejects negative h2 entry");
+
+        // Bad magic rejected on load
+        {
+            std::ofstream ofs(tmp_snim, std::ios::binary | std::ios::trunc);
+            const uint32_t bad_hdr[5] = {0xDEADBEEFu, 1u, 4u, 64u, 128u};
+            ofs.write(reinterpret_cast<const char*>(bad_hdr), sizeof(bad_hdr));
+        }
+        sonic::SonicImatrixData bad_loaded{};
+        EXPECT_TRUE(!sonic::load_imatrix_file(tmp_snim.string(), bad_loaded).ok,
+                    "Wave-13 load_imatrix_file rejects bad magic");
     }
 }
 
@@ -3001,6 +6108,33 @@ int main() try {
         EXPECT_TRUE(sonic::kernels::verify_stochastic_spec_gpu(d_logits.as<float>(), K_SPEC, V, drafts, sp, empty_recent, s1, a1, b1, nullptr), "Det run 1");
         EXPECT_TRUE(sonic::kernels::verify_stochastic_spec_gpu(d_logits.as<float>(), K_SPEC, V, drafts, sp, empty_recent, s2, a2, b2, nullptr), "Det run 2");
         EXPECT_TRUE(a1 == a2 && b1 == b2, "Leviathan stochastic verifier is 100% seed-deterministic");
+    }
+
+    {
+        const auto muse_t0 = std::chrono::steady_clock::now();
+        test_muse_ggml_iq_ext_quants();
+        test_muse_wht64_and_hypernova_quants();
+        test_muse_q4_g32_tc_hot_lm_lora_and_chat();
+        const auto w78_t0 = std::chrono::steady_clock::now();
+        test_muse_eagle_v3_fused_e2e();
+        test_muse_wave7_dual_and_wave8_griffin();
+        const double w78_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - w78_t0).count();
+        const auto w910_t0 = std::chrono::steady_clock::now();
+        test_muse_wave9_and_wave10_hyper_eagle_and_fused_lora();
+        const double w910_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - w910_t0).count();
+        const auto w13_t0 = std::chrono::steady_clock::now();
+        test_muse_wave13_vq4_300_and_snim();
+        const double w13_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - w13_t0).count();
+        const double muse_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - muse_t0).count();
+        std::printf("  Muse-Glimmer Wave-7/8: %.1f ms (< 2000 ms) | Wave-9/10: %.1f ms (< 150 ms) | Wave-13: %.1f ms | Total Muse suite: %.1f ms\n",
+                    w78_ms, w910_ms, w13_ms, muse_ms);
+        EXPECT_TRUE(w78_ms < 2000.0, "Muse-Glimmer Wave-7/8 EAGLE+Dual+GRIFFIN GPU test runtime < 2.0s");
+        EXPECT_TRUE(w910_ms < 150.0, "Muse-Glimmer Wave-9/10 TopK+EAGLE-i8+PromptBoost+FusedLoRA+CATS runtime < 150 ms");
+        EXPECT_TRUE(muse_ms < 5000.0, "Muse-Glimmer & Hypernova total GPU test suite runtime < 5.0s");
     }
 
     if (g_failures == 0) {

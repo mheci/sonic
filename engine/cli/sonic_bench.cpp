@@ -46,11 +46,18 @@ sonic::KVCacheDType parse_kv_dtype(const std::string& s) {
 
 int main(int argc, char** argv) {
     std::string model_path;
+    std::string lora_path;
+    float lora_scale = 1.0f;
+    std::string eagle_path;
     std::string mmproj_path;
     std::string mtp_path;
     std::string image_path;
     std::string audio_path;
     std::string json_out;
+    std::string custom_prompt;
+    bool mmproj_explicit = false;
+    bool mtp_explicit = false;
+    bool spec_self = false;
     sonic::KVCacheDType kv_dtype = sonic::KVCacheDType::F16;
     sonic::MemoryTierMode tier_mode = sonic::MemoryTierMode::GPU_RAM;
     int max_ctx = 4352;
@@ -60,14 +67,35 @@ int main(int argc, char** argv) {
     bool lm_head_q4 = false;
     bool bench_128k = false;
     int gen_tokens_128k = 64;
+    int custom_gen_tokens = 0;
     std::vector<int> depths_128k = {0, 16384, 32768, 65536, 120000};
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--model" || a == "-m") model_path = next();
-        else if (a == "--mmproj") mmproj_path = next();
-        else if (a == "--mtp") mtp_path = next();
+        else if (a == "--lora") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                lora_path = argv[++i];
+            } else {
+                lora_path = "AUTO";
+            }
+        }
+        else if (a == "--no-lora") lora_path = "NONE";
+        else if (a == "--lora-scale") lora_scale = std::stof(next());
+        else if (a == "--eagle") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                eagle_path = argv[++i];
+            } else {
+                eagle_path = "AUTO";
+            }
+        }
+        else if (a == "--no-eagle") eagle_path = "NONE";
+        else if (a == "--spec-self") spec_self = true;
+        else if (a == "--prompt" || a == "-p") custom_prompt = next();
+        else if (a == "--max-tokens" || a == "-n") custom_gen_tokens = std::stoi(next());
+        else if (a == "--mmproj") { mmproj_path = next(); mmproj_explicit = true; }
+        else if (a == "--mtp") { mtp_path = next(); mtp_explicit = true; }
         else if (a == "--image") image_path = next();
         else if (a == "--audio") audio_path = next();
         else if (a == "--json-out") json_out = next();
@@ -101,8 +129,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: sonic-bench --model <gguf|sonic> [--mmproj <gguf>] [--mtp <gguf>] "
-                        "[--image <path>] [--audio <path>] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
+            std::printf("Usage: sonic-bench --model <gguf|sonic> [--lora <path|auto>] [--lora-scale <float>] "
+                        "[--eagle <path|auto|none>] [--spec-self] [--prompt <text>] [--max-tokens <n>] "
+                        "[--mmproj <gguf>] [--mtp <gguf>] [--image <path>] [--audio <path>] "
+                        "[--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
                         "[--kv-dtype f16|fp8|q8|q4|k8v4] [--ctx 4352] [--quick] [--no-tiers] [--profile] "
                         "[--bench-128k] [--depths 0,16384,32768,65536,120000] [--gen-tokens 64] [--no-thinking] "
                         "[--json-out <file>] [--json [file|-]]\n");
@@ -115,7 +145,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Auto-discover companion mmproj / mtp in model directory if omitted
+    // Companion mmproj / mtp auto-discovery: SonicEngine::load safely gates mtp="AUTO" to Gemma 4;
+    // keep candidate sibling mmproj_path separately and only invoke Gemma4Multimodal if arch == GEMMA4!
+    std::string discovered_mmproj_path;
     {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -124,15 +156,16 @@ int main(int argc, char** argv) {
             for (const auto& e : fs::directory_iterator(dir, ec)) {
                 if (!e.is_regular_file() || e.path().extension() != ".gguf") continue;
                 const std::string fn = e.path().filename().string();
-                if (mmproj_path.empty() && fn.find("mmproj") != std::string::npos) {
-                    mmproj_path = e.path().string();
+                if (mmproj_path.empty() && discovered_mmproj_path.empty() && fn.find("mmproj") != std::string::npos) {
+                    discovered_mmproj_path = e.path().string();
                 }
                 if (mtp_path.empty() && fn.find("mtp") != std::string::npos) {
-                    mtp_path = e.path().string();
+                    mtp_path = "AUTO";
                 }
             }
         }
     }
+    sonic::ModelArch loaded_arch = sonic::ModelArch::UNKNOWN;
 
     sonic::json::Value report = sonic::json::Value::object();
     const auto gpu = sonic::query_gpu_memory_info(0);
@@ -586,7 +619,10 @@ int main(int argc, char** argv) {
         sonic::SonicEngine engine;
         sonic::LoadOptions opts;
         opts.model_path = model_path;
-        opts.mtp_path = mtp_path;
+        opts.lora_path = lora_path;
+        opts.lora_scale = lora_scale;
+        opts.eagle_path = eagle_path;
+        opts.mtp_path = mtp_explicit ? mtp_path : (mtp_path.empty() ? "" : "AUTO");
         opts.auto_discover_companions = false;
         opts.tier_mode = tier_mode;
         opts.kv_dtype = kv_dtype;
@@ -856,7 +892,10 @@ int main(int argc, char** argv) {
         sonic::SonicEngine engine;
         sonic::LoadOptions opts;
         opts.model_path = model_path;
-        opts.mtp_path = mtp_path;
+        opts.lora_path = lora_path;
+        opts.lora_scale = lora_scale;
+        opts.eagle_path = eagle_path;
+        opts.mtp_path = mtp_explicit ? mtp_path : (mtp_path.empty() ? "" : "AUTO");
         opts.auto_discover_companions = false;
         opts.tier_mode = tier_mode;
         opts.kv_dtype = kv_dtype;
@@ -870,9 +909,32 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Failed to load model: %s\n", st.message.c_str());
             return 1;
         }
+        loaded_arch = engine.model_config().arch;
         const double cold_load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
         report["load_ms"] = cold_load_ms;
-        std::printf("Model Cold Load Time: %.1f ms\n", cold_load_ms);
+        report["arch"] = engine.model_config().arch_name;
+        report["model_name"] = engine.model_config().model_name;
+        const auto& resolved_opts = engine.load_options();
+        report["lora_path"] = resolved_opts.lora_path;
+        report["lora_scale"] = resolved_opts.lora_scale;
+        report["eagle_path"] = resolved_opts.eagle_path;
+        report["eagle_loaded"] = engine.muse_eagle().is_loaded();
+        std::printf("Model: %s (arch=%s, layers=%d, vocab=%d) | Cold Load: %.1f ms",
+                    engine.model_config().model_name.c_str(),
+                    engine.model_config().arch_name.c_str(),
+                    engine.model_config().n_layers,
+                    engine.model_config().n_vocab,
+                    cold_load_ms);
+        if (!resolved_opts.lora_path.empty()) {
+            std::printf(" | LoRA: %s (scale=%.2f)",
+                        std::filesystem::path(resolved_opts.lora_path).filename().string().c_str(),
+                        static_cast<double>(resolved_opts.lora_scale));
+        }
+        if (engine.muse_eagle().is_loaded() && !resolved_opts.eagle_path.empty()) {
+            std::printf(" | EAGLE: %s",
+                        std::filesystem::path(resolved_opts.eagle_path).filename().string().c_str());
+        }
+        std::printf("\n");
 
         const double nvme_gbps = engine.memory_manager().benchmark_nvme_bandwidth(0, 128ULL * 1024 * 1024);
         report["nvme_direct_4k_gbps"] = nvme_gbps;
@@ -1124,6 +1186,180 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Muse-Glimmer & Self-Speculative / Custom Prompt Generation Benchmark
+        if (loaded_arch == sonic::ModelArch::MUSE_GLIMMER || spec_self || !custom_prompt.empty()) {
+            const int eval_tokens = (custom_gen_tokens > 0) ? custom_gen_tokens : tg_n;
+            const std::string eval_prompt = !custom_prompt.empty()
+                ? custom_prompt
+                : "Write a concise C++20 struct RingBuffer with push, pop, clear, and size methods "
+                  "backed by a fixed-capacity std::vector<uint8_t>, and state the time complexity of each method.";
+
+            const auto tel_pre = engine.telemetry();
+            const double w_vram_mib = engine.memory_manager().vram_allocated_bytes() / (1024.0 * 1024.0);
+            const double kv_vram_mib = engine.kv_cache().vram_bytes() / (1024.0 * 1024.0);
+            const double tot_vram_mib = tel_pre.vram_used_bytes / (1024.0 * 1024.0);
+            const double cap_vram_mib = tel_pre.vram_total_bytes / (1024.0 * 1024.0);
+            const double ram_mib = tel_pre.ram_cache_bytes / (1024.0 * 1024.0);
+
+            std::printf("\n--- %s Benchmark (M=1 vs Self/Hybrid Speculation) ---\n",
+                        (loaded_arch == sonic::ModelArch::MUSE_GLIMMER) ? "Muse-Glimmer" : "Prompt & Self-Speculation");
+            std::printf("VRAM Footprint : Weights=%.1f MiB | KV=%.1f MiB | Total=%.0f/%.0f MiB | PinnedRAM=%.0f MiB\n",
+                        w_vram_mib, kv_vram_mib, tot_vram_mib, cap_vram_mib, ram_mib);
+            if (!resolved_opts.lora_path.empty()) {
+                std::printf("LoRA Adapter   : %s (scale=%.2f)\n",
+                            std::filesystem::path(resolved_opts.lora_path).filename().string().c_str(),
+                            static_cast<double>(resolved_opts.lora_scale));
+            } else {
+                std::printf("LoRA Adapter   : none\n");
+            }
+            if (engine.muse_eagle().is_loaded() && !resolved_opts.eagle_path.empty()) {
+                std::printf("EAGLE Drafter  : %s (L2-resident 16-node EAGLE-2)\n",
+                            std::filesystem::path(resolved_opts.eagle_path).filename().string().c_str());
+            } else {
+                std::printf("EAGLE Drafter  : none (self-spec + suffix/lookahead fallback)\n");
+            }
+
+            // 1. Warmup M=1 and Speculative CUDA Graphs cleanly before timing
+            {
+                sonic::GenerateRequest w;
+                w.messages = {{"user", "Hi"}};
+                w.max_tokens = 4;
+                w.sampling.temperature = 0.0f;
+                w.enable_thinking = false;
+                w.use_mtp = false;
+                w.use_spec_hybrid = false;
+                w.reset_kv = true;
+                sonic::GenerateResult wr;
+                (void)engine.generate(w, wr);
+
+                w.use_mtp = true;
+                w.use_spec_tree = true;
+                w.use_spec_hybrid = true;
+                w.max_tokens = 8;
+                (void)engine.generate(w, wr);
+                engine.kv_cache().clear();
+            }
+
+            // 2. Timed M=1 Baseline Generation
+            sonic::GenerateRequest req_m1;
+            req_m1.messages = {{"user", eval_prompt}};
+            req_m1.max_tokens = eval_tokens;
+            req_m1.sampling.temperature = 0.0f;
+            req_m1.enable_thinking = false;
+            req_m1.use_mtp = false;
+            req_m1.use_spec_tree = false;
+            req_m1.use_spec_hybrid = false;
+            req_m1.reset_kv = true;
+            req_m1.reuse_prefix_kv = false;
+
+            sonic::GenerateResult res_m1;
+            sonic::Status st_m1 = engine.generate(req_m1, res_m1);
+            if (!st_m1) {
+                std::fprintf(stderr, "M=1 generation failed: %s\n", st_m1.message.c_str());
+                return 2;
+            }
+
+            // 3. Timed Speculative Generation (Self-Spec + Hybrid Suffix-Trie)
+            sonic::GenerateRequest req_spec = req_m1;
+            req_spec.use_mtp = true;
+            req_spec.use_spec_tree = true;
+            req_spec.use_spec_hybrid = true;
+            req_spec.mtp_draft_tokens = 4;
+
+            sonic::GenerateResult res_spec;
+            sonic::Status st_sp = engine.generate(req_spec, res_spec);
+            if (!st_sp) {
+                std::fprintf(stderr, "Speculative generation failed: %s\n", st_sp.message.c_str());
+                return 2;
+            }
+
+            const double wall_speedup = (res_m1.decode_tok_per_sec > 0.0)
+                ? (res_spec.decode_tok_per_sec / res_m1.decode_tok_per_sec)
+                : 1.0;
+            const bool exact_match = (res_spec.generated_tokens == res_m1.generated_tokens);
+
+            std::string preview = res_m1.text;
+            for (char& ch : preview) {
+                if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+            }
+            if (preview.size() > 180) {
+                preview = preview.substr(0, 180) + "...";
+            }
+
+            std::printf("Prompt         : %d tok | Prefill=%.1f tok/s (%.1f ms)\n",
+                        res_m1.prompt_tokens, res_m1.prefill_tok_per_sec, res_m1.prefill_ms);
+            std::printf("M=1 Baseline   : %6.2f tok/s (%d tok in %.1f ms)\n",
+                        res_m1.decode_tok_per_sec, res_m1.completion_tokens, res_m1.decode_ms);
+            std::printf("Spec (Self+Hyb): %6.2f tok/s (%6.2fx vs M=1) | accept=%5.1f%% | tau=%.2f tok/step | exact=%s\n",
+                        res_spec.decode_tok_per_sec, wall_speedup,
+                        res_spec.mtp_acceptance_rate * 100.0, res_spec.mtp_speedup,
+                        exact_match ? "YES" : "NO");
+            std::printf("Output Preview : \"%s\"\n", preview.c_str());
+
+            report["weights_vram_mib"] = w_vram_mib;
+            report["m1_decode_tok_per_s"] = res_m1.decode_tok_per_sec;
+            report["spec_decode_tok_per_s"] = res_spec.decode_tok_per_sec;
+            report["spec_speedup_vs_m1"] = wall_speedup;
+            report["spec_acceptance_rate"] = res_spec.mtp_acceptance_rate;
+            report["spec_tau"] = res_spec.mtp_speedup;
+            report["spec_exact_match"] = exact_match;
+            report["output_preview"] = preview;
+
+            // Synthetic benchmark_tokens speculative check
+            double syn_pp = 0.0, syn_spec_tg = 0.0, syn_spec_acc = 0.0;
+            if (engine.benchmark_tokens(128, tg_n, true, 4, syn_pp, syn_spec_tg, syn_spec_acc)) {
+                std::printf("Synthetic Spec : %6.2f tok/s (tg%d @ pp128) | accept=%5.1f%% | tau=%.2f tok/step\n",
+                            syn_spec_tg, tg_n, syn_spec_acc * 100.0, engine.telemetry().mtp_speedup);
+                report["synthetic_spec_tg_tok_per_s"] = syn_spec_tg;
+                report["synthetic_spec_acceptance_rate"] = syn_spec_acc;
+            }
+
+            // Agentic Code-Edit Hybrid Workload (when running full suite without custom prompt)
+            if (!quick && custom_prompt.empty() && loaded_arch == sonic::ModelArch::MUSE_GLIMMER) {
+                sonic::GenerateRequest req_ed_m1;
+                req_ed_m1.messages = {{"user",
+                    "Refactor the following C++20 struct so `resize` returns `bool` instead of `void` "
+                    "and checks `new_cap <= max_cap`, keeping all other comments, names, and methods verbatim:\n"
+                    "```cpp\n"
+                    "struct RingBuffer {\n"
+                    "    std::vector<uint8_t> data;\n"
+                    "    size_t head = 0;\n"
+                    "    size_t tail = 0;\n"
+                    "    size_t max_cap = 65536;\n"
+                    "    // Reset read and write cursors without freeing memory\n"
+                    "    void clear() { head = 0; tail = 0; }\n"
+                    "    // Resize backing storage to new_cap bytes\n"
+                    "    void resize(size_t new_cap) { data.resize(new_cap); clear(); }\n"
+                    "    // Return current byte capacity\n"
+                    "    size_t capacity() const { return data.size(); }\n"
+                    "};\n"
+                    "```"}};
+                req_ed_m1.max_tokens = 160;
+                req_ed_m1.sampling.temperature = 0.0f;
+                req_ed_m1.enable_thinking = false;
+                req_ed_m1.reset_kv = true;
+                sonic::GenerateResult res_ed_m1;
+                if (engine.generate(req_ed_m1, res_ed_m1)) {
+                    sonic::GenerateRequest req_ed_sp = req_ed_m1;
+                    req_ed_sp.use_mtp = true;
+                    req_ed_sp.use_spec_tree = true;
+                    req_ed_sp.use_spec_hybrid = true;
+                    sonic::GenerateResult res_ed_sp;
+                    if (engine.generate(req_ed_sp, res_ed_sp)) {
+                        const double ed_sp = (res_ed_m1.decode_tok_per_sec > 0.0)
+                            ? (res_ed_sp.decode_tok_per_sec / res_ed_m1.decode_tok_per_sec)
+                            : 1.0;
+                        std::printf("Code-Edit Spec : %6.2f tok/s (%6.2fx vs M=1 %.2f tok/s) | accept=%5.1f%% | tau=%.2f tok/step | exact=%s\n",
+                                    res_ed_sp.decode_tok_per_sec, ed_sp, res_ed_m1.decode_tok_per_sec,
+                                    res_ed_sp.mtp_acceptance_rate * 100.0, res_ed_sp.mtp_speedup,
+                                    (res_ed_sp.generated_tokens == res_ed_m1.generated_tokens) ? "YES" : "NO");
+                        report["code_edit_m1_tok_per_s"] = res_ed_m1.decode_tok_per_sec;
+                        report["code_edit_spec_tok_per_s"] = res_ed_sp.decode_tok_per_sec;
+                    }
+                }
+            }
+        }
+
         // Continuous Batched Multi-Agent Decode Throughput (B = 1, 4, 8, 16, 32, 64, 128 independent KV sequences!)
         if (!quick) {
             std::printf("--- Continuous Batched Multi-Agent Decode (B = 1, 4, 8, 16, 32, 64, 128) ---\n");
@@ -1144,8 +1380,12 @@ int main(int argc, char** argv) {
         report["kv_vram_mib"] = engine.kv_cache().vram_bytes() / (1024.0 * 1024.0);
     }
 
-    // 2. Vision & Audio Multimodal Encoder Benchmarks (clean GPU cache for mmproj!)
-    if (!mmproj_path.empty() && std::filesystem::exists(mmproj_path)) {
+    // 2. Vision & Audio Multimodal Encoder Benchmarks (Gemma 4 mmproj only!)
+    if (!mmproj_explicit && loaded_arch == sonic::ModelArch::GEMMA4 && mmproj_path.empty()) {
+        mmproj_path = discovered_mmproj_path;
+    }
+    if ((mmproj_explicit || loaded_arch == sonic::ModelArch::GEMMA4) &&
+        !mmproj_path.empty() && std::filesystem::exists(mmproj_path)) {
         sonic::Gemma4Multimodal mm;
         if (mm.load(mmproj_path)) {
             sonic::CudaStream mm_stream;
@@ -1225,6 +1465,9 @@ int main(int argc, char** argv) {
             sonic::SonicEngine eng;
             sonic::LoadOptions o;
             o.model_path = model_path;
+            o.lora_path = lora_path;
+            o.lora_scale = lora_scale;
+            o.eagle_path = eagle_path;
             o.tier_mode = m;
             o.kv_dtype = kv_dtype;
             o.max_context = 2048;

@@ -118,6 +118,11 @@ public:
     // Register a backing model file for direct NVMe streaming; returns file_id.
     Status register_file(const std::string& path, uint32_t& out_file_id);
 
+    // Pre-reserve a contiguous VRAM arena (256-byte aligned sub-allocations) before registering
+    // immutable model weights. Eliminates ~1 GiB of Windows WDDM CUDA sub-allocator slab
+    // fragmentation across hundreds of mixed-size tensor cudaMalloc calls!
+    Status reserve_vram_arena(size_t total_bytes);
+
     // Register and place a tensor according to the active tier policy.
     // `prefer_sparse_offload`: set true for huge lookup tables like Gemma 4's 2.3 GB PLE table.
     Status register_tensor(const TensorMeta& meta,
@@ -172,6 +177,9 @@ private:
 
     CudaStream dma_stream_;
     CudaEvent  dma_done_[STAGING_SLOTS];
+    CudaEvent  compute_done_[STAGING_SLOTS];
+    cudaStream_t slot_compute_stream_[STAGING_SLOTS] = {nullptr, nullptr};
+    bool       slot_compute_used_[STAGING_SLOTS] = {false, false};
     CudaEvent  upload_done_[STAGING_SLOTS];
     bool       upload_pending_[STAGING_SLOTS] = {false, false};
     size_t     upload_cursor_[STAGING_SLOTS] = {0, 0};
@@ -201,6 +209,10 @@ private:
     std::vector<std::unique_ptr<ManagedTensor>> tensors_;
     std::unordered_map<std::string, ManagedTensor*> tensor_map_;
     std::vector<CudaBuffer> vram_blocks_;
+    std::vector<CudaBuffer> vram_arenas_;
+    bool   vram_arena_active_ = false;
+    size_t vram_arena_idx_    = 0;
+    size_t vram_arena_off_    = 0;
     std::vector<PinnedBuffer> ram_blocks_;
 
     // L2 RAM LRU for GPU_RAM_NVME dynamic streaming

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::openai::CompletionTimings;
+
 /// Anthropic message roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,11 +130,16 @@ pub struct MessagesResponse {
     #[serde(rename = "type")]
     pub response_type: String,
     pub role: AnthropicRole,
+    #[serde(default)]
     pub content: Vec<AnthropicContentBlock>,
+    #[serde(default)]
     pub model: String,
     pub stop_reason: Option<StopReason>,
     pub stop_sequence: Option<String>,
+    #[serde(default)]
     pub usage: AnthropicUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CompletionTimings>,
 }
 
 /// Delta payload inside `AnthropicStreamEvent::ContentBlockDelta`.
@@ -172,6 +179,8 @@ pub enum AnthropicStreamEvent {
     MessageDelta {
         delta: MessageDeltaPayload,
         usage: AnthropicUsage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timings: Option<CompletionTimings>,
     },
     MessageStop,
     Ping,

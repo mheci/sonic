@@ -407,6 +407,7 @@ fn scene_long_model_home(app: &mut SonicLinuxApp) {
             size_bytes: 4_920_000_000,
             vision_path: Some("D:/models/mmproj-bf16.gguf".to_owned()),
             mtp_path: Some("D:/models/mtp-bf16.gguf".to_owned()),
+            eagle_path: None,
             lora_paths: Vec::new(),
         });
     app.available_models =
@@ -431,6 +432,7 @@ fn scene_engine_loading(app: &mut SonicLinuxApp) {
             size_bytes: 4_920_000_000,
             vision_path: Some("D:/models/mmproj-bf16.gguf".to_owned()),
             mtp_path: Some("D:/models/mtp-bf16.gguf".to_owned()),
+            eagle_path: None,
             lora_paths: Vec::new(),
         });
     app.available_models =
@@ -1298,6 +1300,7 @@ mod tests {
                 size_bytes: 4_920_000_000,
                 vision_path: Some("/tmp/mmproj.gguf".to_owned()),
                 mtp_path: Some("/tmp/mtp.gguf".to_owned()),
+                eagle_path: None,
                 lora_paths: Vec::new(),
             });
         app.available_models =
@@ -1384,6 +1387,7 @@ mod tests {
                 size_bytes: 4_800_000_000,
                 vision_path: None,
                 mtp_path: None,
+                eagle_path: None,
                 lora_paths: Vec::new(),
             });
         live.available_models = vec!["gemma-4-E4B-it-Q4_K_M".to_owned()];
@@ -1815,9 +1819,15 @@ mod tests {
         let model_f = tmp.join("model.gguf");
         let mtp_f = tmp.join("mtp.gguf");
         let mm_f = tmp.join("mmproj.gguf");
+        let muse_f = tmp.join("muse-glimmer-1.5-30b.sonic");
+        let lora_f = tmp.join("muse-lora-bf16.gguf");
+        let eagle_f = tmp.join("muse-eagle3.bin");
         std::fs::write(&model_f, b"gguf").expect("write model");
         std::fs::write(&mtp_f, b"mtp").expect("write mtp");
         std::fs::write(&mm_f, b"mm").expect("write mmproj");
+        std::fs::write(&muse_f, b"sncm").expect("write muse");
+        std::fs::write(&lora_f, b"lora").expect("write lora");
+        std::fs::write(&eagle_f, b"eagle").expect("write eagle");
 
         // 1. Default high-speed 128K text mode: --no-thinking, --no-mmproj, --mtp <path>
         let spec = crate::daemon_client::LoadEngineModelSpec {
@@ -1825,6 +1835,9 @@ mod tests {
             model_path: model_f.display().to_string(),
             vision_path: Some(mm_f.display().to_string()),
             mtp_path: Some(mtp_f.display().to_string()),
+            eagle_path: None,
+            lora_path: None,
+            lora_scale: None,
             load_vision_projector: false,
             speculative_mtp_tree: true,
             enable_thinking: false,
@@ -1851,7 +1864,7 @@ mod tests {
             speculative_mtp_tree: false,
             enable_thinking: true,
             lm_head_q4: true,
-            ..spec
+            ..spec.clone()
         };
         let args2 = crate::daemon_client::build_sonic_server_args(&spec2);
         assert!(args2.contains(&"--thinking".to_owned()));
@@ -1859,7 +1872,53 @@ mod tests {
         assert!(!args2.contains(&"--no-mmproj".to_owned()));
         assert!(args2.contains(&"--no-spec".to_owned()));
         assert!(args2.contains(&"--no-mtp".to_owned()));
+        assert!(args2.contains(&"--no-eagle".to_owned()));
         assert!(args2.contains(&"--lm-head-q4".to_owned()));
+
+        // 2b. Wave-11 Muse-Glimmer .sonic + LoRA + EAGLE-3 + Vision
+        let spec_muse = crate::daemon_client::LoadEngineModelSpec {
+            model_name: "muse-glimmer-1.5-30b".to_owned(),
+            model_path: muse_f.display().to_string(),
+            vision_path: Some(mm_f.display().to_string()),
+            mtp_path: None,
+            eagle_path: Some(eagle_f.display().to_string()),
+            lora_path: Some(lora_f.display().to_string()),
+            lora_scale: Some(0.85),
+            load_vision_projector: true,
+            speculative_mtp_tree: true,
+            enable_thinking: false,
+            lm_head_q4: false,
+            kv_dtype_arg: "q4".to_owned(),
+            tier_arg: "gpu_only".to_owned(),
+            ctx_tokens: 32_768,
+            workspace_root: tmp.clone(),
+            pending_chat: None,
+        };
+        let args_muse = crate::daemon_client::build_sonic_server_args(&spec_muse);
+        assert!(args_muse.contains(&"--mmproj".to_owned()));
+        assert!(args_muse.contains(&"--lora".to_owned()));
+        assert!(args_muse.contains(&lora_f.display().to_string()));
+        assert!(args_muse.contains(&"--lora-scale".to_owned()));
+        assert!(args_muse.contains(&"0.850".to_owned()));
+        assert!(args_muse.contains(&"--eagle".to_owned()));
+        assert!(args_muse.contains(&eagle_f.display().to_string()));
+        assert!(!args_muse.contains(&"--no-spec".to_owned()));
+
+        let muse_entry = crate::config::ConfiguredLocalModel {
+            name: "muse-glimmer-1.5-30b".to_owned(),
+            path: muse_f.display().to_string(),
+            format: "sonic".to_owned(),
+            quant: Some("MUSE-Q2".to_owned()),
+            size_bytes: 4_800_000_000,
+            vision_path: Some(mm_f.display().to_string()),
+            mtp_path: None,
+            eagle_path: Some(eagle_f.display().to_string()),
+            lora_paths: vec![lora_f.display().to_string()],
+        };
+        assert_eq!(
+            muse_entry.module_summary(),
+            vec!["Vision", "EAGLE-3", "LoRA"]
+        );
 
         // 3. Cycle max output tokens in app state
         let mut app = SonicLinuxApp::new_headless(detect_workspace_root());
@@ -2219,6 +2278,7 @@ mod tests {
                 size_bytes: 10,
                 vision_path: None,
                 mtp_path: None,
+                eagle_path: None,
                 lora_paths: Vec::new(),
             },
             crate::config::ConfiguredLocalModel {
@@ -2229,6 +2289,7 @@ mod tests {
                 size_bytes: 10,
                 vision_path: None,
                 mtp_path: None,
+                eagle_path: None,
                 lora_paths: Vec::new(),
             },
         ];

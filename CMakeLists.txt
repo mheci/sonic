@@ -64,6 +64,11 @@ if(SONIC_ENGINE_SOURCES)
         target_link_libraries(sonic-convert PRIVATE sonic_core)
     endif()
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/cli/sonic_eagle_train.cpp")
+        add_executable(sonic-eagle-train engine/cli/sonic_eagle_train.cpp)
+        target_link_libraries(sonic-eagle-train PRIVATE sonic_core)
+    endif()
+
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/test_engine.cu")
         enable_testing()
         add_executable(sonic_tests engine/tests/test_engine.cu)

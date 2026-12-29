@@ -1,5 +1,6 @@
 #include "sonic/kernels.h"
 #include "sonic/cuda_utils.h"
+#include "sonic/ggml_iq_dequant.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1490,6 +1491,24 @@ void launch_dequant(const void* src, DType dtype, OutT* dst, int N, int K, float
     const int64_t nelem = static_cast<int64_t>(N) * K;
     if (nelem <= 0) return;
 
+    if (is_ggml_iq_or_ext_quant(dtype)) {
+        if constexpr (std::is_same_v<OutT, float>) {
+            dequantize_ggml_iq_to_f32_gpu(src, dtype, dst, N, K, stream);
+            if (scale != 1.0f) {
+                kernel_cast_linear<float, float><<<static_cast<int>((nelem + 255) / 256), 256, 0, stream>>>(
+                    dst, dst, nelem, scale);
+            }
+            return;
+        } else if constexpr (std::is_same_v<OutT, __half>) {
+            dequantize_ggml_iq_to_f16_gpu(src, dtype, dst, N, K, stream);
+            if (scale != 1.0f) {
+                kernel_cast_linear<__half, __half><<<static_cast<int>((nelem + 255) / 256), 256, 0, stream>>>(
+                    dst, dst, nelem, scale);
+            }
+            return;
+        }
+    }
+
     switch (dtype) {
         case DType::Q4_K: {
             const int total_blocks = N * (K / 256);
@@ -1960,10 +1979,18 @@ void dispatch_gemv(const void* W, DType w_dtype, const float* X, float* Y,
 } // namespace
 
 void dequantize_to_f32(const void* src, DType dtype, float* dst, int N, int K, cudaStream_t stream) {
+    if (is_ggml_iq_or_ext_quant(dtype)) {
+        dequantize_ggml_iq_to_f32_gpu(src, dtype, dst, N, K, stream);
+        return;
+    }
     launch_dequant<float>(src, dtype, dst, N, K, 1.0f, stream);
 }
 
 void dequantize_to_f16(const void* src, DType dtype, void* dst_f16, int N, int K, cudaStream_t stream) {
+    if (is_ggml_iq_or_ext_quant(dtype)) {
+        dequantize_ggml_iq_to_f16_gpu(src, dtype, dst_f16, N, K, stream);
+        return;
+    }
     launch_dequant<__half>(src, dtype, static_cast<__half*>(dst_f16), N, K, 1.0f, stream);
 }
 
@@ -2194,6 +2221,16 @@ void matmul(const void* W,
             cudaStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0) return;
 
+    // Extended GGML K-quant / IQ / Q2_0 / TQ types:
+    // Use direct register-resident warp GEMV for M <= 8 (or when cuBLAS scratch is absent),
+    // and fall through to tiled F16 dequant + cuBLAS Tensor Core GEMM for M > 8.
+    if (is_ggml_iq_or_ext_quant(w_dtype)) {
+        if (M <= 8 || !ws.cublas || !ws.f16_weight_scratch || !ws.f16_input_scratch) {
+            matmul_ggml_iq_f32_gpu(W, w_dtype, X, Y, M, N, K, stream);
+            return;
+        }
+    }
+
     // Fast path 0: sm_89 DP4A Q8_1 quantized GEMV / M=2..8 single-weight-read GEMM!
     if (M <= 8 && (w_dtype == DType::Q4_K || w_dtype == DType::Q6_K) &&
         (K % 256) == 0 && ws.q8_1_scratch != nullptr &&
@@ -2260,7 +2297,7 @@ void matmul(const void* W,
             if (native_bf16 || w_dtype == DType::F16) {
                 w_mat = w_src;
             } else {
-                launch_dequant<__half>(w_src, w_dtype, static_cast<__half*>(ws.f16_weight_scratch), bn, K, 1.0f, stream);
+                dequantize_to_f16(w_src, w_dtype, ws.f16_weight_scratch, bn, K, stream);
             }
 
             // Column-major: Y_col[bn x bm] = W_col[K x bn]^T @ X_col[K x bm]

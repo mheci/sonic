@@ -477,7 +477,7 @@ pub fn inspect_local_model_path(
         if !is_model_artifact_path(&name) && name != "config.json" && name != "adapter_config.json"
         {
             return Err(
-                "Please choose a .gguf or .safetensors model file, or a folder containing one."
+                "Please choose a .sonic, .gguf, or .safetensors model file, or a folder containing one."
                     .to_owned(),
             );
         }
@@ -584,22 +584,27 @@ pub fn inspect_local_model_path(
             weights.iter().max_by_key(|(_, sz)| *sz).cloned()
         }
     } else {
-        // Prefer GGUF weights over safetensors if both exist, otherwise largest weight file.
+        // Prefer pre-packed .sonic, then GGUF, then safetensors, breaking ties by largest weight file.
         weights
             .iter()
             .max_by_key(|(p, sz)| {
-                let is_gguf = p
+                let ext = p
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-                (u8::from(is_gguf), *sz)
+                    .map(str::to_ascii_lowercase);
+                let rank: u8 = match ext.as_deref() {
+                    Some("sonic") => 2,
+                    Some("gguf") => 1,
+                    _ => 0,
+                };
+                (rank, *sz)
             })
             .cloned()
     };
 
     let Some((base_path, single_weight_size)) = selected_base else {
         return Err(format!(
-            "No base .gguf or .safetensors model file found in {}",
+            "No base .sonic, .gguf, or .safetensors model file found in {}",
             base_dir.display()
         ));
     };
@@ -2375,15 +2380,22 @@ fn build_catalog_file(
 
 fn is_model_artifact_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with(".gguf") || lower.ends_with(".safetensors")
+    lower.ends_with(".gguf")
+        || lower.ends_with(".sonic")
+        || lower.ends_with(".safetensors")
+        || (lower.ends_with(".bin") && lower.contains("eagle"))
 }
 
 fn detect_file_format(filename: &str) -> String {
     let lower = filename.to_ascii_lowercase();
-    if lower.ends_with(".gguf") {
+    if lower.ends_with(".sonic") {
+        "sonic".to_owned()
+    } else if lower.ends_with(".gguf") {
         "gguf".to_owned()
     } else if lower.ends_with(".safetensors") {
         "safetensors".to_owned()
+    } else if lower.ends_with(".bin") && lower.contains("eagle") {
+        "eagle".to_owned()
     } else {
         "other".to_owned()
     }
@@ -2407,6 +2419,7 @@ fn detect_file_role(filename: &str) -> String {
         || lower.contains(".mtp")
         || lower.contains("-draft")
         || lower.contains("_draft")
+        || lower.starts_with("eagle")
         || lower.contains("-eagle")
         || lower.contains("_eagle")
         || lower.contains("-assistant")
@@ -2419,7 +2432,10 @@ fn detect_file_role(filename: &str) -> String {
         || lower.contains("_adapter")
     {
         "lora".to_owned()
-    } else if lower.ends_with(".gguf") || lower.ends_with(".safetensors") {
+    } else if lower.ends_with(".gguf")
+        || lower.ends_with(".sonic")
+        || lower.ends_with(".safetensors")
+    {
         "weight".to_owned()
     } else {
         "other".to_owned()
@@ -2428,15 +2444,19 @@ fn detect_file_role(filename: &str) -> String {
 
 fn detect_quantization(filename: &str) -> Option<String> {
     let upper = filename.to_ascii_uppercase();
-    const QUANTS: [&str; 22] = [
-        "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_XS", "IQ2_XXS", "Q8_0", "Q6_K_L", "Q6_K", "Q5_K_M",
-        "Q5_K_S", "Q5_0", "Q4_K_M", "Q4_K_S", "Q4_K", "Q4_0", "Q3_K_M", "Q3_K_S", "Q2_K", "FP8",
-        "BF16", "F16", "F32",
+    const QUANTS: [&str; 32] = [
+        "MUSE-VQ8", "MUSE_VQ8", "VQ8", "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ2_XXS",
+        "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M", "TQ2_0", "TQ1_0", "Q8_0", "Q6_K_L", "Q6_K", "Q5_K_M",
+        "Q5_K_S", "Q5_0", "Q4_K_M", "Q4_K_S", "Q4_K", "Q4_0", "Q3_K_M", "Q3_K_S", "Q2_K", "Q2_0",
+        "FP8", "BF16", "F16",
     ];
     for q in QUANTS {
         if upper.contains(q) {
             return Some(q.to_owned());
         }
+    }
+    if upper.contains("F32") {
+        return Some("F32".to_owned());
     }
     None
 }
@@ -2452,7 +2472,7 @@ fn extract_companions(files: &[CatalogFile]) -> Vec<CatalogFile> {
 fn collect_formats_from_files(files: &[CatalogFile]) -> Vec<String> {
     let mut set = HashSet::new();
     for f in files {
-        if f.format == "gguf" || f.format == "safetensors" {
+        if f.format == "gguf" || f.format == "sonic" || f.format == "safetensors" {
             set.insert(f.format.clone());
         }
     }

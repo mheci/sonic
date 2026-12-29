@@ -899,16 +899,11 @@ async fn single_shot_llm(
             ChatMessage::system(system_prompt),
             ChatMessage::user(user_prompt),
         ],
-        tools: None,
-        tool_choice: None,
         temperature: Some(0.2),
-        top_p: None,
         max_tokens: Some(2048),
         stream: Some(true),
-        stop: None,
-        seed: None,
-        kv_prefix_slot: None,
         enable_thinking: Some(false),
+        ..ChatCompletionRequest::default()
     };
     let mut stream = backend.stream_chat(req).await?;
     let mut acc = String::new();

@@ -5,10 +5,14 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -2105,13 +2109,1383 @@ void build_hann_and_mel_tables(int n_mel_bins,
     }
 }
 
+// ============================================================================
+// Muse-Glimmer / Muse-Glimmer-1.5 Zero-VRAM Streaming Vision Kernels & Helpers
+// ============================================================================
+
+struct MuseGridSize {
+    int width = 0;
+    int height = 0;
+};
+
+// Replicates llama.cpp / transformers get_aspect_ratio_preserving_size
+inline MuseGridSize muse_glimmer_grid_size(int img_w, int img_h, int patch_hw, int max_tokens) {
+    double i_nph = static_cast<double>(img_h) / static_cast<double>(patch_hw);
+    double i_npw = static_cast<double>(img_w) / static_cast<double>(patch_hw);
+    const double ratio = (i_nph > 0.0) ? (i_npw / i_nph) : 1.0;
+    if (i_nph * i_npw > static_cast<double>(max_tokens)) {
+        i_nph = std::sqrt(static_cast<double>(max_tokens) / ratio);
+        i_npw = i_nph * ratio;
+    }
+    const int hs[2] = { static_cast<int>(std::floor(i_nph)), static_cast<int>(std::ceil(i_nph)) };
+    const int ws[2] = { static_cast<int>(std::floor(i_npw)), static_cast<int>(std::ceil(i_npw)) };
+    const double target_ar = static_cast<double>(img_h) / static_cast<double>(img_w);
+    int best_nph = -1;
+    int best_npw = -1;
+    double best_d = 0.0;
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) {
+            const int nph = hs[a];
+            const int npw = ws[b];
+            if (nph < 1 || npw < 1 || nph * npw > max_tokens) {
+                continue;
+            }
+            const double d = std::fabs(static_cast<double>(nph) / static_cast<double>(npw) - target_ar);
+            const int n_tokens = nph * npw;
+            const int best_n_tokens = best_nph * best_npw;
+            if (best_nph < 0 || d < best_d || (d == best_d && n_tokens > best_n_tokens)) {
+                best_nph = nph;
+                best_npw = npw;
+                best_d = d;
+            }
+        }
+    }
+    if (best_nph < 0) {
+        best_nph = std::max(1, static_cast<int>(std::lround(i_nph)));
+        best_npw = std::max(1, static_cast<int>(std::lround(i_npw)));
+    }
+    return { best_npw * patch_hw, best_nph * patch_hw };
+}
+
+// Pillow-compatible separable Lanczos-3 resize (a = 3, clamped to [0, 1], matching RESIZE_ALGO_LANCZOS)
+inline std::vector<float> muse_resize_lanczos3_rgb(const float* src,
+                                                   int src_w, int src_h,
+                                                   int dst_w, int dst_h) {
+    if (src_w == dst_w && src_h == dst_h) {
+        const size_t n = static_cast<size_t>(dst_w) * dst_h * 3;
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = std::clamp(src[i], 0.0f, 1.0f);
+        }
+        return out;
+    }
+
+    auto lanczos3 = [](double x) -> double {
+        if (-3.0 <= x && x < 3.0) {
+            auto sinc = [](double v) -> double {
+                if (v == 0.0) return 1.0;
+                constexpr double PI_D = 3.141592653589793238462643383279502884;
+                const double pi_v = v * PI_D;
+                return std::sin(pi_v) / pi_v;
+            };
+            return sinc(x) * sinc(x / 3.0);
+        }
+        return 0.0;
+    };
+
+    auto precompute_1d = [&](int in_size, int out_size,
+                             std::vector<int>& bounds,
+                             std::vector<float>& weights) -> int {
+        const double scale = static_cast<double>(in_size) / static_cast<double>(out_size);
+        const double filterscale = (scale < 1.0) ? 1.0 : scale;
+        const double support = 3.0 * filterscale;
+        const int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
+        const double inv_fs = 1.0 / filterscale;
+
+        bounds.resize(static_cast<size_t>(out_size) * 2);
+        weights.assign(static_cast<size_t>(out_size) * ksize, 0.0f);
+        std::vector<double> tmp(static_cast<size_t>(ksize));
+
+        for (int xx = 0; xx < out_size; ++xx) {
+            const double center = (static_cast<double>(xx) + 0.5) * scale;
+            int xmin = static_cast<int>(center - support + 0.5);
+            if (xmin < 0) xmin = 0;
+            int xmax = static_cast<int>(center + support + 0.5);
+            if (xmax > in_size) xmax = in_size;
+            const int xcnt = xmax - xmin;
+
+            double ww = 0.0;
+            for (int x = 0; x < xcnt; ++x) {
+                const double w = lanczos3((static_cast<double>(x + xmin) - center + 0.5) * inv_fs);
+                tmp[static_cast<size_t>(x)] = w;
+                ww += w;
+            }
+            const double inv_ww = (ww != 0.0) ? (1.0 / ww) : 0.0;
+            float* kw = weights.data() + static_cast<size_t>(xx) * ksize;
+            for (int x = 0; x < xcnt; ++x) {
+                kw[x] = static_cast<float>(tmp[static_cast<size_t>(x)] * inv_ww);
+            }
+            bounds[static_cast<size_t>(xx) * 2 + 0] = xmin;
+            bounds[static_cast<size_t>(xx) * 2 + 1] = xcnt;
+        }
+        return ksize;
+    };
+
+    std::vector<float> tmp_h;
+    const float* vert_in = src;
+    if (dst_w != src_w) {
+        std::vector<int> bounds_h;
+        std::vector<float> weights_h;
+        const int ksize_h = precompute_1d(src_w, dst_w, bounds_h, weights_h);
+        tmp_h.resize(static_cast<size_t>(src_h) * dst_w * 3);
+        for (int yy = 0; yy < src_h; ++yy) {
+            const float* src_row = src + static_cast<size_t>(yy) * src_w * 3;
+            float* dst_row = tmp_h.data() + static_cast<size_t>(yy) * dst_w * 3;
+            for (int xx = 0; xx < dst_w; ++xx) {
+                const int xmin = bounds_h[static_cast<size_t>(xx) * 2 + 0];
+                const int xcnt = bounds_h[static_cast<size_t>(xx) * 2 + 1];
+                const float* k = weights_h.data() + static_cast<size_t>(xx) * ksize_h;
+                const float* p = src_row + static_cast<size_t>(xmin) * 3;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                for (int x = 0; x < xcnt; ++x) {
+                    const float w = k[x];
+                    s0 += p[0] * w;
+                    s1 += p[1] * w;
+                    s2 += p[2] * w;
+                    p += 3;
+                }
+                dst_row[static_cast<size_t>(xx) * 3 + 0] = std::clamp(s0, 0.0f, 1.0f);
+                dst_row[static_cast<size_t>(xx) * 3 + 1] = std::clamp(s1, 0.0f, 1.0f);
+                dst_row[static_cast<size_t>(xx) * 3 + 2] = std::clamp(s2, 0.0f, 1.0f);
+            }
+        }
+        vert_in = tmp_h.data();
+    }
+
+    if (dst_h == src_h) {
+        if (!tmp_h.empty()) return tmp_h;
+        const size_t n = static_cast<size_t>(dst_w) * dst_h * 3;
+        return std::vector<float>(vert_in, vert_in + n);
+    }
+
+    std::vector<int> bounds_v;
+    std::vector<float> weights_v;
+    const int ksize_v = precompute_1d(src_h, dst_h, bounds_v, weights_v);
+    const size_t row_elems = static_cast<size_t>(dst_w) * 3;
+    std::vector<float> out(row_elems * dst_h);
+    std::vector<float> acc(row_elems);
+
+    for (int yy = 0; yy < dst_h; ++yy) {
+        const int ymin = bounds_v[static_cast<size_t>(yy) * 2 + 0];
+        const int ycnt = bounds_v[static_cast<size_t>(yy) * 2 + 1];
+        const float* k = weights_v.data() + static_cast<size_t>(yy) * ksize_v;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (int y = 0; y < ycnt; ++y) {
+            const float* src_row = vert_in + static_cast<size_t>(ymin + y) * row_elems;
+            const float w = k[y];
+            for (size_t i = 0; i < row_elems; ++i) {
+                acc[i] += src_row[i] * w;
+            }
+        }
+        float* dst_row = out.data() + static_cast<size_t>(yy) * row_elems;
+        for (size_t i = 0; i < row_elems; ++i) {
+            dst_row[i] = std::clamp(acc[i], 0.0f, 1.0f);
+        }
+    }
+    return out;
+}
+
+inline float host_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t f32_bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            f32_bits = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            f32_bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        f32_bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f32_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f32_bits, sizeof(float));
+    return out;
+}
+
+inline float host_bf16_to_f32(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline void host_copy_tensor_as_f32(const uint8_t* src, DType dtype, float* dst, size_t n) {
+    if (dtype == DType::F32) {
+        std::memcpy(dst, src, n * sizeof(float));
+    } else if (dtype == DType::F16) {
+        const auto* p = reinterpret_cast<const uint16_t*>(src);
+        for (size_t i = 0; i < n; ++i) dst[i] = host_f16_to_f32(p[i]);
+    } else if (dtype == DType::BF16) {
+        const auto* p = reinterpret_cast<const uint16_t*>(src);
+        for (size_t i = 0; i < n; ++i) dst[i] = host_bf16_to_f32(p[i]);
+    } else {
+        throw std::runtime_error("Unsupported non-float tensor dtype for Muse-Glimmer F32 helper");
+    }
+}
+
+inline int muse_read_env_max_tokens(int default_max_tokens) {
+    char buf[64]{};
+#ifdef _WIN32
+    const DWORD n = GetEnvironmentVariableA("SONIC_VISION_MAX_TOKENS", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return default_max_tokens;
+#else
+    const char* env = std::getenv("SONIC_VISION_MAX_TOKENS");
+    if (!env || !*env) return default_max_tokens;
+    std::strncpy(buf, env, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+#endif
+    char* endp = nullptr;
+    const long v = std::strtol(buf, &endp, 10);
+    if (endp == buf || v <= 0) return default_max_tokens;
+    return static_cast<int>(std::clamp<long>(v, 1L, 4096L));
+}
+
+// Channel-outer patch im2col [n_tok, 3 * P * P] FP16 from normalized [target_h, target_w, 3] F32
+__global__ void __launch_bounds__(256) kernel_muse_im2col_f16(
+    const float* __restrict__ d_norm_rgb,
+    __half* __restrict__ d_patch_f16,
+    int target_w, int P, int grid_w, int n_tok) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= n_tok) return;
+
+    const int py = tok / grid_w;
+    const int px = tok % grid_w;
+    const int pp = P * P;
+    const int k_patch = 3 * pp;
+    __half* dst = d_patch_f16 + static_cast<size_t>(tok) * static_cast<size_t>(k_patch);
+
+    for (int idx = threadIdx.x; idx < k_patch; idx += blockDim.x) {
+        const int c  = idx / pp;
+        const int r  = idx - c * pp;
+        const int ky = r / P;
+        const int kx = r - ky * P;
+        const int y  = py * P + ky;
+        const int x  = px * P + kx;
+        const float pix = d_norm_rgb[(static_cast<size_t>(y) * target_w + x) * 3 + c];
+        dst[idx] = __float2half(pix);
+    }
+}
+
+// Optional patch bias + exact align_corners=false bilinear interpolated 2D position embeddings
+__global__ void __launch_bounds__(256) kernel_muse_add_bilinear_pos(
+    float* __restrict__ d_x,
+    const float* __restrict__ d_patch_bias,
+    const float* __restrict__ d_pos_tbl, // [S * S, D]
+    int n_tok, int grid_w, int grid_h, int S, int D, int swap_pos_wh) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= n_tok) return;
+
+    float sy = 0.0f;
+    float sx = 0.0f;
+    if (!swap_pos_wh) {
+        const int gy = tok / grid_w;
+        const int gx = tok - gy * grid_w;
+        sy = (static_cast<float>(gy) + 0.5f) * static_cast<float>(S) / static_cast<float>(grid_h) - 0.5f;
+        sx = (static_cast<float>(gx) + 0.5f) * static_cast<float>(S) / static_cast<float>(grid_w) - 0.5f;
+    } else {
+        const int py = tok / grid_h;
+        const int px = tok - py * grid_h;
+        sy = (static_cast<float>(py) + 0.5f) * static_cast<float>(S) / static_cast<float>(grid_w) - 0.5f;
+        sx = (static_cast<float>(px) + 0.5f) * static_cast<float>(S) / static_cast<float>(grid_h) - 0.5f;
+    }
+
+    const float s_max = static_cast<float>(S - 1);
+    sy = clamp_dev(sy, 0.0f, s_max);
+    sx = clamp_dev(sx, 0.0f, s_max);
+
+    const int y0 = min(max(static_cast<int>(floorf(sy)), 0), S - 1);
+    const int y1 = min(y0 + 1, S - 1);
+    const float wy = sy - static_cast<float>(y0);
+    const float wy0 = 1.0f - wy;
+
+    const int x0 = min(max(static_cast<int>(floorf(sx)), 0), S - 1);
+    const int x1 = min(x0 + 1, S - 1);
+    const float wx = sx - static_cast<float>(x0);
+    const float wx0 = 1.0f - wx;
+
+    const float w00 = wy0 * wx0;
+    const float w01 = wy0 * wx;
+    const float w10 = wy * wx0;
+    const float w11 = wy * wx;
+
+    const float* p00 = d_pos_tbl + static_cast<size_t>(y0 * S + x0) * D;
+    const float* p01 = d_pos_tbl + static_cast<size_t>(y0 * S + x1) * D;
+    const float* p10 = d_pos_tbl + static_cast<size_t>(y1 * S + x0) * D;
+    const float* p11 = d_pos_tbl + static_cast<size_t>(y1 * S + x1) * D;
+    float* xr = d_x + static_cast<size_t>(tok) * D;
+
+    if ((D & 3) == 0) {
+        const int D4 = D >> 2;
+        float4* xr4 = reinterpret_cast<float4*>(xr);
+        const float4* f00 = reinterpret_cast<const float4*>(p00);
+        const float4* f01 = reinterpret_cast<const float4*>(p01);
+        const float4* f10 = reinterpret_cast<const float4*>(p10);
+        const float4* f11 = reinterpret_cast<const float4*>(p11);
+        const float4* pb4 = d_patch_bias ? reinterpret_cast<const float4*>(d_patch_bias) : nullptr;
+        for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+            float4 v = xr4[i];
+            const float4 a = __ldg(f00 + i);
+            const float4 b = __ldg(f01 + i);
+            const float4 c = __ldg(f10 + i);
+            const float4 d = __ldg(f11 + i);
+            if (pb4) {
+                const float4 pb = __ldg(pb4 + i);
+                v.x += pb.x; v.y += pb.y; v.z += pb.z; v.w += pb.w;
+            }
+            v.x += w00 * a.x + w01 * b.x + w10 * c.x + w11 * d.x;
+            v.y += w00 * a.y + w01 * b.y + w10 * c.y + w11 * d.y;
+            v.z += w00 * a.z + w01 * b.z + w10 * c.z + w11 * d.z;
+            v.w += w00 * a.w + w01 * b.w + w10 * c.w + w11 * d.w;
+            xr4[i] = v;
+        }
+        return;
+    }
+
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = xr[d] + (d_patch_bias ? __ldg(d_patch_bias + d) : 0.0f);
+        v += w00 * __ldg(p00 + d) + w01 * __ldg(p01 + d) + w10 * __ldg(p10 + d) + w11 * __ldg(p11 + d);
+        xr[d] = v;
+    }
+}
+
+// Gather rows dst[i, :] = src[perm[i], :]
+__global__ void __launch_bounds__(256) kernel_muse_gather_rows_f32(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ perm,
+    float* __restrict__ dst,
+    int n_tok, int D) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n_tok) return;
+    const int src_row = perm[i];
+    const float* sr = src + static_cast<size_t>(src_row) * D;
+    float* dr = dst + static_cast<size_t>(i) * D;
+    if ((D & 3) == 0) {
+        const int D4 = D >> 2;
+        const float4* sr4 = reinterpret_cast<const float4*>(sr);
+        float4* dr4 = reinterpret_cast<float4*>(dr);
+        for (int k = threadIdx.x; k < D4; k += blockDim.x) {
+            dr4[k] = __ldg(sr4 + k);
+        }
+        return;
+    }
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        dr[d] = sr[d];
+    }
+}
+
+// Unified Residual + Optional Bias Add + Exact 2-Pass Standard LayerNorm -> F32 and/or F16
+// Supports d_out_f32 == d_x safely. If both d_out_f32 and d_out_f16 are null, only updates d_x in-place.
+__global__ void __launch_bounds__(256) kernel_muse_res_bias_layernorm(
+    float* __restrict__ d_x,
+    const float* __restrict__ d_res_add,
+    const float* __restrict__ d_res_bias,
+    const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b,
+    float* __restrict__ d_out_f32,
+    __half* __restrict__ d_out_f16,
+    int n_tok, int D, float eps) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= n_tok) return;
+    __shared__ float smem[16];
+
+    float* xr = d_x + static_cast<size_t>(tok) * D;
+    const float* ar = d_res_add ? (d_res_add + static_cast<size_t>(tok) * D) : nullptr;
+    const bool do_ln = (d_out_f32 != nullptr) || (d_out_f16 != nullptr);
+
+    if ((D & 3) == 0) {
+        const int D4 = D >> 2;
+        float4* xr4 = reinterpret_cast<float4*>(xr);
+        const float4* ar4 = ar ? reinterpret_cast<const float4*>(ar) : nullptr;
+        const float4* rb4 = d_res_bias ? reinterpret_cast<const float4*>(d_res_bias) : nullptr;
+
+        float sum_x = 0.0f;
+        for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+            float4 v = xr4[i];
+            if (ar4) {
+                const float4 a = ar4[i];
+                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+                if (rb4) {
+                    const float4 b = __ldg(rb4 + i);
+                    v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
+                }
+                xr4[i] = v;
+            }
+            if (do_ln) sum_x += v.x + v.y + v.z + v.w;
+        }
+        if (!do_ln) return;
+
+        const float inv_d = 1.0f / static_cast<float>(D);
+        const float mean = block_sum(sum_x, smem) * inv_d;
+
+        float sum_sq = 0.0f;
+        for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            const float d0 = v.x - mean;
+            const float d1 = v.y - mean;
+            const float d2 = v.z - mean;
+            const float d3 = v.w - mean;
+            sum_sq += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+        }
+        const float inv_std = rsqrtf(block_sum(sum_sq, smem + 8) * inv_d + eps);
+
+        const float4* lw4 = ln_w ? reinterpret_cast<const float4*>(ln_w) : nullptr;
+        const float4* lb4 = ln_b ? reinterpret_cast<const float4*>(ln_b) : nullptr;
+        float4* of4 = d_out_f32 ? reinterpret_cast<float4*>(d_out_f32 + static_cast<size_t>(tok) * D) : nullptr;
+        uint2*  oh4 = d_out_f16 ? reinterpret_cast<uint2*>(d_out_f16 + static_cast<size_t>(tok) * D) : nullptr;
+
+        for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+            const float4 v = xr4[i];
+            const float4 w = lw4 ? __ldg(lw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float4 b = lb4 ? __ldg(lb4 + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float y0 = (v.x - mean) * inv_std * w.x + b.x;
+            const float y1 = (v.y - mean) * inv_std * w.y + b.y;
+            const float y2 = (v.z - mean) * inv_std * w.z + b.z;
+            const float y3 = (v.w - mean) * inv_std * w.w + b.w;
+            if (of4) of4[i] = make_float4(y0, y1, y2, y3);
+            if (oh4) oh4[i] = pack_f4_to_h4(y0, y1, y2, y3);
+        }
+        return;
+    }
+
+    float sum_x = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = xr[d];
+        if (ar) {
+            v += ar[d] + (d_res_bias ? __ldg(d_res_bias + d) : 0.0f);
+            xr[d] = v;
+        }
+        if (do_ln) sum_x += v;
+    }
+    if (!do_ln) return;
+
+    const float inv_d = 1.0f / static_cast<float>(D);
+    const float mean = block_sum(sum_x, smem) * inv_d;
+    float sum_sq = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float diff = xr[d] - mean;
+        sum_sq += diff * diff;
+    }
+    const float inv_std = rsqrtf(block_sum(sum_sq, smem + 8) * inv_d + eps);
+    float* of = d_out_f32 ? (d_out_f32 + static_cast<size_t>(tok) * D) : nullptr;
+    __half* oh = d_out_f16 ? (d_out_f16 + static_cast<size_t>(tok) * D) : nullptr;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float w = ln_w ? __ldg(ln_w + d) : 1.0f;
+        const float b = ln_b ? __ldg(ln_b + d) : 0.0f;
+        const float y = (xr[d] - mean) * inv_std * w + b;
+        if (of) of[d] = y;
+        if (oh) oh[d] = __float2half(y);
+    }
+}
+
+// Fused Bias Add + Exact 2D Pairwise RoPE (mode = 0, 1-indexed rpos_w/rpos_h) + [H, n_tok, hd] FP16 Transpose
+// Dims [0..hd/2-1] use rpos_w; dims [hd/2..hd-1] use rpos_h; pairs are (2i, 2i+1).
+template <bool APPLY_ROPE>
+__global__ void __launch_bounds__(128) kernel_muse_bias_rope_transpose_f16(
+    const float* __restrict__ src_f32,     // [n_tok, H * hd]
+    const float* __restrict__ bias_f32,    // [H * hd] (nullable)
+    const int32_t* __restrict__ d_rpos_w,  // [n_tok] (1-indexed)
+    const int32_t* __restrict__ d_rpos_h,  // [n_tok] (1-indexed)
+    __half* __restrict__ dst_bh_f16,       // [H, n_tok, hd]
+    int n_tok, int H, int hd, float rope_theta) {
+    const int tok = static_cast<int>(blockIdx.x);
+    const int h   = static_cast<int>(blockIdx.y);
+    if (tok >= n_tok || h >= H) return;
+
+    const int D = H * hd;
+    const int half = hd >> 1;
+    const int qtr  = hd >> 2;
+    const int col_base = h * hd;
+    const float* sr = src_f32 + static_cast<size_t>(tok) * D + col_base;
+    __half* dr = dst_bh_f16 + (static_cast<size_t>(h) * n_tok + tok) * hd;
+
+    const float pos_w = APPLY_ROPE ? static_cast<float>(__ldg(d_rpos_w + tok)) : 0.0f;
+    const float pos_h = APPLY_ROPE ? static_cast<float>(__ldg(d_rpos_h + tok)) : 0.0f;
+    const float inv_half = -2.0f / static_cast<float>(half);
+
+    for (int p = threadIdx.x; p < half; p += blockDim.x) {
+        const int d0 = p << 1;
+        const int d1 = d0 + 1;
+        float x0 = sr[d0] + (bias_f32 ? __ldg(bias_f32 + col_base + d0) : 0.0f);
+        float x1 = sr[d1] + (bias_f32 ? __ldg(bias_f32 + col_base + d1) : 0.0f);
+        if constexpr (APPLY_ROPE) {
+            const bool is_h = (p >= qtr);
+            const int pair_i = is_h ? (p - qtr) : p;
+            const float pos = is_h ? pos_h : pos_w;
+            const float freq = powf(rope_theta, inv_half * static_cast<float>(pair_i));
+            float s, c;
+            __sincosf(pos * freq, &s, &c);
+            const float r0 = x0 * c - x1 * s;
+            const float r1 = x0 * s + x1 * c;
+            x0 = r0;
+            x1 = r1;
+        }
+        dr[d0] = __float2half(x0);
+        dr[d1] = __float2half(x1);
+    }
+}
+
+// Zero-Spill Tiled Smem FlashAttention for Muse-Glimmer (Exact Contiguous Span [span_start, span_end))
+// Handles both Global Attention [0, n_tok) and Block-Diagonal Sparse Windows [off, off + s) with 0 mask VRAM!
+// Directly outputs transposed [n_tok, H * hd] FP16 ready for attn_out Tensor Core GEMM!
+template <int HD_MAX>
+__global__ void __launch_bounds__(128) kernel_muse_flash_attn_span_f16(
+    const __half* __restrict__ d_q,    // [H, n_tok, hd]
+    const __half* __restrict__ d_k,    // [H, n_tok, hd]
+    const __half* __restrict__ d_v,    // [H, n_tok, hd]
+    __half* __restrict__ d_out_f16,    // [n_tok, H * hd]
+    int n_tok, int H, int hd,
+    int span_start, int span_end,
+    float scale) {
+    static_assert(HD_MAX % 32 == 0, "HD_MAX must be a multiple of 32");
+    constexpr int D_PER_LANE = HD_MAX / 32;
+    constexpr int BK = 32;
+
+    const int wid  = threadIdx.x >> 5; // 0..3 (4 query rows per CTA)
+    const int lane = threadIdx.x & 31;
+    const int h    = static_cast<int>(blockIdx.y);
+    if (h >= H) return;
+
+    const int q_idx = span_start + static_cast<int>(blockIdx.x) * 4 + wid;
+    const bool valid_q = (q_idx < span_end);
+
+    __shared__ __half s_k[BK][HD_MAX];
+    __shared__ __half s_v[BK][HD_MAX];
+    __shared__ float  s_scores[4][BK];
+
+    float q_reg[D_PER_LANE];
+    float o_reg[D_PER_LANE];
+    #pragma unroll
+    for (int r = 0; r < D_PER_LANE; ++r) {
+        const int d = r * 32 + lane;
+        if (valid_q && (HD_MAX == 96 || d < hd)) {
+            q_reg[r] = __half2float(d_q[(static_cast<size_t>(h) * n_tok + q_idx) * hd + d]) * scale;
+        } else {
+            q_reg[r] = 0.0f;
+        }
+        o_reg[r] = 0.0f;
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+
+    const __half* k_head = d_k + static_cast<size_t>(h) * n_tok * hd;
+    const __half* v_head = d_v + static_cast<size_t>(h) * n_tok * hd;
+
+    for (int k_base = span_start; k_base < span_end; k_base += BK) {
+        const int bk_valid = min(BK, span_end - k_base);
+
+        if constexpr (HD_MAX == 96) {
+            for (int j = wid; j < bk_valid; j += 4) {
+                const uint32_t* kr = reinterpret_cast<const uint32_t*>(k_head + static_cast<size_t>(k_base + j) * 96);
+                const uint32_t* vr = reinterpret_cast<const uint32_t*>(v_head + static_cast<size_t>(k_base + j) * 96);
+                uint32_t* sk = reinterpret_cast<uint32_t*>(s_k[j]);
+                uint32_t* sv = reinterpret_cast<uint32_t*>(s_v[j]);
+                sk[lane] = kr[lane];
+                sv[lane] = vr[lane];
+                if (lane < 16) {
+                    sk[32 + lane] = kr[32 + lane];
+                    sv[32 + lane] = vr[32 + lane];
+                }
+            }
+        } else {
+            for (int j = wid; j < bk_valid; j += 4) {
+                const __half* kr = k_head + static_cast<size_t>(k_base + j) * hd;
+                const __half* vr = v_head + static_cast<size_t>(k_base + j) * hd;
+                #pragma unroll
+                for (int r = 0; r < D_PER_LANE; ++r) {
+                    const int d = r * 32 + lane;
+                    if (d < hd) {
+                        s_k[j][d] = kr[d];
+                        s_v[j][d] = vr[d];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            for (int j = 0; j < bk_valid; ++j) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < D_PER_LANE; ++r) {
+                    const int d = r * 32 + lane;
+                    if (HD_MAX == 96 || d < hd) {
+                        dot = fmaf(q_reg[r], __half2float(s_k[j][d]), dot);
+                    }
+                }
+                dot = warp_sum(dot);
+                if (lane == 0) s_scores[wid][j] = dot;
+            }
+            __syncwarp();
+
+            const float sc = (lane < bk_valid) ? s_scores[wid][lane] : -1e30f;
+            const float m_tile = warp_max(sc);
+            const float m_new = fmaxf(m_i, m_tile);
+            const float p_lane = (lane < bk_valid) ? expf(sc - m_new) : 0.0f;
+            const float l_tile = warp_sum(p_lane);
+            s_scores[wid][lane] = p_lane;
+            __syncwarp();
+
+            const float alpha = expf(m_i - m_new);
+            #pragma unroll
+            for (int r = 0; r < D_PER_LANE; ++r) {
+                o_reg[r] *= alpha;
+            }
+            l_i = l_i * alpha + l_tile;
+            m_i = m_new;
+
+            for (int j = 0; j < bk_valid; ++j) {
+                const float pj = s_scores[wid][j];
+                #pragma unroll
+                for (int r = 0; r < D_PER_LANE; ++r) {
+                    const int d = r * 32 + lane;
+                    if (HD_MAX == 96 || d < hd) {
+                        o_reg[r] = fmaf(pj, __half2float(s_v[j][d]), o_reg[r]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+        const float inv_l = 1.0f / fmaxf(l_i, 1e-20f);
+        __half* dst = d_out_f16 + static_cast<size_t>(q_idx) * (H * hd) + h * hd;
+        #pragma unroll
+        for (int r = 0; r < D_PER_LANE; ++r) {
+            const int d = r * 32 + lane;
+            if (HD_MAX == 96 || d < hd) {
+                dst[d] = __float2half(o_reg[r] * inv_l);
+            }
+        }
+    }
+}
+
+// Exact erff GELU helper for inline-PTX TC GEMM epilogues
+__device__ __forceinline__ float muse_gelu_erf_dev(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+}
+
+__device__ __forceinline__ void muse_cp_async16_cg(void* smem_dst, const void* gmem_src) {
+    const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 : : "r"(s_addr), "l"(gmem_src) : "memory");
+}
+
+__device__ __forceinline__ void muse_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" : : : "memory");
+}
+
+__device__ __forceinline__ void muse_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" : : : "memory");
+}
+
+// Direct inline-PTX sm_89 FP16 Tensor Core GEMM reading raw Q8_0 blocks on the fly!
+// Computes C[0..M-1, col_off .. col_off + N_slice - 1] (+)= A_f16[M, K] * dequant(W_q8_0[N_slice, K])^T
+// - BM = 128 (8 warps = 256 threads, 4x2 warp grid, 32x32/warp -> 24 warps/SM, 2x weight reuse, 8 int8s/thread!)
+// - BM = 64  (4 warps = 128 threads, 2x2 warp grid, 32x32/warp for small M <= 64)
+// - cp.async.cg 16B for sA overlapped with on-the-fly Q8_0 dequant + next-tile Q8_0 register prefetch overlapped with MMA!
+// - ZERO cuBLAS, ZERO global FP16 weight dequant buffer (0 bytes d_w_f16!), 0 register spills!
+template <int BM, bool OUT_F16, bool APPLY_GELU, bool ACCUM_C = false>
+__global__ void __launch_bounds__((BM == 128) ? 256 : 128, 3) kernel_muse_q8_0_gemm_tc_sm89(
+    const __half* __restrict__ A,        // [M, K] row-major FP16
+    const uint8_t* __restrict__ W_q8_0,  // [N_slice, (K/32) * 34] raw GGML Q8_0
+    const float* __restrict__ d_bias,    // [N_slice] (nullable)
+    void* __restrict__ C_out,            // [M, ldc] FP32 (OUT_F16=false) or FP16 (OUT_F16=true)
+    int M, int N_slice, int K,
+    int col_off, int ldc) {
+    static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
+    constexpr int BN = 64;
+    constexpr int BK = 32;
+    constexpr int LD_S = 40; // 32 + 8 halfs = 80B (16B-aligned, low bank conflicts)
+    constexpr int N_THREADS = (BM == 128) ? 256 : 128;
+
+    const int cta_n = static_cast<int>(blockIdx.x) * BN;
+    const int cta_m = static_cast<int>(blockIdx.y) * BM;
+    if (cta_m >= M || cta_n >= N_slice) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = wid >> 1; // 0..3 (BM=128) or 0..1 (BM=64)
+    const int warp_n = wid & 1;  // 0..1
+    const int g = lane >> 2;     // 0..7
+    const int t = lane & 3;      // 0..3
+
+    __shared__ __align__(16) __half sA[BM][LD_S];
+    __shared__ __align__(16) __half sB[BN][LD_S];
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            acc[wm][wn][0] = 0.0f;
+            acc[wm][wn][1] = 0.0f;
+            acc[wm][wn][2] = 0.0f;
+            acc[wm][wn][3] = 0.0f;
+        }
+    }
+
+    const int n_k_blocks = K >> 5;
+    if (n_k_blocks <= 0) return;
+
+    // B-load thread assignment: 4 threads/row (8 int8s/thread) @ BM=128; 2 threads/row (16 int8s/thread) @ BM=64
+    constexpr int B_ELEMS_PER_T = (BM == 128) ? 8 : 16;
+    constexpr int B_U16_PER_T   = B_ELEMS_PER_T / 2;
+    const int row_b = (BM == 128) ? (tid >> 2) : (tid >> 1);
+    const int sub_b = (BM == 128) ? (tid & 3)  : (tid & 1);
+    const int n_g   = cta_n + row_b;
+    const size_t w_row_stride = static_cast<size_t>(n_k_blocks) * 34u;
+    const uint8_t* w_row_base = (n_g < N_slice) ? (W_q8_0 + static_cast<size_t>(n_g) * w_row_stride) : nullptr;
+
+    auto issue_sA_async = [&](int kb_idx) {
+        const int k_base = kb_idx * BK;
+        // BM * 4 uint4s = 512 (BM=128) or 256 (BM=64) -> exactly 2 cp.async16 per thread!
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = p * N_THREADS + tid;
+            const int r   = idx >> 2;
+            const int c4  = idx & 3;
+            const int mg  = cta_m + r;
+            __half* dst   = &sA[r][c4 * 8];
+            if (mg < M) {
+                muse_cp_async16_cg(dst, A + static_cast<size_t>(mg) * K + k_base + c4 * 8);
+            } else {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        muse_cp_async_commit();
+    };
+
+    auto fetch_q8 = [&](int kb_idx, uint16_t& d_bits, uint16_t q16_out[B_U16_PER_T]) {
+        if (w_row_base) {
+            const uint8_t* blk = w_row_base + static_cast<size_t>(kb_idx) * 34u;
+            d_bits = __ldg(reinterpret_cast<const uint16_t*>(blk));
+            const uint16_t* qp = reinterpret_cast<const uint16_t*>(blk + 2 + sub_b * B_ELEMS_PER_T);
+            #pragma unroll
+            for (int j = 0; j < B_U16_PER_T; ++j) {
+                q16_out[j] = __ldg(qp + j);
+            }
+        } else {
+            d_bits = 0u;
+            #pragma unroll
+            for (int j = 0; j < B_U16_PER_T; ++j) q16_out[j] = 0u;
+        }
+    };
+
+    // Prologue: prefetch kb=0 Q8_0 weights & kick off kb=0 cp.async sA load
+    uint16_t cur_d = 0u;
+    uint16_t cur_q[B_U16_PER_T];
+    issue_sA_async(0);
+    fetch_q8(0, cur_d, cur_q);
+
+    for (int kb = 0; kb < n_k_blocks; ++kb) {
+        // 1) Dequantize prefetched Q8_0 -> sB (overlapped with sA cp.async in flight!)
+        uint32_t* sb_dst = reinterpret_cast<uint32_t*>(&sB[row_b][sub_b * B_ELEMS_PER_T]);
+        if (w_row_base) {
+            __half dh;
+            std::memcpy(&dh, &cur_d, 2);
+            const float d_scale = __half2float(dh);
+            #pragma unroll
+            for (int j = 0; j < B_U16_PER_T; ++j) {
+                const uint16_t pair = cur_q[j];
+                const int8_t q0 = static_cast<int8_t>(pair & 0xFFu);
+                const int8_t q1 = static_cast<int8_t>(pair >> 8);
+                const __half2 h2 = __floats2half2_rn(d_scale * static_cast<float>(q0),
+                                                     d_scale * static_cast<float>(q1));
+                uint32_t u;
+                std::memcpy(&u, &h2, 4);
+                sb_dst[j] = u;
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < B_U16_PER_T; ++j) sb_dst[j] = 0u;
+        }
+
+        muse_cp_async_wait0();
+        __syncthreads();
+
+        // 2) Prefetch NEXT tile's Q8_0 bytes into registers so DRAM fetch overlaps with 16 MMAs!
+        uint16_t nxt_d = 0u;
+        uint16_t nxt_q[B_U16_PER_T];
+        if (kb + 1 < n_k_blocks) {
+            fetch_q8(kb + 1, nxt_d, nxt_q);
+        }
+
+        // 3) 2 x 4 x 2 = 16 mma.sync.m16n8k16 per warp per BK=32 tile
+        const int wm_base = warp_m * 32;
+        const int wn_base = warp_n * 32;
+        #pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            uint32_t af[2][4];
+            #pragma unroll
+            for (int wm = 0; wm < 2; ++wm) {
+                const int r0 = wm_base + wm * 16 + g;
+                const int r1 = r0 + 8;
+                const uint32_t* sa0 = reinterpret_cast<const uint32_t*>(&sA[r0][ks]);
+                const uint32_t* sa1 = reinterpret_cast<const uint32_t*>(&sA[r1][ks]);
+                af[wm][0] = sa0[t];
+                af[wm][1] = sa1[t];
+                af[wm][2] = sa0[t + 4];
+                af[wm][3] = sa1[t + 4];
+            }
+            #pragma unroll
+            for (int wn = 0; wn < 4; ++wn) {
+                const int nb = wn_base + wn * 8 + g;
+                const uint32_t* sb = reinterpret_cast<const uint32_t*>(&sB[nb][ks]);
+                const uint32_t b0 = sb[t];
+                const uint32_t b1 = sb[t + 4];
+                #pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(acc[wm][wn][0]), "=f"(acc[wm][wn][1]),
+                          "=f"(acc[wm][wn][2]), "=f"(acc[wm][wn][3])
+                        : "r"(af[wm][0]), "r"(af[wm][1]), "r"(af[wm][2]), "r"(af[wm][3]),
+                          "r"(b0), "r"(b1),
+                          "f"(acc[wm][wn][0]), "f"(acc[wm][wn][1]),
+                          "f"(acc[wm][wn][2]), "f"(acc[wm][wn][3]));
+                }
+            }
+        }
+
+        __syncthreads();
+        if (kb + 1 < n_k_blocks) {
+            issue_sA_async(kb + 1);
+            cur_d = nxt_d;
+            #pragma unroll
+            for (int j = 0; j < B_U16_PER_T; ++j) cur_q[j] = nxt_q[j];
+        }
+    }
+
+    // 4) Epilogue: optional bias + optional erff GELU + optional ACCUM_C -> coalesced FP32 or FP16 store
+    const bool aligned_pair = (((col_off & 1) == 0) && ((ldc & 1) == 0));
+    #pragma unroll
+    for (int wn = 0; wn < 4; ++wn) {
+        const int c0 = cta_n + warp_n * 32 + wn * 8 + t * 2;
+        const int c1 = c0 + 1;
+        const bool v0 = (c0 < N_slice);
+        const bool v1 = (c1 < N_slice);
+        const float b0 = (d_bias && v0) ? __ldg(d_bias + c0) : 0.0f;
+        const float b1 = (d_bias && v1) ? __ldg(d_bias + c1) : 0.0f;
+
+        #pragma unroll
+        for (int wm = 0; wm < 2; ++wm) {
+            const int r0 = cta_m + warp_m * 32 + wm * 16 + g;
+            const int r1 = r0 + 8;
+
+            if (r0 < M) {
+                float x0 = acc[wm][wn][0] + b0;
+                float x1 = acc[wm][wn][1] + b1;
+                if constexpr (APPLY_GELU) {
+                    x0 = muse_gelu_erf_dev(x0);
+                    x1 = muse_gelu_erf_dev(x1);
+                }
+                const size_t idx0 = static_cast<size_t>(r0) * ldc + col_off + c0;
+                if constexpr (OUT_F16) {
+                    __half* dst = static_cast<__half*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        const __half2 h2 = __floats2half2_rn(x0, x1);
+                        uint32_t u;
+                        std::memcpy(&u, &h2, 4);
+                        *reinterpret_cast<uint32_t*>(dst + idx0) = u;
+                    } else {
+                        if (v0) dst[idx0] = __float2half(x0);
+                        if (v1) dst[idx0 + 1] = __float2half(x1);
+                    }
+                } else {
+                    float* dst = static_cast<float*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        if constexpr (ACCUM_C) {
+                            const float2 prev = *reinterpret_cast<const float2*>(dst + idx0);
+                            *reinterpret_cast<float2*>(dst + idx0) = make_float2(prev.x + x0, prev.y + x1);
+                        } else {
+                            *reinterpret_cast<float2*>(dst + idx0) = make_float2(x0, x1);
+                        }
+                    } else {
+                        if (v0) dst[idx0] = ACCUM_C ? (dst[idx0] + x0) : x0;
+                        if (v1) dst[idx0 + 1] = ACCUM_C ? (dst[idx0 + 1] + x1) : x1;
+                    }
+                }
+            }
+
+            if (r1 < M) {
+                float x2 = acc[wm][wn][2] + b0;
+                float x3 = acc[wm][wn][3] + b1;
+                if constexpr (APPLY_GELU) {
+                    x2 = muse_gelu_erf_dev(x2);
+                    x3 = muse_gelu_erf_dev(x3);
+                }
+                const size_t idx2 = static_cast<size_t>(r1) * ldc + col_off + c0;
+                if constexpr (OUT_F16) {
+                    __half* dst = static_cast<__half*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        const __half2 h2 = __floats2half2_rn(x2, x3);
+                        uint32_t u;
+                        std::memcpy(&u, &h2, 4);
+                        *reinterpret_cast<uint32_t*>(dst + idx2) = u;
+                    } else {
+                        if (v0) dst[idx2] = __float2half(x2);
+                        if (v1) dst[idx2 + 1] = __float2half(x3);
+                    }
+                } else {
+                    float* dst = static_cast<float*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        if constexpr (ACCUM_C) {
+                            const float2 prev = *reinterpret_cast<const float2*>(dst + idx2);
+                            *reinterpret_cast<float2*>(dst + idx2) = make_float2(prev.x + x2, prev.y + x3);
+                        } else {
+                            *reinterpret_cast<float2*>(dst + idx2) = make_float2(x2, x3);
+                        }
+                    } else {
+                        if (v0) dst[idx2] = ACCUM_C ? (dst[idx2] + x2) : x2;
+                        if (v1) dst[idx2 + 1] = ACCUM_C ? (dst[idx2 + 1] + x3) : x3;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Direct inline-PTX sm_89 FP16 Tensor Core GEMM for FP16 weights (v.patch_embd K=588 & non-Q8_0 fallback)
+// Handles arbitrary K (zero-pads tail K-tile cleanly!) and optional ACCUM_C with 0 cuBLAS and 0 spills!
+template <bool OUT_F16, bool APPLY_GELU, bool ACCUM_C = false>
+__global__ void __launch_bounds__(128, 3) kernel_muse_f16_gemm_tc_sm89(
+    const __half* __restrict__ A,        // [M, K] row-major FP16
+    const __half* __restrict__ B,        // [N_slice, K] row-major FP16
+    const float* __restrict__ d_bias,    // [N_slice] (nullable)
+    void* __restrict__ C_out,            // [M, ldc] FP32 or FP16
+    int M, int N_slice, int K,
+    int col_off, int ldc) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 32;
+    constexpr int LD_S = 40;
+
+    const int cta_n = static_cast<int>(blockIdx.x) * BN;
+    const int cta_m = static_cast<int>(blockIdx.y) * BM;
+    if (cta_m >= M || cta_n >= N_slice) return;
+
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warp_m = wid >> 1;
+    const int warp_n = wid & 1;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    __shared__ __half sA[BM][LD_S];
+    __shared__ __half sB[BN][LD_S];
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            acc[wm][wn][0] = 0.0f;
+            acc[wm][wn][1] = 0.0f;
+            acc[wm][wn][2] = 0.0f;
+            acc[wm][wn][3] = 0.0f;
+        }
+    }
+
+    const int row_ld  = threadIdx.x >> 1;
+    const int half_ld = threadIdx.x & 1;
+    const int m_g = cta_m + row_ld;
+    const int n_g = cta_n + row_ld;
+    const __half* a_row_base = (m_g < M) ? (A + static_cast<size_t>(m_g) * K) : nullptr;
+    const __half* b_row_base = (n_g < N_slice) ? (B + static_cast<size_t>(n_g) * K) : nullptr;
+    const bool k_vec_ok = ((K & 7) == 0);
+
+    for (int k_base = 0; k_base < K; k_base += BK) {
+        const int k_col = k_base + half_ld * 16;
+        const bool full_16 = (k_col + 16 <= K);
+
+        if (a_row_base && k_vec_ok && full_16) {
+            const uint4* src = reinterpret_cast<const uint4*>(a_row_base + k_col);
+            uint4* dst = reinterpret_cast<uint4*>(&sA[row_ld][half_ld * 16]);
+            dst[0] = src[0];
+            dst[1] = src[1];
+        } else {
+            __half* dst = &sA[row_ld][half_ld * 16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int kk = k_col + j;
+                dst[j] = (a_row_base && kk < K) ? a_row_base[kk] : __float2half(0.0f);
+            }
+        }
+
+        if (b_row_base && k_vec_ok && full_16) {
+            const uint4* src = reinterpret_cast<const uint4*>(b_row_base + k_col);
+            uint4* dst = reinterpret_cast<uint4*>(&sB[row_ld][half_ld * 16]);
+            dst[0] = src[0];
+            dst[1] = src[1];
+        } else {
+            __half* dst = &sB[row_ld][half_ld * 16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int kk = k_col + j;
+                dst[j] = (b_row_base && kk < K) ? b_row_base[kk] : __float2half(0.0f);
+            }
+        }
+
+        __syncthreads();
+
+        const int wm_base = warp_m * 32;
+        const int wn_base = warp_n * 32;
+        #pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            uint32_t af[2][4];
+            #pragma unroll
+            for (int wm = 0; wm < 2; ++wm) {
+                const int r0 = wm_base + wm * 16 + g;
+                const int r1 = r0 + 8;
+                const uint32_t* sa0 = reinterpret_cast<const uint32_t*>(&sA[r0][ks]);
+                const uint32_t* sa1 = reinterpret_cast<const uint32_t*>(&sA[r1][ks]);
+                af[wm][0] = sa0[t];
+                af[wm][1] = sa1[t];
+                af[wm][2] = sa0[t + 4];
+                af[wm][3] = sa1[t + 4];
+            }
+            #pragma unroll
+            for (int wn = 0; wn < 4; ++wn) {
+                const int nb = wn_base + wn * 8 + g;
+                const uint32_t* sb = reinterpret_cast<const uint32_t*>(&sB[nb][ks]);
+                const uint32_t b0 = sb[t];
+                const uint32_t b1 = sb[t + 4];
+                #pragma unroll
+                for (int wm = 0; wm < 2; ++wm) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(acc[wm][wn][0]), "=f"(acc[wm][wn][1]),
+                          "=f"(acc[wm][wn][2]), "=f"(acc[wm][wn][3])
+                        : "r"(af[wm][0]), "r"(af[wm][1]), "r"(af[wm][2]), "r"(af[wm][3]),
+                          "r"(b0), "r"(b1),
+                          "f"(acc[wm][wn][0]), "f"(acc[wm][wn][1]),
+                          "f"(acc[wm][wn][2]), "f"(acc[wm][wn][3]));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool aligned_pair = (((col_off & 1) == 0) && ((ldc & 1) == 0));
+    #pragma unroll
+    for (int wn = 0; wn < 4; ++wn) {
+        const int c0 = cta_n + warp_n * 32 + wn * 8 + t * 2;
+        const int c1 = c0 + 1;
+        const bool v0 = (c0 < N_slice);
+        const bool v1 = (c1 < N_slice);
+        const float b0 = (d_bias && v0) ? __ldg(d_bias + c0) : 0.0f;
+        const float b1 = (d_bias && v1) ? __ldg(d_bias + c1) : 0.0f;
+
+        #pragma unroll
+        for (int wm = 0; wm < 2; ++wm) {
+            const int r0 = cta_m + warp_m * 32 + wm * 16 + g;
+            const int r1 = r0 + 8;
+
+            if (r0 < M) {
+                float x0 = acc[wm][wn][0] + b0;
+                float x1 = acc[wm][wn][1] + b1;
+                if constexpr (APPLY_GELU) {
+                    x0 = muse_gelu_erf_dev(x0);
+                    x1 = muse_gelu_erf_dev(x1);
+                }
+                const size_t idx0 = static_cast<size_t>(r0) * ldc + col_off + c0;
+                if constexpr (OUT_F16) {
+                    __half* dst = static_cast<__half*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        const __half2 h2 = __floats2half2_rn(x0, x1);
+                        uint32_t u;
+                        std::memcpy(&u, &h2, 4);
+                        *reinterpret_cast<uint32_t*>(dst + idx0) = u;
+                    } else {
+                        if (v0) dst[idx0] = __float2half(x0);
+                        if (v1) dst[idx0 + 1] = __float2half(x1);
+                    }
+                } else {
+                    float* dst = static_cast<float*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        if constexpr (ACCUM_C) {
+                            const float2 prev = *reinterpret_cast<const float2*>(dst + idx0);
+                            *reinterpret_cast<float2*>(dst + idx0) = make_float2(prev.x + x0, prev.y + x1);
+                        } else {
+                            *reinterpret_cast<float2*>(dst + idx0) = make_float2(x0, x1);
+                        }
+                    } else {
+                        if (v0) dst[idx0] = ACCUM_C ? (dst[idx0] + x0) : x0;
+                        if (v1) dst[idx0 + 1] = ACCUM_C ? (dst[idx0 + 1] + x1) : x1;
+                    }
+                }
+            }
+
+            if (r1 < M) {
+                float x2 = acc[wm][wn][2] + b0;
+                float x3 = acc[wm][wn][3] + b1;
+                if constexpr (APPLY_GELU) {
+                    x2 = muse_gelu_erf_dev(x2);
+                    x3 = muse_gelu_erf_dev(x3);
+                }
+                const size_t idx2 = static_cast<size_t>(r1) * ldc + col_off + c0;
+                if constexpr (OUT_F16) {
+                    __half* dst = static_cast<__half*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        const __half2 h2 = __floats2half2_rn(x2, x3);
+                        uint32_t u;
+                        std::memcpy(&u, &h2, 4);
+                        *reinterpret_cast<uint32_t*>(dst + idx2) = u;
+                    } else {
+                        if (v0) dst[idx2] = __float2half(x2);
+                        if (v1) dst[idx2 + 1] = __float2half(x3);
+                    }
+                } else {
+                    float* dst = static_cast<float*>(C_out);
+                    if (v0 && v1 && aligned_pair) {
+                        if constexpr (ACCUM_C) {
+                            const float2 prev = *reinterpret_cast<const float2*>(dst + idx2);
+                            *reinterpret_cast<float2*>(dst + idx2) = make_float2(prev.x + x2, prev.y + x3);
+                        } else {
+                            *reinterpret_cast<float2*>(dst + idx2) = make_float2(x2, x3);
+                        }
+                    } else {
+                        if (v0) dst[idx2] = ACCUM_C ? (dst[idx2] + x2) : x2;
+                        if (v1) dst[idx2 + 1] = ACCUM_C ? (dst[idx2 + 1] + x3) : x3;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Exact Channel-Outer Pixel-Shuffle -> FP16:
+// Row-major [n_out, D * ds2]: out[o, c * ds2 + s] = x_raster[ds_perm[o * ds2 + s], c]
+__global__ void __launch_bounds__(256) kernel_muse_pixel_shuffle_f16(
+    const float* __restrict__ d_x_raster, // [n_tok, D]
+    const int32_t* __restrict__ d_ds_perm, // [n_out * ds2]
+    __half* __restrict__ d_out_f16,       // [n_out, D * ds2]
+    int n_out, int D, int ds2) {
+    const int o = static_cast<int>(blockIdx.x);
+    if (o >= n_out) return;
+
+    __half* dst = d_out_f16 + static_cast<size_t>(o) * static_cast<size_t>(D * ds2);
+    const int32_t* perm_o = d_ds_perm + static_cast<size_t>(o) * static_cast<size_t>(ds2);
+
+    if (ds2 == 4) {
+        const float* r0 = d_x_raster + static_cast<size_t>(perm_o[0]) * D;
+        const float* r1 = d_x_raster + static_cast<size_t>(perm_o[1]) * D;
+        const float* r2 = d_x_raster + static_cast<size_t>(perm_o[2]) * D;
+        const float* r3 = d_x_raster + static_cast<size_t>(perm_o[3]) * D;
+        uint2* dst4 = reinterpret_cast<uint2*>(dst);
+        for (int c = threadIdx.x; c < D; c += blockDim.x) {
+            dst4[c] = pack_f4_to_h4(__ldg(r0 + c), __ldg(r1 + c), __ldg(r2 + c), __ldg(r3 + c));
+        }
+        return;
+    }
+
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        for (int s = 0; s < ds2; ++s) {
+            const int src_tok = perm_o[s];
+            dst[static_cast<size_t>(c) * ds2 + s] =
+                __float2half(d_x_raster[static_cast<size_t>(src_tok) * D + c]);
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
 // Image & Audio File Loaders
 // ============================================================================
 
+static bool decode_base64_bytes(const std::string& b64, std::vector<uint8_t>& out) {
+    auto val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+' || c == '-') return 62;
+        if (c == '/' || c == '_') return 63;
+        return -1;
+    };
+    out.clear();
+    out.reserve((b64.size() * 3) / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : b64) {
+        if (c == '=' || c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+        const int v = val(c);
+        if (v < 0) return false;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    }
+    return !out.empty();
+}
+
+static Status decode_image_bytes(const uint8_t* data, size_t size, const std::string& label, ImageData& out) {
+    if (!data || size < 2) return Status::Error(2, "Empty image data: " + label);
+
+    if (data[0] == 'P' && data[1] == '6') {
+        size_t pos = 2;
+        auto skip_ws_comments = [&]() {
+            while (pos < size) {
+                if (data[pos] == '#') {
+                    while (pos < size && data[pos] != '\n') ++pos;
+                } else if (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+                    ++pos;
+                } else {
+                    break;
+                }
+            }
+        };
+        auto read_int = [&](int& v) -> bool {
+            skip_ws_comments();
+            if (pos >= size || data[pos] < '0' || data[pos] > '9') return false;
+            int val = 0;
+            while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+                val = val * 10 + (data[pos] - '0');
+                ++pos;
+            }
+            v = val;
+            return true;
+        };
+        int w = 0, h = 0, maxv = 255;
+        if (!read_int(w) || !read_int(h) || !read_int(maxv) || pos >= size) {
+            return Status::Error(2, "Invalid PPM header");
+        }
+        ++pos; // single whitespace separator after maxv
+        const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
+        if (w <= 0 || h <= 0 || pos + need > size) return Status::Error(2, "Invalid PPM dimensions or truncated payload");
+        out.width = w;
+        out.height = h;
+        out.rgb.resize(need);
+        const float inv = 1.0f / static_cast<float>(std::max(1, maxv));
+        for (size_t i = 0; i < need; ++i) out.rgb[i] = static_cast<float>(data[pos + i]) * inv;
+        return Status::Ok();
+    }
+
+    if (data[0] == 'B' && data[1] == 'M' && size >= 54) {
+        uint32_t data_off = 0;
+        int32_t w = 0, h = 0;
+        uint16_t bpp = 0;
+        std::memcpy(&data_off, data + 10, 4);
+        std::memcpy(&w, data + 18, 4);
+        std::memcpy(&h, data + 22, 4);
+        std::memcpy(&bpp, data + 28, 2);
+        const bool top_down = (h < 0);
+        h = std::abs(h);
+        if (w <= 0 || h <= 0 || (bpp != 24 && bpp != 32)) {
+            return Status::Error(3, "Unsupported BMP format");
+        }
+        const int ch = bpp / 8;
+        const size_t row_stride = ((static_cast<size_t>(w) * ch) + 3) & ~size_t(3);
+        if (static_cast<size_t>(data_off) + static_cast<size_t>(h) * row_stride > size) {
+            return Status::Error(3, "Truncated BMP payload");
+        }
+        out.width = w;
+        out.height = h;
+        out.rgb.resize(static_cast<size_t>(w) * h * 3);
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = data + data_off + static_cast<size_t>(y) * row_stride;
+            const int dst_y = top_down ? y : (h - 1 - y);
+            for (int x = 0; x < w; ++x) {
+                const size_t o = (static_cast<size_t>(dst_y) * w + x) * 3;
+                out.rgb[o + 0] = row[x * ch + 2] / 255.0f;
+                out.rgb[o + 1] = row[x * ch + 1] / 255.0f;
+                out.rgb[o + 2] = row[x * ch + 0] / 255.0f;
+            }
+        }
+        return Status::Ok();
+    }
+
+#ifdef _WIN32
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) {
+        return Status::Error(4, "WIC factory creation failed");
+    }
+
+    IWICStream* wic_stream = nullptr;
+    hr = factory->CreateStream(&wic_stream);
+    if (SUCCEEDED(hr) && wic_stream) {
+        hr = wic_stream->InitializeFromMemory(const_cast<BYTE*>(reinterpret_cast<const BYTE*>(data)),
+                                              static_cast<DWORD>(size));
+    }
+
+    IWICBitmapDecoder* decoder = nullptr;
+    if (SUCCEEDED(hr) && wic_stream) {
+        hr = factory->CreateDecoderFromStream(wic_stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder);
+    }
+    if (FAILED(hr) || !decoder) {
+        if (wic_stream) wic_stream->Release();
+        factory->Release();
+        return Status::Error(5, "WIC failed to decode image stream: " + label);
+    }
+
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    hr = decoder->GetFrame(0, &frame);
+    if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(&conv);
+    if (SUCCEEDED(hr)) {
+        hr = conv->Initialize(frame, GUID_WICPixelFormat24bppRGB, WICBitmapDitherTypeNone,
+                              nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    }
+    if (SUCCEEDED(hr)) {
+        UINT w = 0, h = 0;
+        conv->GetSize(&w, &h);
+        std::vector<uint8_t> raw(static_cast<size_t>(w) * h * 3);
+        hr = conv->CopyPixels(nullptr, w * 3, static_cast<UINT>(raw.size()), raw.data());
+        if (SUCCEEDED(hr)) {
+            out.width = static_cast<int>(w);
+            out.height = static_cast<int>(h);
+            out.rgb.resize(raw.size());
+            constexpr float INV_255 = 1.0f / 255.0f;
+            for (size_t i = 0; i < raw.size(); ++i) out.rgb[i] = static_cast<float>(raw[i]) * INV_255;
+        }
+    }
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    decoder->Release();
+    if (wic_stream) wic_stream->Release();
+    factory->Release();
+    return SUCCEEDED(hr) ? Status::Ok() : Status::Error(6, "WIC pixel copy failed");
+#else
+    return Status::Error(4, "Unsupported image format in memory buffer (use PPM/BMP on Linux): " + label);
+#endif
+}
+
 Status load_image_file(const std::string& path, ImageData& out) {
+    // Support standard OpenAI Vision data URIs ("data:image/<fmt>;base64,<payload>") natively!
+    if (path.rfind("data:", 0) == 0) {
+        const size_t comma = path.find(',');
+        if (comma == std::string::npos || path.find(";base64") == std::string::npos ||
+            path.find(";base64") > comma) {
+            return Status::Error(1, "Unsupported image data URI (expected base64 payload)");
+        }
+        std::vector<uint8_t> raw_bytes;
+        if (!decode_base64_bytes(path.substr(comma + 1), raw_bytes)) {
+            return Status::Error(1, "Invalid base64 image data URI");
+        }
+        return decode_image_bytes(raw_bytes.data(), raw_bytes.size(), "data-uri", out);
+    }
+
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return Status::Error(1, "Cannot open image file: " + path);
 
@@ -2461,6 +3835,9 @@ void Gemma4Multimodal::unload() {
 
     has_vision_ = false;
     has_audio_ = false;
+    is_muse_glimmer_ = false;
+    muse_swap_pos_wh_ = false;
+    muse_stream_host_ = false;
 }
 
 Gemma4Multimodal::ClampRange Gemma4Multimodal::read_clamp(const std::string& prefix) const {
@@ -2604,6 +3981,86 @@ Status Gemma4Multimodal::load(const std::string& mmproj_gguf_path) {
     unload();
     Status st = gguf_.open(mmproj_gguf_path);
     if (!st) return st;
+
+    const std::string proj_type = gguf_.get_str("clip.vision.projector_type", "");
+    if (proj_type == "muse-glimmer-1.5" || proj_type == "muse-glimmer") {
+        is_muse_glimmer_   = true;
+        muse_swap_pos_wh_  = (proj_type == "muse-glimmer");
+        muse_stream_host_  = true;
+        has_vision_        = true;
+        has_audio_         = false;
+
+        proj_dim_           = static_cast<int>(gguf_.get_u32("clip.vision.projection_dim", 6656));
+        v_img_size_         = static_cast<int>(gguf_.get_u32("clip.vision.image_size", 896));
+        v_patch_size_       = static_cast<int>(gguf_.get_u32("clip.vision.patch_size", 14));
+        v_embd_             = static_cast<int>(gguf_.get_u32("clip.vision.embedding_length", 1536));
+        v_ffn_              = static_cast<int>(gguf_.get_u32("clip.vision.feed_forward_length", 8960));
+        v_layers_           = static_cast<int>(gguf_.get_u32("clip.vision.block_count", 50));
+        v_heads_            = static_cast<int>(gguf_.get_u32("clip.vision.attention.head_count", 16));
+        v_merge_            = static_cast<int>(gguf_.get_u32("clip.vision.spatial_merge_size", 2));
+        v_eps_              = gguf_.get_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+        muse_sparse_factor_ = 4;
+        muse_rope_theta_    = 10000.0f;
+        muse_max_tokens_    = 1024;
+
+        v_img_mean_[0] = v_img_mean_[1] = v_img_mean_[2] = 0.5f;
+        v_img_std_[0]  = v_img_std_[1]  = v_img_std_[2]  = 0.5f;
+        if (const GGUFValue* mv = gguf_.find_kv("clip.vision.image_mean"); mv && mv->arr_f32.size() >= 3) {
+            for (int c = 0; c < 3; ++c) v_img_mean_[c] = mv->arr_f32[static_cast<size_t>(c)];
+        }
+        if (const GGUFValue* sv = gguf_.find_kv("clip.vision.image_std"); sv && sv->arr_f32.size() >= 3) {
+            for (int c = 0; c < 3; ++c) v_img_std_[c] = sv->arr_f32[static_cast<size_t>(c)];
+        }
+
+        if (v_patch_size_ <= 0 || v_merge_ <= 0 || v_heads_ <= 0 || v_embd_ <= 0 ||
+            (v_embd_ % v_heads_) != 0 || (v_embd_ / v_heads_) > 128 || v_layers_ <= 0) {
+            unload();
+            return Status::Error(2, "Invalid Muse-Glimmer vision hyperparameters in mmproj");
+        }
+
+        auto require_tensor = [&](const std::string& name) -> const TensorMeta* {
+            return gguf_.find_tensor(name);
+        };
+        const char* top_req[] = {
+            "v.patch_embd.weight", "v.position_embd.weight",
+            "v.pre_ln.weight", "v.pre_ln.bias",
+            "v.post_ln.weight", "v.post_ln.bias",
+            "mm.0.weight", "mm.1.weight", "mm.2.weight"
+        };
+        for (const char* tname : top_req) {
+            if (!require_tensor(tname)) {
+                unload();
+                return Status::Error(3, std::string("Missing required Muse-Glimmer mmproj tensor: ") + tname);
+            }
+        }
+        const TensorMeta* pos_tm = gguf_.find_tensor("v.position_embd.weight");
+        const int pos_n = static_cast<int>(pos_tm->dims[1]);
+        const int pos_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(pos_n))));
+        if (static_cast<int>(pos_tm->dims[0]) != v_embd_ || pos_side * pos_side != pos_n || pos_side <= 0) {
+            unload();
+            return Status::Error(3, "Invalid v.position_embd.weight shape in Muse-Glimmer mmproj");
+        }
+        for (int il = 0; il < v_layers_; ++il) {
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            const char* blk_req[] = {
+                "ln1.weight", "ln1.bias",
+                "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_out.weight",
+                "ln2.weight", "ln2.bias",
+                "ffn_up.weight", "ffn_down.weight"
+            };
+            for (const char* suffix : blk_req) {
+                if (!require_tensor(p + suffix)) {
+                    unload();
+                    return Status::Error(3, "Missing required Muse-Glimmer block tensor: " + p + suffix);
+                }
+            }
+        }
+
+        // ZERO PERSISTENT VRAM & ZERO cuBLAS: keep 1.96 GiB Q8_0 GGUF mmap'd in host RAM
+        // and never load CUDA 13.5 cuBLAS/cuBLASLt fatbins (~200-350 MiB VRAM)!
+        out_pool_ = std::make_shared<CudaBufferPool>();
+        return Status::Ok();
+    }
 
     has_vision_ = gguf_.get_bool("clip.has_vision_encoder", false);
     has_audio_  = gguf_.get_bool("clip.has_audio_encoder", false);
@@ -3801,6 +5258,7 @@ Status Gemma4Multimodal::encode_image(const ImageData& img,
     if (img.width <= 0 || img.height <= 0 || img.rgb.empty()) {
         return Status::Error(2, "Invalid empty ImageData");
     }
+    if (is_muse_glimmer_) return encode_image_muse_glimmer(img, stream, out);
     if (!fast_gpu_ready_) return encode_image_fallback(img, stream, out);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -4127,6 +5585,1028 @@ Status Gemma4Multimodal::encode_image_fallback(const ImageData& img,
     } catch (const std::exception& e) {
         return Status::Error(10, e.what());
     }
+    const auto t1 = std::chrono::steady_clock::now();
+    out.encode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return Status::Ok();
+}
+
+// ============================================================================
+// Muse-Glimmer / Muse-Glimmer-1.5 Zero-cuBLAS, Sub-45 MiB Transient VRAM ViT
+// ============================================================================
+
+Status Gemma4Multimodal::encode_image_muse_glimmer(const ImageData& img,
+                                                   cudaStream_t stream,
+                                                   MultimodalEmbeddings& out) {
+    if (!is_muse_glimmer_ || !has_vision_) {
+        return Status::Error(1, "Muse-Glimmer vision encoder not loaded");
+    }
+    if (img.width <= 0 || img.height <= 0 ||
+        img.rgb.size() < static_cast<size_t>(img.width) * img.height * 3) {
+        return Status::Error(2, "Invalid ImageData for Muse-Glimmer vision encoder");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        const int P   = v_patch_size_;
+        const int ds  = v_merge_;
+        const int ds2 = ds * ds;
+        const int D   = v_embd_;
+        const int FFN = v_ffn_;
+        const int H   = v_heads_;
+        const int hd  = D / H;
+        const int patch_hw = P * ds;
+        const int max_tokens = muse_read_env_max_tokens(muse_max_tokens_);
+
+        // Step A: Aspect-ratio preserving grid size + separable Lanczos-3 resize + mean/std normalize
+        const MuseGridSize target = muse_glimmer_grid_size(img.width, img.height, patch_hw, max_tokens);
+        const int target_w = target.width;
+        const int target_h = target.height;
+        const int grid_w   = target_w / P;
+        const int grid_h   = target_h / P;
+        const int n_tok    = grid_w * grid_h;
+        const int n_out    = (grid_w / ds) * (grid_h / ds);
+        if (n_tok <= 0 || n_out <= 0 || (grid_w % ds) != 0 || (grid_h % ds) != 0) {
+            return Status::Error(3, "Invalid Muse-Glimmer resized patch grid dimensions");
+        }
+
+        std::vector<float> norm_rgb = muse_resize_lanczos3_rgb(
+            img.rgb.data(), img.width, img.height, target_w, target_h);
+        const float inv_std[3] = {
+            (v_img_std_[0] != 0.0f) ? (1.0f / v_img_std_[0]) : 1.0f,
+            (v_img_std_[1] != 0.0f) ? (1.0f / v_img_std_[1]) : 1.0f,
+            (v_img_std_[2] != 0.0f) ? (1.0f / v_img_std_[2]) : 1.0f
+        };
+        const size_t n_pix = static_cast<size_t>(target_w) * target_h;
+        for (size_t i = 0; i < n_pix; ++i) {
+            norm_rgb[i * 3 + 0] = (norm_rgb[i * 3 + 0] - v_img_mean_[0]) * inv_std[0];
+            norm_rgb[i * 3 + 1] = (norm_rgb[i * 3 + 1] - v_img_mean_[1]) * inv_std[1];
+            norm_rgb[i * 3 + 2] = (norm_rgb[i * 3 + 2] - v_img_mean_[2]) * inv_std[2];
+        }
+
+        // Step C (Host precompute): Exact sp_perm, inv_perm, 1-indexed rpos_w/rpos_h, sp_slens, ds_perm
+        const TensorMeta* pos_tm = gguf_.find_tensor("v.position_embd.weight");
+        const int n_per_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(pos_tm->dims[1]))));
+        const int win = n_per_side;
+        const int nwin_h = (grid_h + win - 1) / win;
+        const int nwin_w = (grid_w + win - 1) / win;
+
+        std::vector<int32_t> sp_perm;
+        sp_perm.reserve(static_cast<size_t>(n_tok));
+        std::vector<int> sp_slens;
+        for (int wy = 0; wy < nwin_h; ++wy) {
+            for (int wx = 0; wx < nwin_w; ++wx) {
+                int cnt = 0;
+                for (int hh = 0; hh < win; ++hh) {
+                    for (int ww = 0; ww < win; ++ww) {
+                        const int gy = wy * win + hh;
+                        const int gx = wx * win + ww;
+                        if (gy < grid_h && gx < grid_w) {
+                            sp_perm.push_back(gy * grid_w + gx);
+                            ++cnt;
+                        }
+                    }
+                }
+                if (cnt > 0) sp_slens.push_back(cnt);
+            }
+        }
+
+        std::vector<int32_t> rpos_w(static_cast<size_t>(n_tok));
+        std::vector<int32_t> rpos_h(static_cast<size_t>(n_tok));
+        std::vector<int32_t> inv_perm(static_cast<size_t>(n_tok));
+        for (int i = 0; i < n_tok; ++i) {
+            const int orig = sp_perm[static_cast<size_t>(i)];
+            rpos_w[static_cast<size_t>(i)] = (orig % grid_w) + 1;
+            rpos_h[static_cast<size_t>(i)] = (orig / grid_w) + 1;
+            inv_perm[static_cast<size_t>(orig)] = i;
+        }
+
+        std::vector<int32_t> ds_perm;
+        ds_perm.reserve(static_cast<size_t>(n_out) * ds2);
+        for (int oy = 0; oy < grid_h / ds; ++oy) {
+            for (int ox = 0; ox < grid_w / ds; ++ox) {
+                for (int ry = 0; ry < ds; ++ry) {
+                    for (int rx = 0; rx < ds; ++rx) {
+                        ds_perm.push_back((oy * ds + ry) * grid_w + (ox * ds + rx));
+                    }
+                }
+            }
+        }
+
+        struct LayerTensors {
+            const TensorMeta* w_q = nullptr;    const TensorMeta* b_q = nullptr;
+            const TensorMeta* w_k = nullptr;    const TensorMeta* b_k = nullptr;
+            const TensorMeta* w_v = nullptr;    const TensorMeta* b_v = nullptr;
+            const TensorMeta* w_o = nullptr;    const TensorMeta* b_o = nullptr;
+            const TensorMeta* w_up = nullptr;   const TensorMeta* b_up = nullptr;
+            const TensorMeta* w_dn = nullptr;   const TensorMeta* b_dn = nullptr;
+            const TensorMeta* ln1_w = nullptr;  const TensorMeta* ln1_b = nullptr;
+            const TensorMeta* ln2_w = nullptr;  const TensorMeta* ln2_b = nullptr;
+        };
+
+        std::vector<LayerTensors> layers(static_cast<size_t>(v_layers_));
+        for (int il = 0; il < v_layers_; ++il) {
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            auto& lm = layers[static_cast<size_t>(il)];
+            lm.w_q   = gguf_.find_tensor(p + "attn_q.weight");   lm.b_q   = gguf_.find_tensor(p + "attn_q.bias");
+            lm.w_k   = gguf_.find_tensor(p + "attn_k.weight");   lm.b_k   = gguf_.find_tensor(p + "attn_k.bias");
+            lm.w_v   = gguf_.find_tensor(p + "attn_v.weight");   lm.b_v   = gguf_.find_tensor(p + "attn_v.bias");
+            lm.w_o   = gguf_.find_tensor(p + "attn_out.weight"); lm.b_o   = gguf_.find_tensor(p + "attn_out.bias");
+            lm.w_up  = gguf_.find_tensor(p + "ffn_up.weight");   lm.b_up  = gguf_.find_tensor(p + "ffn_up.bias");
+            lm.w_dn  = gguf_.find_tensor(p + "ffn_down.weight"); lm.b_dn  = gguf_.find_tensor(p + "ffn_down.bias");
+            lm.ln1_w = gguf_.find_tensor(p + "ln1.weight");      lm.ln1_b = gguf_.find_tensor(p + "ln1.bias");
+            lm.ln2_w = gguf_.find_tensor(p + "ln2.weight");      lm.ln2_b = gguf_.find_tensor(p + "ln2.bias");
+        }
+
+        const TensorMeta* mm0_w = gguf_.find_tensor("mm.0.weight");
+        const TensorMeta* mm0_b = gguf_.find_tensor("mm.0.bias");
+        const TensorMeta* mm1_w = gguf_.find_tensor("mm.1.weight");
+        const TensorMeta* mm1_b = gguf_.find_tensor("mm.1.bias");
+        const TensorMeta* mm2_w = gguf_.find_tensor("mm.2.weight");
+        const TensorMeta* mm2_b = gguf_.find_tensor("mm.2.bias");
+
+        // Pack offsets for the 10 tiny F32 norm/bias vectors per layer (~92 KiB total!)
+        const size_t vec_off_ln1w = 0;
+        const size_t vec_off_ln1b = align256(vec_off_ln1w + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_ln2w = align256(vec_off_ln1b + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_ln2b = align256(vec_off_ln2w + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_bq   = align256(vec_off_ln2b + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_bk   = align256(vec_off_bq   + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_bv   = align256(vec_off_bk   + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_bo   = align256(vec_off_bv   + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_bup  = align256(vec_off_bo   + static_cast<size_t>(D) * sizeof(float));
+        const size_t vec_off_bdn  = align256(vec_off_bup  + static_cast<size_t>(FFN) * sizeof(float));
+        const size_t layer_vec_bytes = align256(vec_off_bdn + static_cast<size_t>(D) * sizeof(float));
+
+        // Sub-45 MiB Total Peak Transient VRAM at n_tok = 1024 with 1.0x Single-Pass K-Split FFN:
+        //   2 x 8.0 MiB GPU ping-pong (16.0 MiB) + d_x/d_x2/d_norm_f16 (15.0 MiB) + d_shared (9.0 MiB) = ~40.2 MiB!
+        //   4 x 8.0 MiB HOST pinned slots (0 bytes VRAM!) filled by 4 parallel CPU threads overlapped with PCIe + TC!
+        constexpr size_t STAGE_SLOT_BYTES = 8ULL * 1024 * 1024;
+        const size_t x_bytes        = static_cast<size_t>(n_tok) * D * sizeof(float);
+        const size_t norm_f16_bytes = static_cast<size_t>(n_tok) * D * sizeof(__half);
+        const size_t qkv_bytes      = static_cast<size_t>(3) * n_tok * D * sizeof(__half);
+
+        // Check if exact K-split FFN applies (Q8_0 or F16 weights, FFN multiple of 32):
+        //   Y_ffn = sum_p W_down[:, k0..k0+kc] @ gelu_erf(W_up[k0..k0+kc, :] @ X_norm)
+        //   At FFN=8960, D=1536: 2 chunks of 4480 -> H_p is 8.75 MiB <= 9.0 MiB qkv_bytes @ n_tok=1024
+        //   (and 35.0 MiB <= 36.0 MiB @ n_tok=4096!), transferring 100% of weights EXACTLY ONCE (saves 1.46 GiB PCIe!)
+        bool can_ksplit_ffn = (v_layers_ > 0) && ((FFN & 31) == 0);
+        for (int il = 0; il < v_layers_ && can_ksplit_ffn; ++il) {
+            const DType dt_u = layers[static_cast<size_t>(il)].w_up->dtype;
+            const DType dt_d = layers[static_cast<size_t>(il)].w_dn->dtype;
+            if ((dt_u != DType::Q8_0 && dt_u != DType::F16) ||
+                (dt_d != DType::Q8_0 && dt_d != DType::F16)) {
+                can_ksplit_ffn = false;
+            }
+        }
+
+        int ffn_k_chunks = 1;
+        int ffn_k_chunk_sz = FFN;
+        int ffn_m_tile = n_tok;
+        size_t shared_bytes = std::max(qkv_bytes, norm_rgb.size() * sizeof(float));
+        if (can_ksplit_ffn) {
+            size_t max_up_row_b = 0;
+            size_t max_dn_k_num = 34u;
+            size_t max_dn_k_den = 32u;
+            for (int il = 0; il < v_layers_; ++il) {
+                const TensorMeta* up_l = layers[static_cast<size_t>(il)].w_up;
+                const TensorMeta* dn_l = layers[static_cast<size_t>(il)].w_dn;
+                max_up_row_b = std::max(max_up_row_b, static_cast<size_t>(up_l->nbytes) / static_cast<size_t>(FFN));
+                if (dn_l->dtype == DType::F16) {
+                    max_dn_k_num = 2u;
+                    max_dn_k_den = 1u;
+                }
+            }
+            const size_t max_w_b = STAGE_SLOT_BYTES - 256u;
+            const int k_align = ((FFN & 63) == 0) ? 64 : 32;
+
+            ffn_k_chunks = 1;
+            while (ffn_k_chunks < 32) {
+                int kc = (FFN + ffn_k_chunks - 1) / ffn_k_chunks;
+                kc = ((kc + k_align - 1) / k_align) * k_align;
+                kc = std::min(kc, FFN);
+                const size_t h_bytes  = static_cast<size_t>(n_tok) * kc * sizeof(__half);
+                const size_t up_bytes = static_cast<size_t>(kc) * max_up_row_b;
+                const size_t dn_bytes = static_cast<size_t>(D) * (static_cast<size_t>(kc) / max_dn_k_den) * max_dn_k_num;
+                if (h_bytes <= shared_bytes && up_bytes <= max_w_b && dn_bytes <= max_w_b) {
+                    ffn_k_chunk_sz = kc;
+                    break;
+                }
+                ++ffn_k_chunks;
+            }
+            ffn_k_chunks = (FFN + ffn_k_chunk_sz - 1) / ffn_k_chunk_sz;
+            // Verify final chunk fits across all layers; if not, fall back to M-tiled path
+            const size_t final_h  = static_cast<size_t>(n_tok) * ffn_k_chunk_sz * sizeof(__half);
+            const size_t final_up = static_cast<size_t>(ffn_k_chunk_sz) * max_up_row_b;
+            const size_t final_dn = static_cast<size_t>(D) * (static_cast<size_t>(ffn_k_chunk_sz) / max_dn_k_den) * max_dn_k_num;
+            if (final_h > shared_bytes || final_up > max_w_b || final_dn > max_w_b) {
+                can_ksplit_ffn = false;
+            }
+        }
+        if (!can_ksplit_ffn) {
+            const int ffn_m_from_qkv = std::max(64, static_cast<int>(qkv_bytes / (static_cast<size_t>(FFN) * sizeof(__half))) & ~63);
+            ffn_m_tile = std::min(n_tok, std::max(512, ffn_m_from_qkv));
+            shared_bytes = std::max(shared_bytes, static_cast<size_t>(ffn_m_tile) * FFN * sizeof(__half));
+        }
+
+        CudaStream copy_stream;
+        copy_stream.create(cudaStreamNonBlocking);
+
+        // 4 host pinned slots (0 bytes VRAM!) + 2 GPU staging slots (16.0 MiB VRAM!)
+        PinnedBuffer h_stage[4];
+        for (int s = 0; s < 4; ++s) {
+            h_stage[s].allocate(STAGE_SLOT_BYTES);
+        }
+        CudaBuffer d_stage[2];
+        CudaEvent  ev_h2d_done[2];
+        CudaEvent  ev_comp_done[2];
+        for (int s = 0; s < 2; ++s) {
+            d_stage[s].allocate(STAGE_SLOT_BYTES);
+            ev_h2d_done[s].create(cudaEventDisableTiming);
+            ev_comp_done[s].create(cudaEventDisableTiming);
+        }
+
+        CudaBuffer d_x(x_bytes);
+        CudaBuffer d_x2(x_bytes);
+        CudaBuffer d_norm_f16(norm_f16_bytes);
+        CudaBuffer d_shared(shared_bytes);
+        CudaBuffer d_layer_vec(std::max(layer_vec_bytes, static_cast<size_t>(D) * 4 * sizeof(float)));
+        CudaBuffer d_w_f16_fallback; // Lazily allocated (<= 4 MiB) ONLY if a checkpoint has non-Q8_0/F16 weights!
+
+        // Pack all 5 small index arrays into ONE tiny contiguous GPU buffer (~20 KiB @ n_tok=1024)
+        const size_t idx_off_sp    = 0;
+        const size_t idx_off_inv   = align256(idx_off_sp  + static_cast<size_t>(n_tok) * sizeof(int32_t));
+        const size_t idx_off_rw    = align256(idx_off_inv + static_cast<size_t>(n_tok) * sizeof(int32_t));
+        const size_t idx_off_rh    = align256(idx_off_rw  + static_cast<size_t>(n_tok) * sizeof(int32_t));
+        const size_t idx_off_ds    = align256(idx_off_rh  + static_cast<size_t>(n_tok) * sizeof(int32_t));
+        const size_t idx_tot_bytes = align256(idx_off_ds  + static_cast<size_t>(n_out) * ds2 * sizeof(int32_t));
+        CudaBuffer d_idx_buf(idx_tot_bytes);
+        {
+            std::vector<uint8_t> h_idx(idx_tot_bytes, 0);
+            std::memcpy(h_idx.data() + idx_off_sp,  sp_perm.data(),  static_cast<size_t>(n_tok) * sizeof(int32_t));
+            std::memcpy(h_idx.data() + idx_off_inv, inv_perm.data(), static_cast<size_t>(n_tok) * sizeof(int32_t));
+            std::memcpy(h_idx.data() + idx_off_rw,  rpos_w.data(),   static_cast<size_t>(n_tok) * sizeof(int32_t));
+            std::memcpy(h_idx.data() + idx_off_rh,  rpos_h.data(),   static_cast<size_t>(n_tok) * sizeof(int32_t));
+            std::memcpy(h_idx.data() + idx_off_ds,  ds_perm.data(),  static_cast<size_t>(n_out) * ds2 * sizeof(int32_t));
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(d_idx_buf.data(), h_idx.data(), idx_tot_bytes,
+                                             cudaMemcpyHostToDevice, stream));
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        const int32_t* d_sp_perm  = reinterpret_cast<const int32_t*>(d_idx_buf.as<uint8_t>() + idx_off_sp);
+        const int32_t* d_inv_perm = reinterpret_cast<const int32_t*>(d_idx_buf.as<uint8_t>() + idx_off_inv);
+        const int32_t* d_rpos_w   = reinterpret_cast<const int32_t*>(d_idx_buf.as<uint8_t>() + idx_off_rw);
+        const int32_t* d_rpos_h   = reinterpret_cast<const int32_t*>(d_idx_buf.as<uint8_t>() + idx_off_rh);
+        const int32_t* d_ds_perm  = reinterpret_cast<const int32_t*>(d_idx_buf.as<uint8_t>() + idx_off_ds);
+
+        // Step B: Patch Conv3D (pt=2 -> w0 + w1) via direct sm_89 FP16 TC + Bilinear Pos Embd + sp_perm + v.pre_ln
+        // Reuses d_stage[0..1], d_shared, d_layer_vec -> ZERO extra transient VRAM!
+        {
+            const int k_patch = 3 * P * P;
+            const TensorMeta* pw0_tm = gguf_.find_tensor("v.patch_embd.weight");
+            const TensorMeta* pw1_tm = gguf_.find_tensor("v.patch_embd.weight.1");
+            const TensorMeta* pb_tm  = gguf_.find_tensor("v.patch_embd.bias");
+            const size_t n_pw = static_cast<size_t>(D) * k_patch;
+
+            std::vector<float> h_pw(n_pw);
+            host_copy_tensor_as_f32(gguf_.tensor_data(*pw0_tm), pw0_tm->dtype, h_pw.data(), n_pw);
+            if (pw1_tm) {
+                std::vector<float> h_pw1(n_pw);
+                host_copy_tensor_as_f32(gguf_.tensor_data(*pw1_tm), pw1_tm->dtype, h_pw1.data(), n_pw);
+                for (size_t i = 0; i < n_pw; ++i) h_pw[i] += h_pw1[i];
+            }
+
+            const size_t pw_f32_bytes = n_pw * sizeof(float);
+            const size_t pw_f16_bytes = n_pw * sizeof(__half);
+            if (pw_f32_bytes <= STAGE_SLOT_BYTES) {
+                std::memcpy(h_stage[1].data(), h_pw.data(), pw_f32_bytes);
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_stage[1].data(), h_stage[1].data(), pw_f32_bytes,
+                                                 cudaMemcpyHostToDevice, stream));
+                kernel_convert_f32_to_f16<<<static_cast<int>((n_pw + 255) / 256), 256, 0, stream>>>(
+                    d_stage[1].as<float>(), d_stage[0].as<__half>(), static_cast<int64_t>(n_pw));
+            } else {
+                CudaBuffer d_pw_tmp(pw_f32_bytes);
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_pw_tmp.data(), h_pw.data(), pw_f32_bytes,
+                                                 cudaMemcpyHostToDevice, stream));
+                kernel_convert_f32_to_f16<<<static_cast<int>((n_pw + 255) / 256), 256, 0, stream>>>(
+                    d_pw_tmp.as<float>(), d_stage[0].as<__half>(), static_cast<int64_t>(n_pw));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(d_shared.data(), norm_rgb.data(), norm_rgb.size() * sizeof(float),
+                                             cudaMemcpyHostToDevice, stream));
+            const size_t patch_f16_bytes = static_cast<size_t>(n_tok) * k_patch * sizeof(__half);
+            CudaBuffer d_patch_overflow;
+            __half* d_patch_f16 = nullptr;
+            if (patch_f16_bytes <= STAGE_SLOT_BYTES && pw_f16_bytes <= STAGE_SLOT_BYTES) {
+                d_patch_f16 = d_stage[1].as<__half>();
+            } else {
+                d_patch_overflow.allocate(patch_f16_bytes);
+                d_patch_f16 = d_patch_overflow.as<__half>();
+            }
+            kernel_muse_im2col_f16<<<n_tok, 256, 0, stream>>>(
+                d_shared.as<float>(), d_patch_f16, target_w, P, grid_w, n_tok);
+
+            const dim3 pgrid(static_cast<unsigned>((D + 63) / 64), static_cast<unsigned>((n_tok + 63) / 64));
+            kernel_muse_f16_gemm_tc_sm89<false, false, false><<<pgrid, 128, 0, stream>>>(
+                d_patch_f16, d_stage[0].as<__half>(), nullptr, d_x2.data(),
+                n_tok, D, k_patch, 0, D);
+
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            const size_t n_pos_elems = static_cast<size_t>(n_per_side) * n_per_side * D;
+            const size_t pos_bytes = n_pos_elems * sizeof(float);
+            CudaBuffer d_pos_overflow;
+            float* d_pos_tbl = nullptr;
+            if (pos_bytes <= STAGE_SLOT_BYTES) {
+                host_copy_tensor_as_f32(gguf_.tensor_data(*pos_tm), pos_tm->dtype, h_stage[0].as<float>(), n_pos_elems);
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_stage[0].data(), h_stage[0].data(), pos_bytes,
+                                                 cudaMemcpyHostToDevice, stream));
+                d_pos_tbl = d_stage[0].as<float>();
+            } else {
+                std::vector<float> h_pos(n_pos_elems);
+                host_copy_tensor_as_f32(gguf_.tensor_data(*pos_tm), pos_tm->dtype, h_pos.data(), n_pos_elems);
+                d_pos_overflow.allocate(pos_bytes);
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_pos_overflow.data(), h_pos.data(), pos_bytes,
+                                                 cudaMemcpyHostToDevice, stream));
+                d_pos_tbl = d_pos_overflow.as<float>();
+            }
+
+            const TensorMeta* pre_w = gguf_.find_tensor("v.pre_ln.weight");
+            const TensorMeta* pre_b = gguf_.find_tensor("v.pre_ln.bias");
+            float* h_vec = h_stage[1].as<float>();
+            host_copy_tensor_as_f32(gguf_.tensor_data(*pre_w), pre_w->dtype, h_vec, static_cast<size_t>(D));
+            host_copy_tensor_as_f32(gguf_.tensor_data(*pre_b), pre_b->dtype, h_vec + D, static_cast<size_t>(D));
+            if (pb_tm) {
+                host_copy_tensor_as_f32(gguf_.tensor_data(*pb_tm), pb_tm->dtype, h_vec + 2 * D, static_cast<size_t>(D));
+            }
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(d_layer_vec.data(), h_vec,
+                                             static_cast<size_t>(pb_tm ? 3 : 2) * D * sizeof(float),
+                                             cudaMemcpyHostToDevice, stream));
+
+            const float* d_pre_w = d_layer_vec.as<float>();
+            const float* d_pre_b = d_pre_w + D;
+            const float* d_pb    = pb_tm ? (d_pre_w + 2 * D) : nullptr;
+
+            kernel_muse_add_bilinear_pos<<<n_tok, 256, 0, stream>>>(
+                d_x2.as<float>(), d_pb, d_pos_tbl,
+                n_tok, grid_w, grid_h, n_per_side, D, muse_swap_pos_wh_ ? 1 : 0);
+
+            kernel_muse_gather_rows_f32<<<n_tok, 256, 0, stream>>>(
+                d_x2.as<float>(), d_sp_perm, d_x.as<float>(), n_tok, D);
+
+            kernel_muse_res_bias_layernorm<<<n_tok, 256, 0, stream>>>(
+                d_x.as<float>(), nullptr, nullptr, d_pre_w, d_pre_b,
+                d_x.as<float>(), nullptr, n_tok, D, v_eps_);
+
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        // Pre-pack all 50 layers' tiny norm/bias vectors (~4.5 MiB host RAM) so background threads have stable pointers
+        std::vector<uint8_t> h_all_vecs(static_cast<size_t>(v_layers_) * layer_vec_bytes, 0);
+        for (int il = 0; il < v_layers_; ++il) {
+            const auto& lm = layers[static_cast<size_t>(il)];
+            uint8_t* p = h_all_vecs.data() + static_cast<size_t>(il) * layer_vec_bytes;
+            host_copy_tensor_as_f32(gguf_.tensor_data(*lm.ln1_w), lm.ln1_w->dtype, reinterpret_cast<float*>(p + vec_off_ln1w), static_cast<size_t>(D));
+            host_copy_tensor_as_f32(gguf_.tensor_data(*lm.ln1_b), lm.ln1_b->dtype, reinterpret_cast<float*>(p + vec_off_ln1b), static_cast<size_t>(D));
+            host_copy_tensor_as_f32(gguf_.tensor_data(*lm.ln2_w), lm.ln2_w->dtype, reinterpret_cast<float*>(p + vec_off_ln2w), static_cast<size_t>(D));
+            host_copy_tensor_as_f32(gguf_.tensor_data(*lm.ln2_b), lm.ln2_b->dtype, reinterpret_cast<float*>(p + vec_off_ln2b), static_cast<size_t>(D));
+            if (lm.b_q)  host_copy_tensor_as_f32(gguf_.tensor_data(*lm.b_q),  lm.b_q->dtype,  reinterpret_cast<float*>(p + vec_off_bq),  static_cast<size_t>(D));
+            if (lm.b_k)  host_copy_tensor_as_f32(gguf_.tensor_data(*lm.b_k),  lm.b_k->dtype,  reinterpret_cast<float*>(p + vec_off_bk),  static_cast<size_t>(D));
+            if (lm.b_v)  host_copy_tensor_as_f32(gguf_.tensor_data(*lm.b_v),  lm.b_v->dtype,  reinterpret_cast<float*>(p + vec_off_bv),  static_cast<size_t>(D));
+            if (lm.b_o)  host_copy_tensor_as_f32(gguf_.tensor_data(*lm.b_o),  lm.b_o->dtype,  reinterpret_cast<float*>(p + vec_off_bo),  static_cast<size_t>(D));
+            if (lm.b_up) host_copy_tensor_as_f32(gguf_.tensor_data(*lm.b_up), lm.b_up->dtype, reinterpret_cast<float*>(p + vec_off_bup), static_cast<size_t>(FFN));
+            if (lm.b_dn) host_copy_tensor_as_f32(gguf_.tensor_data(*lm.b_dn), lm.b_dn->dtype, reinterpret_cast<float*>(p + vec_off_bdn), static_cast<size_t>(D));
+        }
+
+        // Balanced 64-aligned row slicing plan for <= 8.0 MiB streaming slots
+        struct RowSlicePlan {
+            int n_slices = 1;
+            int rows_per_slice = 0;
+            size_t row_bytes = 0;
+        };
+        auto plan_slices = [&](const TensorMeta* tm, size_t reserve_bytes = 0) -> RowSlicePlan {
+            const int N = static_cast<int>(tm->dims[1]);
+            const int K = static_cast<int>(tm->dims[0]);
+            const size_t w_bytes = static_cast<size_t>(tm->nbytes);
+            const size_t row_b = w_bytes / static_cast<size_t>(N);
+            size_t max_w_bytes = (STAGE_SLOT_BYTES > reserve_bytes + 256)
+                                     ? (STAGE_SLOT_BYTES - reserve_bytes - 256)
+                                     : (STAGE_SLOT_BYTES / 2);
+            if (tm->dtype != DType::Q8_0 && tm->dtype != DType::F16) {
+                const size_t max_rows_f16 = (4ULL * 1024 * 1024) / (static_cast<size_t>(K) * sizeof(__half));
+                max_w_bytes = std::min(max_w_bytes, std::max<size_t>(1, max_rows_f16) * row_b);
+            }
+            const int max_r = std::max(1, static_cast<int>(max_w_bytes / row_b));
+            if (max_r >= N) {
+                return {1, N, row_b};
+            }
+            const int n_sl = (N + max_r - 1) / max_r;
+            int rps = (N + n_sl - 1) / n_sl;
+            if (rps >= 64) {
+                const int r64 = ((rps + 63) & ~63);
+                if (static_cast<size_t>(r64) * row_b <= max_w_bytes) rps = r64;
+                else rps = (max_r & ~63);
+            }
+            rps = std::max(1, rps);
+            const int actual_sl = (N + rps - 1) / rps;
+            return {actual_sl, rps, row_b};
+        };
+
+        // 3-Stage Async Pipeline (4-thread CPU mmap->pinned copy || PCIe copy_stream DMA || sm_89 TC compute!)
+        struct HostCopyJob {
+            const uint8_t* src = nullptr;
+            int n_rows = 1;
+            size_t row_copy_bytes = 0;
+            size_t src_row_stride = 0;
+            const uint8_t* extra_src = nullptr;
+            size_t extra_bytes = 0;
+            size_t extra_off = 0;
+            size_t total_bytes = 0;
+        };
+
+        class HostStagePipeline {
+        public:
+            HostStagePipeline(const std::vector<HostCopyJob>& jobs,
+                              PinnedBuffer (&h_slots)[4],
+                              CudaBuffer (&d_slots)[2],
+                              CudaEvent (&ev_h2d)[2],
+                              CudaEvent (&ev_comp)[2],
+                              cudaStream_t copy_st)
+                : jobs_(jobs), h_slots_(h_slots), d_slots_(d_slots),
+                  ev_h2d_(ev_h2d), ev_comp_(ev_comp), copy_st_(copy_st) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                n_copy_threads_ = std::clamp<int>(static_cast<int>(hw >= 8 ? 4 : (hw >= 4 ? 2 : 1)), 1, 4);
+                for (int w = 1; w < n_copy_threads_; ++w) {
+                    copy_workers_.emplace_back([this, w]() { copy_worker_loop(w); });
+                }
+                producer_ = std::thread([this]() { producer_loop(); });
+            }
+
+            ~HostStagePipeline() {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    stop_ = true;
+                }
+                cv_.notify_all();
+                if (producer_.joinable()) producer_.join();
+                {
+                    std::lock_guard<std::mutex> lk(copy_mu_);
+                    copy_stop_ = true;
+                }
+                copy_cv_.notify_all();
+                for (auto& th : copy_workers_) {
+                    if (th.joinable()) th.join();
+                }
+            }
+
+            // Enqueues H2D DMA of `job_idx` into GPU slot `job_idx & 1` on copy_stream (non-blocking w.r.t. stream!)
+            int submit_dma(int job_idx) {
+                if (job_idx < 0 || job_idx >= static_cast<int>(jobs_.size())) return -1;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&]() { return filled_up_to_ > job_idx || stop_; });
+                }
+                const int dslot = job_idx & 1;
+                if (gpu_slot_job_[dslot] >= 0) {
+                    ev_h2d_[dslot].synchronize();
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        dma_done_up_to_ = std::max(dma_done_up_to_, gpu_slot_job_[dslot] + 1);
+                    }
+                    cv_.notify_all();
+                    ev_comp_[dslot].wait_on(copy_st_);
+                }
+                const auto& jb = jobs_[static_cast<size_t>(job_idx)];
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_slots_[dslot].data(),
+                                                 h_slots_[job_idx & 3].data(),
+                                                 jb.total_bytes,
+                                                 cudaMemcpyHostToDevice,
+                                                 copy_st_));
+                ev_h2d_[dslot].record(copy_st_);
+                gpu_slot_job_[dslot] = job_idx;
+                return dslot;
+            }
+
+            void mark_compute_done(int dslot, cudaStream_t comp_st) {
+                ev_comp_[dslot].record(comp_st);
+            }
+
+            void drain(cudaStream_t comp_st) {
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(comp_st));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(copy_st_));
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    dma_done_up_to_ = static_cast<int>(jobs_.size());
+                }
+                cv_.notify_all();
+            }
+
+        private:
+            void run_copy_shard(const HostCopyJob& jb, uint8_t* dst, int tid, int n_th) {
+                if (jb.n_rows == 1) {
+                    const size_t total = jb.row_copy_bytes;
+                    const size_t b0 = (total * static_cast<size_t>(tid)) / static_cast<size_t>(n_th);
+                    const size_t b1 = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_th);
+                    if (b1 > b0) std::memcpy(dst + b0, jb.src + b0, b1 - b0);
+                } else {
+                    const int r0 = (jb.n_rows * tid) / n_th;
+                    const int r1 = (jb.n_rows * (tid + 1)) / n_th;
+                    for (int r = r0; r < r1; ++r) {
+                        std::memcpy(dst + static_cast<size_t>(r) * jb.row_copy_bytes,
+                                    jb.src + static_cast<size_t>(r) * jb.src_row_stride,
+                                    jb.row_copy_bytes);
+                    }
+                }
+            }
+
+            void copy_worker_loop(int wid) {
+                uint64_t seen_gen = 0;
+                while (true) {
+                    std::unique_lock<std::mutex> lk(copy_mu_);
+                    copy_cv_.wait(lk, [&]() { return copy_stop_ || copy_gen_ > seen_gen; });
+                    if (copy_stop_) break;
+                    seen_gen = copy_gen_;
+                    const HostCopyJob jb = active_copy_job_;
+                    uint8_t* dst = active_copy_dst_;
+                    const int n_th = n_copy_threads_;
+                    lk.unlock();
+
+                    run_copy_shard(jb, dst, wid, n_th);
+
+                    if (copy_done_count_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_th - 1) {
+                        std::lock_guard<std::mutex> dlk(copy_mu_);
+                        copy_done_cv_.notify_one();
+                    }
+                }
+            }
+
+            void execute_job_parallel(const HostCopyJob& jb, uint8_t* dst) {
+                const size_t payload = static_cast<size_t>(jb.n_rows) * jb.row_copy_bytes;
+                if (n_copy_threads_ > 1 && payload >= 512ULL * 1024u) {
+                    {
+                        std::lock_guard<std::mutex> lk(copy_mu_);
+                        active_copy_job_ = jb;
+                        active_copy_dst_ = dst;
+                        copy_done_count_.store(0, std::memory_order_relaxed);
+                        ++copy_gen_;
+                    }
+                    copy_cv_.notify_all();
+                    run_copy_shard(jb, dst, 0, n_copy_threads_);
+                    std::unique_lock<std::mutex> lk(copy_mu_);
+                    copy_done_cv_.wait(lk, [&]() {
+                        return copy_done_count_.load(std::memory_order_acquire) == n_copy_threads_ - 1;
+                    });
+                } else {
+                    run_copy_shard(jb, dst, 0, 1);
+                }
+                if (jb.extra_src && jb.extra_bytes > 0) {
+                    std::memcpy(dst + jb.extra_off, jb.extra_src, jb.extra_bytes);
+                }
+            }
+
+            void producer_loop() {
+                const int n_jobs = static_cast<int>(jobs_.size());
+                int j = 0;
+                while (j < n_jobs) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_.wait(lk, [&]() { return stop_ || (j - dma_done_up_to_) < 4; });
+                        if (stop_) break;
+                    }
+                    execute_job_parallel(jobs_[static_cast<size_t>(j)], h_slots_[j & 3].as<uint8_t>());
+                    ++j;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        filled_up_to_ = j;
+                    }
+                    cv_.notify_all();
+                }
+            }
+
+            const std::vector<HostCopyJob>& jobs_;
+            PinnedBuffer (&h_slots_)[4];
+            CudaBuffer (&d_slots_)[2];
+            CudaEvent (&ev_h2d_)[2];
+            CudaEvent (&ev_comp_)[2];
+            cudaStream_t copy_st_;
+
+            int gpu_slot_job_[2] = {-1, -1};
+            std::mutex mu_;
+            std::condition_variable cv_;
+            int filled_up_to_ = 0;
+            int dma_done_up_to_ = 0;
+            bool stop_ = false;
+            std::thread producer_;
+
+            int n_copy_threads_ = 1;
+            std::mutex copy_mu_;
+            std::condition_variable copy_cv_;
+            std::condition_variable copy_done_cv_;
+            uint64_t copy_gen_ = 0;
+            bool copy_stop_ = false;
+            HostCopyJob active_copy_job_{};
+            uint8_t* active_copy_dst_ = nullptr;
+            std::atomic<int> copy_done_count_{0};
+            std::vector<std::thread> copy_workers_;
+        };
+
+        auto launch_tc_gemm_slice = [&](const void* d_w_slice, DType w_dtype,
+                                        const __half* d_a_f16, const float* d_bias_slice,
+                                        void* d_c_out, int M, int nr, int K,
+                                        int col_off, int ldc,
+                                        bool out_f16, bool apply_gelu, bool accum_c = false) {
+            if (w_dtype == DType::Q8_0 && (K & 31) == 0) {
+                if (M > 64) {
+                    const dim3 grid(static_cast<unsigned>((nr + 63) / 64), static_cast<unsigned>((M + 127) / 128));
+                    if (out_f16 && apply_gelu) {
+                        kernel_muse_q8_0_gemm_tc_sm89<128, true, true, false><<<grid, 256, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    } else if (out_f16) {
+                        kernel_muse_q8_0_gemm_tc_sm89<128, true, false, false><<<grid, 256, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    } else if (accum_c) {
+                        kernel_muse_q8_0_gemm_tc_sm89<128, false, false, true><<<grid, 256, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    } else {
+                        kernel_muse_q8_0_gemm_tc_sm89<128, false, false, false><<<grid, 256, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    }
+                } else {
+                    const dim3 grid(static_cast<unsigned>((nr + 63) / 64), static_cast<unsigned>((M + 63) / 64));
+                    if (out_f16 && apply_gelu) {
+                        kernel_muse_q8_0_gemm_tc_sm89<64, true, true, false><<<grid, 128, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    } else if (out_f16) {
+                        kernel_muse_q8_0_gemm_tc_sm89<64, true, false, false><<<grid, 128, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    } else if (accum_c) {
+                        kernel_muse_q8_0_gemm_tc_sm89<64, false, false, true><<<grid, 128, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    } else {
+                        kernel_muse_q8_0_gemm_tc_sm89<64, false, false, false><<<grid, 128, 0, stream>>>(
+                            d_a_f16, static_cast<const uint8_t*>(d_w_slice), d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                    }
+                }
+            } else {
+                const __half* d_w_f16_ptr = nullptr;
+                if (w_dtype == DType::F16) {
+                    d_w_f16_ptr = static_cast<const __half*>(d_w_slice);
+                } else {
+                    const size_t need_f16 = static_cast<size_t>(nr) * K * sizeof(__half);
+                    if (d_w_f16_fallback.size() < need_f16) d_w_f16_fallback.allocate(need_f16);
+                    kernels::dequantize_to_f16(d_w_slice, w_dtype, d_w_f16_fallback.data(), nr, K, stream);
+                    d_w_f16_ptr = d_w_f16_fallback.as<__half>();
+                }
+                const dim3 grid(static_cast<unsigned>((nr + 63) / 64), static_cast<unsigned>((M + 63) / 64));
+                if (out_f16 && apply_gelu) {
+                    kernel_muse_f16_gemm_tc_sm89<true, true, false><<<grid, 128, 0, stream>>>(
+                        d_a_f16, d_w_f16_ptr, d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                } else if (out_f16) {
+                    kernel_muse_f16_gemm_tc_sm89<true, false, false><<<grid, 128, 0, stream>>>(
+                        d_a_f16, d_w_f16_ptr, d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                } else if (accum_c) {
+                    kernel_muse_f16_gemm_tc_sm89<false, false, true><<<grid, 128, 0, stream>>>(
+                        d_a_f16, d_w_f16_ptr, d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                } else {
+                    kernel_muse_f16_gemm_tc_sm89<false, false, false><<<grid, 128, 0, stream>>>(
+                        d_a_f16, d_w_f16_ptr, d_bias_slice, d_c_out, M, nr, K, col_off, ldc);
+                }
+            }
+        };
+
+        auto append_row_slice_jobs = [&](std::vector<HostCopyJob>& jobs,
+                                         const TensorMeta* tm,
+                                         const uint8_t* extra0 = nullptr,
+                                         size_t extra0_bytes = 0) {
+            const RowSlicePlan plan = plan_slices(tm, extra0 ? extra0_bytes : 0u);
+            const int N = static_cast<int>(tm->dims[1]);
+            const uint8_t* base = gguf_.tensor_data(*tm);
+            for (int si = 0; si < plan.n_slices; ++si) {
+                const int r0 = si * plan.rows_per_slice;
+                const int nr = std::min(plan.rows_per_slice, N - r0);
+                HostCopyJob jb;
+                jb.src = base + static_cast<size_t>(r0) * plan.row_bytes;
+                jb.n_rows = 1;
+                jb.row_copy_bytes = static_cast<size_t>(nr) * plan.row_bytes;
+                jb.total_bytes = jb.row_copy_bytes;
+                if (si == 0 && extra0 && extra0_bytes > 0) {
+                    jb.extra_src = extra0;
+                    jb.extra_bytes = extra0_bytes;
+                    jb.extra_off = align256(jb.row_copy_bytes);
+                    jb.total_bytes = jb.extra_off + extra0_bytes;
+                }
+                jobs.push_back(jb);
+            }
+        };
+
+        // Step D: 50-Layer 3-Stage Async Streaming ViT (4-thread CPU || PCIe DMA || BM=128 sm_89 Q8_0 TC!)
+        {
+            std::vector<HostCopyJob> vit_jobs;
+            vit_jobs.reserve(static_cast<size_t>(v_layers_) * 10u);
+            for (int il = 0; il < v_layers_; ++il) {
+                const auto& lm = layers[static_cast<size_t>(il)];
+                const uint8_t* vec_ptr = h_all_vecs.data() + static_cast<size_t>(il) * layer_vec_bytes;
+                append_row_slice_jobs(vit_jobs, lm.w_q, vec_ptr, layer_vec_bytes);
+                append_row_slice_jobs(vit_jobs, lm.w_k);
+                append_row_slice_jobs(vit_jobs, lm.w_v);
+                append_row_slice_jobs(vit_jobs, lm.w_o);
+                if (can_ksplit_ffn) {
+                    const size_t up_row_b = static_cast<size_t>(lm.w_up->nbytes) / static_cast<size_t>(FFN);
+                    const size_t dn_row_b = static_cast<size_t>(lm.w_dn->nbytes) / static_cast<size_t>(D);
+                    const size_t dn_k_num = (lm.w_dn->dtype == DType::Q8_0) ? 34u : 2u;
+                    const size_t dn_k_den = (lm.w_dn->dtype == DType::Q8_0) ? 32u : 1u;
+                    const uint8_t* up_base = gguf_.tensor_data(*lm.w_up);
+                    const uint8_t* dn_base = gguf_.tensor_data(*lm.w_dn);
+                    for (int p = 0; p < ffn_k_chunks; ++p) {
+                        const int k0 = p * ffn_k_chunk_sz;
+                        const int kc = std::min(ffn_k_chunk_sz, FFN - k0);
+                        HostCopyJob ju;
+                        ju.src = up_base + static_cast<size_t>(k0) * up_row_b;
+                        ju.n_rows = 1;
+                        ju.row_copy_bytes = static_cast<size_t>(kc) * up_row_b;
+                        ju.total_bytes = ju.row_copy_bytes;
+                        vit_jobs.push_back(ju);
+
+                        HostCopyJob jd;
+                        jd.src = dn_base + (static_cast<size_t>(k0) / dn_k_den) * dn_k_num;
+                        jd.n_rows = D;
+                        jd.row_copy_bytes = (static_cast<size_t>(kc) / dn_k_den) * dn_k_num;
+                        jd.src_row_stride = dn_row_b;
+                        jd.total_bytes = static_cast<size_t>(D) * jd.row_copy_bytes;
+                        vit_jobs.push_back(jd);
+                    }
+                } else {
+                    for (int m0 = 0; m0 < n_tok; m0 += ffn_m_tile) {
+                        append_row_slice_jobs(vit_jobs, lm.w_up);
+                        append_row_slice_jobs(vit_jobs, lm.w_dn);
+                    }
+                }
+            }
+
+            HostStagePipeline pipe(vit_jobs, h_stage, d_stage, ev_h2d_done, ev_comp_done, copy_stream.get());
+            const int total_vit_jobs = static_cast<int>(vit_jobs.size());
+            int cur_job = 0;
+            int cur_dslot = (total_vit_jobs > 0) ? pipe.submit_dma(0) : -1;
+
+            auto consume_job_and_prefetch_next = [&](int& out_job_idx, int& out_dslot) {
+                out_job_idx = cur_job;
+                out_dslot = cur_dslot;
+                ev_h2d_done[out_dslot].wait_on(stream);
+                ++cur_job;
+                cur_dslot = (cur_job < total_vit_jobs) ? pipe.submit_dma(cur_job) : -1;
+            };
+
+            auto run_pipe_sliced_linear = [&](const TensorMeta* tm, const float* d_bias_full,
+                                              const __half* d_a_f16, void* d_c_out,
+                                              int M, int N, int K,
+                                              bool out_f16, bool apply_gelu,
+                                              size_t first_reserve = 0u,
+                                              int already_job = -1, int already_dslot = -1) {
+                const RowSlicePlan plan = plan_slices(tm, first_reserve);
+                for (int si = 0; si < plan.n_slices; ++si) {
+                    int j_idx = already_job;
+                    int dslot = already_dslot;
+                    if (si > 0 || j_idx < 0) {
+                        consume_job_and_prefetch_next(j_idx, dslot);
+                    }
+                    const int r0 = si * plan.rows_per_slice;
+                    const int nr = std::min(plan.rows_per_slice, N - r0);
+                    const float* d_b_sl = d_bias_full ? (d_bias_full + r0) : nullptr;
+                    launch_tc_gemm_slice(d_stage[dslot].data(), tm->dtype, d_a_f16, d_b_sl,
+                                         d_c_out, M, nr, K, r0, N, out_f16, apply_gelu, false);
+                    pipe.mark_compute_done(dslot, stream);
+                }
+            };
+
+            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+            __half* d_q_bh = d_shared.as<__half>();
+            __half* d_k_bh = d_q_bh + static_cast<size_t>(n_tok) * D;
+            __half* d_v_bh = d_k_bh + static_cast<size_t>(n_tok) * D;
+            __half* d_ffn_f16 = d_shared.as<__half>();
+
+            const uint8_t* dvp = d_layer_vec.as<uint8_t>();
+            const float* d_ln1w = reinterpret_cast<const float*>(dvp + vec_off_ln1w);
+            const float* d_ln1b = reinterpret_cast<const float*>(dvp + vec_off_ln1b);
+            const float* d_ln2w = reinterpret_cast<const float*>(dvp + vec_off_ln2w);
+            const float* d_ln2b = reinterpret_cast<const float*>(dvp + vec_off_ln2b);
+            const float* d_bq_p = reinterpret_cast<const float*>(dvp + vec_off_bq);
+            const float* d_bk_p = reinterpret_cast<const float*>(dvp + vec_off_bk);
+            const float* d_bv_p = reinterpret_cast<const float*>(dvp + vec_off_bv);
+            const float* d_bo_p = reinterpret_cast<const float*>(dvp + vec_off_bo);
+            const float* d_bup_p = reinterpret_cast<const float*>(dvp + vec_off_bup);
+            const float* d_bdn_p = reinterpret_cast<const float*>(dvp + vec_off_bdn);
+
+            for (int il = 0; il < v_layers_; ++il) {
+                const auto& lm = layers[static_cast<size_t>(il)];
+                const float* d_bq  = lm.b_q  ? d_bq_p  : nullptr;
+                const float* d_bk  = lm.b_k  ? d_bk_p  : nullptr;
+                const float* d_bv  = lm.b_v  ? d_bv_p  : nullptr;
+                const float* d_bo  = lm.b_o  ? d_bo_p  : nullptr;
+                const float* d_bup = lm.b_up ? d_bup_p : nullptr;
+                const float* d_bdn = lm.b_dn ? d_bdn_p : nullptr;
+
+                // Acquire layer Q slice 0 (+ 92 KiB layer norms/biases) & prefetch next slice immediately
+                int q0_job = -1, q0_slot = -1;
+                consume_job_and_prefetch_next(q0_job, q0_slot);
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_layer_vec.data(),
+                                                 d_stage[q0_slot].as<uint8_t>() + vit_jobs[static_cast<size_t>(q0_job)].extra_off,
+                                                 layer_vec_bytes, cudaMemcpyDeviceToDevice, stream));
+
+                // 1) Pre-attention LayerNorm -> d_norm_f16 [n_tok, D]
+                kernel_muse_res_bias_layernorm<<<n_tok, 256, 0, stream>>>(
+                    d_x.as<float>(), nullptr, nullptr, d_ln1w, d_ln1b,
+                    nullptr, d_norm_f16.as<__half>(), n_tok, D, v_eps_);
+
+                // 2) Q, K, V projections + bias + exact 2D pairwise RoPE + [H, n_tok, hd] FP16 transpose
+                const dim3 rope_grid(static_cast<unsigned>(n_tok), static_cast<unsigned>(H));
+                run_pipe_sliced_linear(lm.w_q, nullptr, d_norm_f16.as<__half>(), d_x2.data(),
+                                       n_tok, D, D, false, false, layer_vec_bytes, q0_job, q0_slot);
+                kernel_muse_bias_rope_transpose_f16<true><<<rope_grid, 128, 0, stream>>>(
+                    d_x2.as<float>(), d_bq, d_rpos_w, d_rpos_h, d_q_bh, n_tok, H, hd, muse_rope_theta_);
+
+                run_pipe_sliced_linear(lm.w_k, nullptr, d_norm_f16.as<__half>(), d_x2.data(),
+                                       n_tok, D, D, false, false);
+                kernel_muse_bias_rope_transpose_f16<true><<<rope_grid, 128, 0, stream>>>(
+                    d_x2.as<float>(), d_bk, d_rpos_w, d_rpos_h, d_k_bh, n_tok, H, hd, muse_rope_theta_);
+
+                run_pipe_sliced_linear(lm.w_v, nullptr, d_norm_f16.as<__half>(), d_x2.data(),
+                                       n_tok, D, D, false, false);
+                kernel_muse_bias_rope_transpose_f16<false><<<rope_grid, 128, 0, stream>>>(
+                    d_x2.as<float>(), d_bv, nullptr, nullptr, d_v_bh, n_tok, H, hd, muse_rope_theta_);
+
+                // 3) Exact Global or Block-Diagonal Sparse Window FlashAttention -> d_norm_f16 [n_tok, D]
+                const bool is_global = (il == v_layers_ - 1) || (((il + 1) % muse_sparse_factor_) == 0);
+                auto launch_attn_span = [&](int s_start, int s_end) {
+                    const int span_len = s_end - s_start;
+                    if (span_len <= 0) return;
+                    const dim3 agrid(static_cast<unsigned>((span_len + 3) / 4), static_cast<unsigned>(H));
+                    if (hd == 96) {
+                        kernel_muse_flash_attn_span_f16<96><<<agrid, 128, 0, stream>>>(
+                            d_q_bh, d_k_bh, d_v_bh, d_norm_f16.as<__half>(),
+                            n_tok, H, hd, s_start, s_end, attn_scale);
+                    } else {
+                        kernel_muse_flash_attn_span_f16<128><<<agrid, 128, 0, stream>>>(
+                            d_q_bh, d_k_bh, d_v_bh, d_norm_f16.as<__half>(),
+                            n_tok, H, hd, s_start, s_end, attn_scale);
+                    }
+                };
+                if (is_global || sp_slens.size() <= 1) {
+                    launch_attn_span(0, n_tok);
+                } else {
+                    int off = 0;
+                    for (int slen : sp_slens) {
+                        launch_attn_span(off, off + slen);
+                        off += slen;
+                    }
+                }
+
+                // 4) Attention output projection + residual + bias + ln2 -> d_norm_f16
+                run_pipe_sliced_linear(lm.w_o, nullptr, d_norm_f16.as<__half>(), d_x2.data(),
+                                       n_tok, D, D, false, false);
+                kernel_muse_res_bias_layernorm<<<n_tok, 256, 0, stream>>>(
+                    d_x.as<float>(), d_x2.as<float>(), d_bo, d_ln2w, d_ln2b,
+                    nullptr, d_norm_f16.as<__half>(), n_tok, D, v_eps_);
+
+                // 5) 1.0x Single-Pass K-Split FFN (0 extra VRAM, full M=n_tok TC, fused bias + erff GELU!)
+                if (can_ksplit_ffn) {
+                    for (int p = 0; p < ffn_k_chunks; ++p) {
+                        const int k0 = p * ffn_k_chunk_sz;
+                        const int kc = std::min(ffn_k_chunk_sz, FFN - k0);
+                        int ju = -1, su = -1;
+                        consume_job_and_prefetch_next(ju, su);
+                        launch_tc_gemm_slice(d_stage[su].data(), lm.w_up->dtype,
+                                             d_norm_f16.as<__half>(), d_bup ? (d_bup + k0) : nullptr,
+                                             d_ffn_f16, n_tok, kc, D, 0, kc, true, true, false);
+                        pipe.mark_compute_done(su, stream);
+
+                        int jd = -1, sd = -1;
+                        consume_job_and_prefetch_next(jd, sd);
+                        launch_tc_gemm_slice(d_stage[sd].data(), lm.w_dn->dtype,
+                                             d_ffn_f16, nullptr,
+                                             d_x2.data(), n_tok, D, kc, 0, D, false, false, (p > 0));
+                        pipe.mark_compute_done(sd, stream);
+                    }
+                } else {
+                    for (int m0 = 0; m0 < n_tok; m0 += ffn_m_tile) {
+                        const int mc = std::min(ffn_m_tile, n_tok - m0);
+                        run_pipe_sliced_linear(lm.w_up, d_bup,
+                                               d_norm_f16.as<__half>() + static_cast<size_t>(m0) * D,
+                                               d_ffn_f16, mc, FFN, D, true, true);
+                        run_pipe_sliced_linear(lm.w_dn, nullptr,
+                                               d_ffn_f16,
+                                               d_x2.as<float>() + static_cast<size_t>(m0) * D,
+                                               mc, D, FFN, false, false);
+                    }
+                }
+
+                // Residual add + ffn_down bias into d_x
+                kernel_muse_res_bias_layernorm<<<n_tok, 256, 0, stream>>>(
+                    d_x.as<float>(), d_x2.as<float>(), d_bdn,
+                    nullptr, nullptr, nullptr, nullptr, n_tok, D, v_eps_);
+            }
+            pipe.drain(stream);
+        }
+
+        // Step E: v.post_ln -> inv_perm -> Channel-Outer Pixel-Shuffle -> mm.0/1/2 Adapter MLP (3-stage pipeline!)
+        {
+            const TensorMeta* post_w = gguf_.find_tensor("v.post_ln.weight");
+            const TensorMeta* post_b = gguf_.find_tensor("v.post_ln.bias");
+
+            float* h_post = h_stage[0].as<float>();
+            host_copy_tensor_as_f32(gguf_.tensor_data(*post_w), post_w->dtype, h_post, static_cast<size_t>(D));
+            host_copy_tensor_as_f32(gguf_.tensor_data(*post_b), post_b->dtype, h_post + D, static_cast<size_t>(D));
+            SONIC_CUDA_CHECK(cudaMemcpyAsync(d_layer_vec.data(), h_post,
+                                             static_cast<size_t>(D) * 2 * sizeof(float),
+                                             cudaMemcpyHostToDevice, stream));
+
+            kernel_muse_res_bias_layernorm<<<n_tok, 256, 0, stream>>>(
+                d_x.as<float>(), nullptr, nullptr,
+                d_layer_vec.as<float>(), d_layer_vec.as<float>() + D,
+                d_x.as<float>(), nullptr, n_tok, D, v_eps_);
+
+            kernel_muse_gather_rows_f32<<<n_tok, 256, 0, stream>>>(
+                d_x.as<float>(), d_inv_perm, d_x2.as<float>(), n_tok, D);
+
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            d_x.free();
+            d_norm_f16.free();
+            d_shared.free();
+
+            const int mm0_k = static_cast<int>(mm0_w->dims[0]);
+            const int mm0_n = static_cast<int>(mm0_w->dims[1]);
+            const int mm1_k = static_cast<int>(mm1_w->dims[0]);
+            const int mm1_n = static_cast<int>(mm1_w->dims[1]);
+            const int mm2_k = static_cast<int>(mm2_w->dims[0]);
+            const int mm2_n = static_cast<int>(mm2_w->dims[1]);
+            if (mm0_k != D * ds2 || mm1_k != mm0_n || mm2_k != mm1_n || mm2_n != proj_dim_) {
+                return Status::Error(5, "Muse-Glimmer adapter MLP (mm.0/1/2) dimension mismatch");
+            }
+
+            CudaBuffer d_mm_a(static_cast<size_t>(n_out) * std::max(mm0_k, mm2_k) * sizeof(__half));
+            CudaBuffer d_mm_b(static_cast<size_t>(n_out) * std::max(mm0_n, mm1_n) * sizeof(__half));
+
+            kernel_muse_pixel_shuffle_f16<<<n_out, 256, 0, stream>>>(
+                d_x2.as<float>(), d_ds_perm, d_mm_a.as<__half>(), n_out, D, ds2);
+            SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            d_x2.free();
+
+            auto upload_opt_bias = [&](const TensorMeta* b_tm, int N) -> const float* {
+                if (!b_tm) return nullptr;
+                const size_t nb = static_cast<size_t>(N) * sizeof(float);
+                if (d_layer_vec.size() < nb) d_layer_vec.allocate(nb);
+                std::vector<float> hb(static_cast<size_t>(N));
+                host_copy_tensor_as_f32(gguf_.tensor_data(*b_tm), b_tm->dtype, hb.data(), static_cast<size_t>(N));
+                SONIC_CUDA_CHECK(cudaMemcpyAsync(d_layer_vec.data(), hb.data(), nb, cudaMemcpyHostToDevice, stream));
+                SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+                return d_layer_vec.as<float>();
+            };
+
+            std::vector<HostCopyJob> mm_jobs;
+            append_row_slice_jobs(mm_jobs, mm0_w);
+            append_row_slice_jobs(mm_jobs, mm1_w);
+            append_row_slice_jobs(mm_jobs, mm2_w);
+
+            HostStagePipeline mm_pipe(mm_jobs, h_stage, d_stage, ev_h2d_done, ev_comp_done, copy_stream.get());
+            const int total_mm_jobs = static_cast<int>(mm_jobs.size());
+            int cur_j = 0;
+            int cur_s = (total_mm_jobs > 0) ? mm_pipe.submit_dma(0) : -1;
+
+            auto run_mm_linear = [&](const TensorMeta* w_tm, const TensorMeta* b_tm,
+                                     const __half* d_in_f16, void* d_out_ptr,
+                                     int M, int N, int K, bool out_f16, bool apply_gelu) {
+                const float* d_b = upload_opt_bias(b_tm, N);
+                const RowSlicePlan plan = plan_slices(w_tm);
+                for (int si = 0; si < plan.n_slices; ++si) {
+                    const int dslot = cur_s;
+                    ev_h2d_done[dslot].wait_on(stream);
+                    ++cur_j;
+                    cur_s = (cur_j < total_mm_jobs) ? mm_pipe.submit_dma(cur_j) : -1;
+                    const int r0 = si * plan.rows_per_slice;
+                    const int nr = std::min(plan.rows_per_slice, N - r0);
+                    launch_tc_gemm_slice(d_stage[dslot].data(), w_tm->dtype, d_in_f16,
+                                         d_b ? (d_b + r0) : nullptr, d_out_ptr, M, nr, K, r0, N,
+                                         out_f16, apply_gelu, false);
+                    mm_pipe.mark_compute_done(dslot, stream);
+                }
+            };
+
+            run_mm_linear(mm0_w, mm0_b, d_mm_a.as<__half>(), d_mm_b.data(), n_out, mm0_n, mm0_k, true, true);
+            run_mm_linear(mm1_w, mm1_b, d_mm_b.as<__half>(), d_mm_a.data(), n_out, mm1_n, mm1_k, true, true);
+
+            const size_t out_bytes = static_cast<size_t>(n_out) * proj_dim_ * sizeof(float);
+            out.d_embeddings.allocate(out_bytes, nullptr);
+            run_mm_linear(mm2_w, mm2_b, d_mm_a.as<__half>(), out.d_embeddings.data(), n_out, mm2_n, mm2_k, false, false);
+            mm_pipe.drain(stream);
+        }
+
+        // Synchronize before RAII frees ALL transient GPU & pinned buffers (0.00 MiB persistent VRAM!)
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        copy_stream.synchronize();
+
+        out.n_tokens = n_out;
+        out.proj_dim = proj_dim_;
+    } catch (const std::exception& e) {
+        return Status::Error(10, e.what());
+    }
+
     const auto t1 = std::chrono::steady_clock::now();
     out.encode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return Status::Ok();

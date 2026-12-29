@@ -19,8 +19,8 @@ use sonic_agent::{
 use sonic_checkers::{CheckerRegistry, CheckerRunner, DeltaFilter, FixPreviewRequest, RunRequest};
 use sonic_lsp::{LspProjectConfig, ServerCatalog, detect_all_servers, extract_outline};
 use sonic_protocol::{
-    ChatChunkStream, ChatCompletionRequest, ChatMessage, EngineClient, EngineClientConfig,
-    FinishReason, ProtocolError,
+    ChatChunkStream, ChatCompletionRequest, ChatMessage, CompletionTimings, ContentPart,
+    EngineClient, EngineClientConfig, FinishReason, MessageContent, ProtocolError, Usage,
 };
 use sonic_sandbox::{SandboxProfile, SessionSandboxState, load_project_profile, verify_jsonl_file};
 
@@ -1163,17 +1163,25 @@ pub fn run_sessions_command(
 // `sonic run`
 // ---------------------------------------------------------------------------
 
+/// Options for `sonic run` single-turn headless execution.
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessTurnOptions<'a> {
+    pub model: Option<&'a str>,
+    pub sandbox: Option<SandboxProfileArg>,
+    pub thinking_override: Option<bool>,
+    pub images: &'a [PathBuf],
+    pub stop: &'a [String],
+    pub json_output: bool,
+}
+
 pub async fn run_headless_turn(
     workspace: &Path,
     home_dir: Option<&Path>,
     prompt: &str,
-    model: Option<&str>,
-    sandbox_arg: Option<SandboxProfileArg>,
-    thinking_override: Option<bool>,
-    json_output: bool,
+    opts: &HeadlessTurnOptions<'_>,
 ) -> Result<(), CliError> {
     let cfg = load_shared_config(workspace, home_dir);
-    let enable_thinking = thinking_override.unwrap_or(cfg.engine.enable_thinking);
+    let enable_thinking = opts.thinking_override.unwrap_or(cfg.engine.enable_thinking);
     let mut providers = ProviderRegistry::with_defaults();
     let probe = providers
         .probe_provider_health("sonic-local", Duration::from_millis(200))
@@ -1183,8 +1191,8 @@ pub async fn run_headless_turn(
         .as_ref()
         .is_some_and(|p| p.state == sonic_agent::ProviderHealthState::Healthy);
 
-    let chosen_model = model.unwrap_or("gemma-4-e4b").to_owned();
-    let profile = match sandbox_arg {
+    let chosen_model = opts.model.unwrap_or("gemma-4-e4b").to_owned();
+    let profile = match opts.sandbox {
         Some(SandboxProfileArg::Strict) => SandboxProfile::strict(),
         Some(SandboxProfileArg::Standard) => SandboxProfile::standard(),
         Some(SandboxProfileArg::Relaxed) => SandboxProfile::relaxed(),
@@ -1207,31 +1215,57 @@ pub async fn run_headless_turn(
         } else {
             "You are Sonic, a high-speed local coding harness. Thinking mode is OFF: respond directly without <think>, <thought>, or <|thought> blocks."
         };
+        let user_message = if opts.images.is_empty() {
+            ChatMessage::user(prompt)
+        } else {
+            let mut parts = Vec::with_capacity(opts.images.len() + 1);
+            for img in opts.images {
+                parts.push(ContentPart::from_image_file_auto(img)?);
+            }
+            parts.push(ContentPart::Text {
+                text: prompt.to_owned(),
+            });
+            ChatMessage::user(MessageContent::Parts(parts))
+        };
+        let stop_sequences = if opts.stop.is_empty() {
+            None
+        } else {
+            Some(opts.stop.to_vec())
+        };
         let req = ChatCompletionRequest {
             model: chosen_model.clone(),
-            messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(prompt)],
-            tools: None,
-            tool_choice: None,
+            messages: vec![ChatMessage::system(sys_prompt), user_message],
             temperature: Some(0.0),
-            top_p: None,
             max_tokens: Some(4096),
             stream: Some(true),
-            stop: None,
-            seed: None,
-            kv_prefix_slot: None,
+            stop: stop_sequences,
             enable_thinking: Some(enable_thinking),
+            ..ChatCompletionRequest::default()
         };
         if let Ok(mut stream) = client.chat_completions_stream(&req).await {
             let mut reply = String::new();
+            let mut final_usage: Option<Usage> = None;
+            let mut final_timings: Option<CompletionTimings> = None;
+            let mut finish_reason: Option<FinishReason> = None;
             while let Some(chunk) = stream.next().await {
-                if let Ok(c) = chunk
-                    && let Some(choice) = c.choices.first()
-                    && let Some(ref txt) = choice.delta.content
-                {
-                    reply.push_str(txt);
+                if let Ok(c) = chunk {
+                    if let Some(u) = c.usage {
+                        final_usage = Some(u);
+                    }
+                    if let Some(t) = c.timings {
+                        final_timings = Some(t);
+                    }
+                    if let Some(choice) = c.choices.first() {
+                        if let Some(fr) = choice.finish_reason {
+                            finish_reason = Some(fr);
+                        }
+                        if let Some(ref txt) = choice.delta.content {
+                            reply.push_str(txt);
+                        }
+                    }
                 }
             }
-            if json_output {
+            if opts.json_output {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -1239,8 +1273,12 @@ pub async fn run_headless_turn(
                         "provider": "sonic-local",
                         "model": chosen_model,
                         "enable_thinking": enable_thinking,
+                        "attached_images": opts.images.len(),
                         "sandbox_profile": capabilities.profile_kind,
                         "matched_skills": matched_skills,
+                        "finish_reason": finish_reason,
+                        "usage": final_usage,
+                        "timings": final_timings,
                         "response": reply,
                     }))?
                 );
@@ -1267,13 +1305,14 @@ pub async fn run_headless_turn(
         "prompt": prompt,
         "requested_model": chosen_model,
         "enable_thinking": enable_thinking,
+        "attached_images": opts.images.len(),
         "recommended_route": route.map(|r| format!("{}/{}", r.provider_id, r.model.id)),
         "sandbox_profile": capabilities.profile_kind,
         "matched_skills": matched_skills,
         "hint": "Start `sonic-server` on 127.0.0.1:11435 or configure a provider API key to execute live completions."
     });
 
-    if json_output {
+    if opts.json_output {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         println!("Sonic headless turn (offline summary)");
@@ -1975,6 +2014,11 @@ pub enum ModelsCommand {
 
 const CURATED_LOCAL_MODELS: &[(&str, &str, &str)] = &[
     (
+        "muse-glimmer-1.5-30b",
+        "4.8 GB",
+        "Muse-Glimmer 1.5 30B (MUSE-Q2 + LoRA + EAGLE-3 + 0-VRAM Vision, fits 8 GB GPUs)",
+    ),
+    (
         "gemma-4-e4b-q4k",
         "4.8 GB",
         "Fast everyday coding assistant (fits 8 GB GPUs)",
@@ -2379,10 +2423,10 @@ pub async fn run_interactive_cli_engine(
             workspace,
             home_dir.as_deref(),
             trimmed,
-            chosen_model,
-            None,
-            None,
-            false,
+            &HeadlessTurnOptions {
+                model: chosen_model,
+                ..HeadlessTurnOptions::default()
+            },
         )
         .await?;
         let _ = stdout.flush();

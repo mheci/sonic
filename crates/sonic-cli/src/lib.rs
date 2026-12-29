@@ -20,11 +20,11 @@ use thiserror::Error;
 
 use crate::acp::{AcpConfig, run_acp_stdio};
 use crate::commands::{
-    CheckOptions, ConfigCommand, LspCommand, ModelsCommand, ProjectsCommand, SandboxCommand,
-    SandboxProfileArg, SessionsCommand, SkillsCommand, SwarmCommand, run_check_command,
-    run_config_command, run_headless_turn, run_interactive_cli_engine, run_lsp_command,
-    run_models_command, run_projects_command, run_sandbox_command, run_sessions_command,
-    run_skills_command, run_swarm_command,
+    CheckOptions, ConfigCommand, HeadlessTurnOptions, LspCommand, ModelsCommand, ProjectsCommand,
+    SandboxCommand, SandboxProfileArg, SessionsCommand, SkillsCommand, SwarmCommand,
+    run_check_command, run_config_command, run_headless_turn, run_interactive_cli_engine,
+    run_lsp_command, run_models_command, run_projects_command, run_sandbox_command,
+    run_sessions_command, run_skills_command, run_swarm_command,
 };
 use crate::ops_commands::{
     AutotuneOptions, ConvertOptions, ConvertProfileArg, DebugCommand, McpCommand, MemoryCommand,
@@ -162,6 +162,12 @@ pub enum Command {
         /// Explicitly disable model thinking / reasoning mode (default).
         #[arg(long = "no-thinking", conflicts_with = "thinking")]
         no_thinking: bool,
+        /// Attach one or more local image files (PNG/JPEG/WebP/PPM) for Vision models.
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+        /// Stop sequences (repeatable, up to 8) forwarded to `/v1/chat/completions`.
+        #[arg(long = "stop")]
+        stop: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -261,9 +267,9 @@ pub enum Command {
         #[command(subcommand)]
         command: DebugCommand,
     },
-    /// Inspect a local GGUF/Safetensors model + GPU and compute/apply optimal CUDA & sampling defaults.
+    /// Inspect a local `.sonic`/`.gguf`/Safetensors model + GPU and compute/apply optimal CUDA & sampling defaults.
     Autotune {
-        /// Path to a local `.gguf` file or Safetensors model directory.
+        /// Path to a local `.sonic`/`.gguf` file or Safetensors model directory.
         model_path: PathBuf,
         /// Target context window in K tokens (e.g. 128) or total tokens (e.g. 131072).
         #[arg(long)]
@@ -292,7 +298,7 @@ pub enum Command {
         input: PathBuf,
         /// Path to destination `.sonic` file.
         output: PathBuf,
-        /// Mixed-bit packing profile (`lossless`, `balanced`, or `turbo`).
+        /// Mixed-bit packing profile (`lossless`, `balanced`, `turbo`, `muse-q2`, `muse-hyper`, or `muse-vq8`).
         #[arg(long, value_enum, default_value_t = ConvertProfileArg::Balanced)]
         profile: ConvertProfileArg,
         /// Verify all tensor CRC32 checksums and embedded tokenizer after conversion.
@@ -386,6 +392,8 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             sandbox,
             thinking,
             no_thinking,
+            images,
+            stop,
             json,
         } => {
             let enable_thinking = if thinking {
@@ -399,10 +407,14 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 &workspace,
                 cli.home.as_deref(),
                 &prompt,
-                model.as_deref(),
-                sandbox,
-                enable_thinking,
-                json,
+                &HeadlessTurnOptions {
+                    model: model.as_deref(),
+                    sandbox,
+                    thinking_override: enable_thinking,
+                    images: &images,
+                    stop: &stop,
+                    json_output: json,
+                },
             )
             .await
         }

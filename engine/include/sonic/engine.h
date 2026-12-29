@@ -6,6 +6,7 @@
 #include "sonic/kv_cache.h"
 #include "sonic/model.h"
 #include "sonic/mtp.h"
+#include "sonic/muse_eagle.h"
 #include "sonic/multimodal.h"
 #include "sonic/safetensors.h"
 #include "sonic/tiered_memory.h"
@@ -24,8 +25,11 @@ namespace sonic {
 
 struct LoadOptions {
     std::string model_path;
+    std::string lora_path;   // Optional GGUF LoRA adapter (auto-discovered sibling *LoRA*.gguf if "AUTO")
+    float lora_scale = 1.0f; // Adapter scaling factor
     std::string mmproj_path; // Optional (auto-detected if empty and auto_discover_companions=true)
     std::string mtp_path;    // Optional
+    std::string eagle_path;  // Optional Muse-Glimmer SonicMuseEagle drafter (.bin, auto-discovered if "AUTO")
     bool auto_discover_companions = false;
 
     int max_context = 4096;
@@ -100,6 +104,8 @@ public:
     PagedKVCache& kv_cache() { return kv_; }
     Gemma4Multimodal& multimodal() { return mm_; }
     Gemma4MtpDrafter& mtp() { return mtp_; }
+    SonicMuseEagle& muse_eagle() { return muse_eagle_; }
+    InferenceModel* raw_model() { return model_.get(); }
 
     Status generate(const GenerateRequest& req,
                     GenerateResult& out,
@@ -107,6 +113,24 @@ public:
 
     // Extract normalized embedding vector for text (/v1/embeddings)
     Status embed(const std::string& text, std::vector<float>& out_embedding);
+
+    // Extract per-token multi-layer hidden states (h_low=L2, h_mid=L25, h_high=L51 post-output-norm, FP16),
+    // normed token embeddings (FP16), & greedy target top-1 token IDs for EAGLE-3 multi-layer distillation.
+    Status extract_hidden_states(const std::vector<int32_t>& tokens,
+                                 std::vector<uint16_t>& out_h_low_f16,
+                                 std::vector<uint16_t>& out_h_mid_f16,
+                                 std::vector<uint16_t>& out_h_high_f16,
+                                 std::vector<uint16_t>& out_e_f16,
+                                 std::vector<int32_t>& out_top1);
+
+    // Fast continuous-batched (B=16, ~280-330 tok/s!) on-policy rollout generator for EAGLE-3 self-distillation.
+    // Formats each user prompt with chat template, runs batched decode up to `max_gen_tokens`, and returns
+    // full [prompt + generated] token sequences.
+    Status generate_batched_rollouts(const std::vector<std::string>& user_prompts,
+                                     int max_gen_tokens,
+                                     const kernels::SampleParams& sampling,
+                                     int batch_size,
+                                     std::vector<std::vector<int32_t>>& out_full_seqs);
 
     // Direct synthetic benchmark helper (prefill + decode on exact token counts)
     Status benchmark_tokens(int n_prompt,
@@ -140,6 +164,7 @@ private:
 
     LoadOptions opts_;
     GGUFFile gguf_;
+    GGUFFile lora_gguf_;
     SafetensorsModel safetensors_;
     Tokenizer tokenizer_;
     TieredMemoryManager mem_;
@@ -147,6 +172,7 @@ private:
     std::unique_ptr<InferenceModel> model_;
     Gemma4Multimodal mm_;
     Gemma4MtpDrafter mtp_;
+    SonicMuseEagle muse_eagle_;
 
     CudaStream compute_stream_;
     CudaBuffer d_sample_scratch_;

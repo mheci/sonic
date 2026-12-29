@@ -355,6 +355,18 @@ where
                     .and_then(Value::as_f64)
                     .map(|v| v as f32)
                     .unwrap_or(0.0);
+                let stop_sequences: Option<Vec<String>> = req.params.get("stop").and_then(|v| {
+                    if let Some(s) = v.as_str() {
+                        Some(vec![s.to_owned()])
+                    } else {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                    }
+                });
 
                 let tx = out_tx.clone();
                 let url = server_url.clone();
@@ -381,16 +393,13 @@ where
                     let chat_req = ChatCompletionRequest {
                         model: model_override.clone(),
                         messages: std::mem::take(&mut history),
-                        tools: None,
-                        tool_choice: None,
                         temperature: Some(temperature),
-                        top_p: None,
                         max_tokens: Some(max_tokens),
                         stream: Some(true),
-                        stop: None,
-                        seed: None,
+                        stop: stop_sequences,
                         kv_prefix_slot: Some(format!("acp-{session_id}")),
                         enable_thinking: Some(enable_thinking),
+                        ..ChatCompletionRequest::default()
                     };
 
                     let mut stream = match client.chat_completions_stream(&chat_req).await {
@@ -410,7 +419,9 @@ where
                     };
 
                     let mut full_content = String::new();
-                    let mut chunk_tokens: u64 = 0;
+                    let mut streamed_chunks: u64 = 0;
+                    let mut usage_tokens: Option<u64> = None;
+                    let mut final_timings: Option<sonic_protocol::CompletionTimings> = None;
                     let mut cancelled = false;
 
                     while let Some(item) = stream.next().await {
@@ -423,14 +434,17 @@ where
                                 if let Some(usage) = chunk.usage
                                     && usage.completion_tokens > 0
                                 {
-                                    chunk_tokens = u64::from(usage.completion_tokens);
+                                    usage_tokens = Some(u64::from(usage.completion_tokens));
+                                }
+                                if let Some(timings) = chunk.timings {
+                                    final_timings = Some(timings);
                                 }
                                 if let Some(choice) = chunk.choices.first()
                                     && let Some(ref text) = choice.delta.content
                                     && !text.is_empty()
                                 {
                                     full_content.push_str(text);
-                                    chunk_tokens = chunk_tokens.saturating_add(1);
+                                    streamed_chunks = streamed_chunks.saturating_add(1);
                                     send_notification(
                                         &tx,
                                         "session/update",
@@ -468,24 +482,43 @@ where
                         }
                     }
 
+                    let completion_tokens = usage_tokens.unwrap_or(streamed_chunks);
                     let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
-                    let tok_per_sec = chunk_tokens as f64 / elapsed_secs;
+                    let tok_per_sec = final_timings
+                        .as_ref()
+                        .map(|t| t.predicted_per_second)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or_else(|| completion_tokens as f64 / elapsed_secs);
 
-                    send_result(
-                        &tx,
-                        id,
-                        json!({
-                            "sessionId": session_id,
-                            "model": model_override,
-                            "cwd": cwd.display().to_string(),
-                            "stopReason": if cancelled { "cancelled" } else { "end_turn" },
-                            "content": full_content,
-                            "usage": {
-                                "completionTokens": chunk_tokens,
-                                "tokPerSec": (tok_per_sec * 10.0).round() / 10.0,
-                            }
-                        }),
-                    );
+                    let mut payload = json!({
+                        "sessionId": session_id,
+                        "model": model_override,
+                        "cwd": cwd.display().to_string(),
+                        "stopReason": if cancelled { "cancelled" } else { "end_turn" },
+                        "content": full_content,
+                        "usage": {
+                            "completionTokens": completion_tokens,
+                            "tokPerSec": (tok_per_sec * 10.0).round() / 10.0,
+                        }
+                    });
+                    if let Some(timings) = final_timings
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert(
+                            "timings".to_owned(),
+                            json!({
+                                "promptTokens": timings.prompt_n,
+                                "promptCachedTokens": timings.prompt_cached_n,
+                                "predictedTokens": timings.predicted_n,
+                                "predictedPerSecond": timings.predicted_per_second,
+                                "visionEncodeMs": timings.vision_encode_ms,
+                                "audioEncodeMs": timings.audio_encode_ms,
+                                "eagleAcceptanceRate": timings.eagle_acceptance_rate,
+                                "eagleTau": timings.eagle_tau,
+                            }),
+                        );
+                    }
+                    send_result(&tx, id, payload);
                 });
                 in_flight.push(handle);
             }

@@ -834,7 +834,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                 .fill(Color::TRANSPARENT)
                 .color(t.text)
                 .placeholder(
-                    "Paste path to a .gguf / .safetensors file or model folder...",
+                    "Paste path to a .sonic / .gguf / .safetensors file or model folder...",
                     t.text_faint,
                 )
                 .on_edit(edit_access(|app: &mut SonicLinuxApp| {
@@ -877,7 +877,7 @@ fn render_local_tab(s: &SonicLinuxApp, t: &SonicTokens) -> El {
                         title: "Choose Local Model File".into(),
                         ..Default::default()
                     }
-                    .filter("AI Models", &["gguf", "safetensors"]);
+                    .filter("AI Models", &["sonic", "gguf", "safetensors"]);
                     tx.open_file(opts, |app: &mut SonicLinuxApp, res, _| match res {
                         Ok(Some(path)) => app.inspect_local_path(&path),
                         Ok(None) => {}
@@ -1279,7 +1279,7 @@ fn render_companion_row(
                                 title: format!("Select {} file", kind.label()),
                                 ..Default::default()
                             }
-                            .filter("Model Modules", &["gguf", "safetensors"]);
+                            .filter("Model Modules", &["gguf", "safetensors", "bin"]);
                             tx.open_file(opts, move |app: &mut SonicLinuxApp, res, _| match res {
                                 Ok(Some(path)) => app.attach_manual_companion(kind, path),
                                 Ok(None) => {}

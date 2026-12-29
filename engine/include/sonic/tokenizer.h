@@ -25,6 +25,7 @@ enum class ChatTemplateKind {
     GEMMA2,
     CHATML,
     LLAMA3,
+    MUSE_GLIMMER,
     RAW,
 };
 
@@ -83,6 +84,7 @@ private:
     int32_t find_merge_rank(std::string_view left, std::string_view right) const;
 
     std::string model_type_;
+    std::string pre_type_;
     std::vector<std::string> vocab_;
     std::vector<float> scores_;
     std::vector<int32_t> token_types_; // 1=normal, 2=unk, 3=control, 4=user_defined, 6=byte

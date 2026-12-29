@@ -5036,16 +5036,13 @@ mod tests {
             let req = sonic_protocol::ChatCompletionRequest {
                 model: model_id.clone(),
                 messages: messages.clone(),
-                tools: None,
-                tool_choice: None,
                 temperature: Some(0.0),
                 top_p: Some(0.95),
                 max_tokens: Some(1536),
                 stream: Some(false),
-                stop: None,
                 seed: Some(42),
-                kv_prefix_slot: None,
                 enable_thinking: Some(false),
+                ..sonic_protocol::ChatCompletionRequest::default()
             };
             let resp: Value = http
                 .post("http://127.0.0.1:11435/v1/chat/completions")

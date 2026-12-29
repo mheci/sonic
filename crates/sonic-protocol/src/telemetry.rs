@@ -19,7 +19,19 @@ pub enum DType {
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
+    Iq2Xxs = 16,
+    Iq2Xs = 17,
+    Iq3Xxs = 18,
+    Iq1S = 19,
+    Iq4Nl = 20,
+    Iq3S = 21,
+    Iq2S = 22,
+    Iq4Xs = 23,
+    Iq1M = 29,
     Bf16 = 30,
+    Tq1_0 = 34,
+    Tq2_0 = 35,
+    Q2_0 = 42,
     Fp8E4m3 = 100,
     I32 = 101,
     #[default]
@@ -58,10 +70,16 @@ impl MemoryTierMode {
 #[repr(u32)]
 pub enum KVCacheDType {
     #[default]
+    #[serde(alias = "f16", alias = "fp16", alias = "FP16")]
     F16 = 0,
+    #[serde(alias = "fp8", alias = "FP8", alias = "fp8_e4m3")]
     Fp8E4m3 = 1,
+    #[serde(alias = "q8", alias = "Q8", alias = "q8_0")]
     Q8_0 = 2,
+    #[serde(alias = "bf16")]
     Bf16 = 3,
+    #[serde(alias = "q4", alias = "Q4", alias = "q4_0")]
+    Q4_0 = 4,
 }
 
 impl KVCacheDType {
@@ -72,6 +90,7 @@ impl KVCacheDType {
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Q8_0 => "q8_0",
             Self::Bf16 => "bf16",
+            Self::Q4_0 => "q4",
         }
     }
 }
@@ -90,6 +109,8 @@ pub enum ModelArch {
     Qwen3 = 5,
     Mistral = 6,
     DeepSeek = 7,
+    #[serde(alias = "muse-glimmer", alias = "muse_glimmer")]
+    MuseGlimmer = 8,
 }
 
 /// Live 60 Hz telemetry frame matching `sonic::TelemetrySnapshot`.
@@ -120,6 +141,7 @@ pub struct TelemetrySnapshot {
     pub model_loaded: bool,
     pub mmproj_loaded: bool,
     pub mtp_loaded: bool,
+    pub eagle_loaded: bool,
 }
 
 impl Default for TelemetrySnapshot {
@@ -149,6 +171,7 @@ impl Default for TelemetrySnapshot {
             model_loaded: false,
             mmproj_loaded: false,
             mtp_loaded: false,
+            eagle_loaded: false,
         }
     }
 }
@@ -198,12 +221,16 @@ pub struct BenchmarkResult {
 
 /// Paged KV cache statistics returned by `GET /sonic/v1/kv/stats`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct KvStats {
+    pub seq_len: u32,
+    pub vram_bytes: u64,
     pub pages_vram: u32,
     pub pages_ram: u32,
     pub pages_nvme: u32,
     pub pages_total: u32,
     pub page_size_bytes: u32,
+    pub prefix_hash: u64,
     pub prefix_cache_hits: u64,
     pub prefix_cache_misses: u64,
     pub evictions_to_ram: u64,
@@ -220,7 +247,8 @@ pub struct KvPersistRequest {
 }
 
 /// Response from KV save/load endpoints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct KvPersistResponse {
     pub ok: bool,
     pub slot_id: String,

@@ -26,10 +26,11 @@ pub use ipc::{
 };
 pub use openai::{
     ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
-    ChatCompletionResponse, ChatMessage, ChatRole, ContentPart, EmbeddingInput, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, FinishReason, FunctionCall, FunctionCallDelta,
-    FunctionDefinition, ImageUrl, InputAudio, MessageContent, ModelListResponse, ModelObject,
-    NamedFunctionChoice, SseDataLine, SseDataLineRef, ToolCall, ToolCallDelta, ToolChoice,
+    ChatCompletionResponse, ChatMessage, ChatRole, CompletionTimings, ContentPart, EmbeddingInput,
+    EmbeddingObject, EmbeddingRequest, EmbeddingResponse, FinishReason, FunctionCall,
+    FunctionCallDelta, FunctionDefinition, ImageUrl, InputAudio, MessageContent, ModelListResponse,
+    ModelObject, NamedFunctionChoice, SseDataLine, SseDataLineRef, TextCompletionChoice,
+    TextCompletionRequest, TextCompletionResponse, ToolCall, ToolCallDelta, ToolChoice,
     ToolDefinition, Usage, parse_sse_data_line, parse_sse_data_line_ref,
 };
 pub use telemetry::{
@@ -114,6 +115,7 @@ mod tests {
             &TokenDelta {
                 token_id: 123,
                 text: "hello".to_owned(),
+                is_eos: false,
                 is_mtp_accepted: true,
                 logprob: Some(-0.15),
             },
@@ -166,10 +168,11 @@ mod tests {
             top_p: Some(0.95),
             max_tokens: Some(512),
             stream: Some(true),
-            stop: None,
+            stop: Some(vec!["\ndef ".to_owned(), "\nclass ".to_owned()]),
             seed: Some(42),
             kv_prefix_slot: Some("agent-main".to_owned()),
             enable_thinking: Some(false),
+            ..ChatCompletionRequest::default()
         };
 
         let raw = serde_json::to_string(&req).expect("serialize openai req");
@@ -259,6 +262,7 @@ mod tests {
         let delta = TokenDelta {
             token_id: 4242,
             text: "fn kernel_flash_decoding()".to_owned(),
+            is_eos: false,
             is_mtp_accepted: true,
             logprob: Some(-0.03125),
         };
@@ -287,5 +291,232 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "10k IPC+SSE hot-path iterations took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn muse_glimmer_wave11_sse_timings_vision_stop_and_telemetry_roundtrip() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Verify single-string and array `stop` deserialization + repetition_penalty alias
+        let req_single_stop: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "Muse-Glimmer-1.5-30B",
+            "messages": [{"role": "user", "content": "def add(a, b):"}],
+            "stop": "\ndef ",
+            "repetition_penalty": 1.05,
+            "max_completion_tokens": 512,
+            "enable_thinking": false
+        }))
+        .expect("deserialize single-string stop");
+        assert_eq!(req_single_stop.stop, Some(vec!["\ndef ".to_owned()]));
+        assert_eq!(req_single_stop.repeat_penalty, Some(1.05));
+        assert_eq!(req_single_stop.max_completion_tokens, Some(512));
+
+        // 2. Verify ModelArch::MuseGlimmer, KVCacheDType::Q4_0, DType IQ/TQ/Q2_0, LoadModelRequest LoRA+EAGLE
+        let load_req = LoadModelRequest {
+            model_path: "Muse-Glimmer-1.5-30B-muse-vq8.sonic".to_owned(),
+            lora_path: Some("Muse-Glimmer-LoRA.gguf".to_owned()),
+            lora_scale: Some(1.0),
+            mmproj_path: Some("mmproj-Muse-Glimmer-Q8_0.gguf".to_owned()),
+            eagle_path: Some("muse_eagle_v6.bin".to_owned()),
+            tier_mode: MemoryTierMode::GpuRam,
+            kv_dtype: KVCacheDType::Q4_0,
+            context_length: 32_768,
+            ..LoadModelRequest::default()
+        };
+        let load_val = serde_json::to_value(&load_req).expect("serialize load_req");
+        assert_eq!(load_val["max_context"], 32_768);
+        assert_eq!(load_val["lora_path"], "Muse-Glimmer-LoRA.gguf");
+        assert_eq!(load_val["eagle_path"], "muse_eagle_v6.bin");
+        assert_eq!(KVCacheDType::Q4_0.as_cli_str(), "q4");
+        assert_eq!(
+            serde_json::from_str::<ModelArch>("\"muse-glimmer\"").expect("muse arch"),
+            ModelArch::MuseGlimmer
+        );
+        assert_eq!(
+            serde_json::from_str::<DType>("\"IQ1_S\"").expect("iq1_s"),
+            DType::Iq1S
+        );
+        assert_eq!(
+            serde_json::from_str::<DType>("\"Q2_0\"").expect("q2_0"),
+            DType::Q2_0
+        );
+
+        // 3. Spin up an ephemeral loopback mock mirroring Wave-11 `engine/src/server_http.cpp`
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 16_384];
+                let n = sock.read(&mut buf).await.expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /sonic/v1/telemetry") {
+                    let body = json!({
+                        "vram_used_bytes": 6_563_000_000u64,
+                        "vram_total_bytes": 8_585_740_288u64,
+                        "decode_tok_per_sec": 84.2,
+                        "mtp_acceptance_rate": 0.78,
+                        "mtp_speedup": 3.45,
+                        "model_loaded": true,
+                        "mmproj_loaded": true,
+                        "mtp_loaded": false,
+                        "eagle_loaded": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.expect("write");
+                } else if first_line.starts_with("POST /v1/chat/completions") {
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let req_json: serde_json::Value =
+                        serde_json::from_str(body_str).unwrap_or_default();
+                    let is_stream = req_json
+                        .get("stream")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if is_stream {
+                        let sse = concat!(
+                            "data: {\"id\":\"chatcmpl-sonic-1\",\"object\":\"chat.completion.chunk\",\"created\":1767000000,\"model\":\"Muse-Glimmer-1.5-30B\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"    return a + b\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-sonic-1\",\"object\":\"chat.completion.chunk\",\"created\":1767000000,\"model\":\"Muse-Glimmer-1.5-30B\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":8,\"total_tokens\":72},\"timings\":{\"prompt_n\":64,\"prompt_cached_n\":0,\"prompt_ms\":42.5,\"prompt_per_second\":1505.8,\"predicted_n\":8,\"predicted_ms\":95.0,\"predicted_per_second\":84.21,\"vision_encode_ms\":612.4,\"audio_encode_ms\":0.0,\"eagle_acceptance_rate\":0.79,\"eagle_tau\":3.42}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.expect("write sse");
+                    } else {
+                        let body = json!({
+                            "id": "chatcmpl-sonic-2",
+                            "object": "chat.completion",
+                            "created": 1767000001,
+                            "model": "Muse-Glimmer-1.5-30B",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "blue square"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 300, "completion_tokens": 2, "total_tokens": 302},
+                            "timings": {
+                                "prompt_n": 300,
+                                "prompt_cached_n": 0,
+                                "prompt_ms": 110.0,
+                                "prompt_per_second": 2727.2,
+                                "predicted_n": 2,
+                                "predicted_ms": 24.0,
+                                "predicted_per_second": 83.33,
+                                "vision_encode_ms": 598.0,
+                                "audio_encode_ms": 0.0,
+                                "eagle_acceptance_rate": 0.76,
+                                "eagle_tau": 3.31
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.expect("write json");
+                    }
+                } else if first_line.starts_with("POST /v1/completions") {
+                    let body = json!({
+                        "id": "cmpl-sonic-1",
+                        "object": "text_completion",
+                        "created": 1767000002,
+                        "model": "Muse-Glimmer-1.5-30B",
+                        "choices": [{"index": 0, "text": "    return a + b\n", "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                        "timings": {"predicted_per_second": 85.0, "eagle_tau": 3.5}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.expect("write cmpl");
+                }
+            }
+        });
+
+        let client = EngineClient::new(EngineClientConfig {
+            base_url: format!("http://{addr}"),
+            prefer_ipc: false,
+            ..EngineClientConfig::default()
+        })
+        .expect("client");
+
+        let telem = client.telemetry().await.expect("telemetry");
+        assert!(telem.eagle_loaded);
+        assert!(telem.mmproj_loaded);
+        assert!((telem.decode_tok_per_sec - 84.2).abs() < 1e-4);
+
+        let stream_req = ChatCompletionRequest {
+            model: "Muse-Glimmer-1.5-30B".to_owned(),
+            messages: vec![ChatMessage::user(MessageContent::Parts(vec![
+                ContentPart::Text {
+                    text: "Complete def add(a, b):".to_owned(),
+                },
+                ContentPart::from_image_bytes("image/png", &[0x89, b'P', b'N', b'G']),
+            ]))],
+            stop: Some(vec!["\ndef ".to_owned(), "\nclass ".to_owned()]),
+            max_tokens: Some(128),
+            enable_thinking: Some(false),
+            ..ChatCompletionRequest::default()
+        };
+        let mut stream = client
+            .chat_completions_stream(&stream_req)
+            .await
+            .expect("stream");
+        let mut text = String::new();
+        let mut final_usage = None;
+        let mut final_timings = None;
+        while let Some(chunk) = stream.next().await {
+            let c = chunk.expect("chunk ok");
+            if let Some(ch) = c.choices.first()
+                && let Some(ref delta) = ch.delta.content
+            {
+                text.push_str(delta);
+            }
+            if c.usage.is_some() {
+                final_usage = c.usage;
+            }
+            if c.timings.is_some() {
+                final_timings = c.timings;
+            }
+        }
+        assert_eq!(text, "    return a + b");
+        assert_eq!(final_usage.expect("usage").completion_tokens, 8);
+        let tm = final_timings.expect("timings");
+        assert!((tm.predicted_per_second - 84.21).abs() < 1e-3);
+        assert!((tm.eagle_tau - 3.42).abs() < 1e-3);
+        assert!((tm.vision_encode_ms - 612.4).abs() < 1e-3);
+
+        let non_stream = client
+            .chat_completions(&stream_req)
+            .await
+            .expect("non-stream");
+        assert_eq!(
+            non_stream.timings.expect("non-stream timings").eagle_tau,
+            3.31
+        );
+
+        let raw_cmpl = client
+            .completions(&TextCompletionRequest {
+                model: "Muse-Glimmer-1.5-30B".to_owned(),
+                prompt: "def add(a, b):\n".to_owned(),
+                stop: Some(vec!["\ndef ".to_owned()]),
+                ..TextCompletionRequest::default()
+            })
+            .await
+            .expect("completions");
+        assert_eq!(raw_cmpl.choices[0].text, "    return a + b\n");
+        assert_eq!(raw_cmpl.timings.expect("cmpl timings").eagle_tau, 3.5);
+
+        srv.await.expect("server join");
     }
 }

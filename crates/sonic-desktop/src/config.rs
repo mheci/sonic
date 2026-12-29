@@ -37,6 +37,17 @@ impl KvQuantMode {
         }
     }
 
+    /// Exact `--kv-dtype` CLI flag passed to `sonic-server`.
+    #[must_use]
+    pub const fn engine_kv_dtype_arg(self) -> &'static str {
+        match self {
+            Self::Fp16 => "f16",
+            Self::Fp8E4m3 => "fp8",
+            Self::Q8_0 => "q8",
+            Self::Q4_0 => "q4",
+        }
+    }
+
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
@@ -491,6 +502,8 @@ pub struct ConfiguredLocalModel {
     #[serde(default)]
     pub mtp_path: Option<String>,
     #[serde(default)]
+    pub eagle_path: Option<String>,
+    #[serde(default)]
     pub lora_paths: Vec<String>,
 }
 
@@ -505,6 +518,9 @@ impl ConfiguredLocalModel {
         let mut tags = Vec::new();
         if self.vision_path.is_some() {
             tags.push("Vision".to_owned());
+        }
+        if self.eagle_path.is_some() {
+            tags.push("EAGLE-3".to_owned());
         }
         if self.mtp_path.is_some() {
             tags.push("MTP".to_owned());

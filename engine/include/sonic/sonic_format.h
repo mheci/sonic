@@ -45,12 +45,19 @@ enum SonicTensorFlags : uint32_t {
     SONIC_TENSOR_FLAG_HAS_INT8_ROW_SCALES = 1u << 2,
     SONIC_TENSOR_FLAG_REPACKED            = 1u << 3, // Pre-packed GPU-native layout; ZERO load-time repacking!
     SONIC_TENSOR_FLAG_OPTIONAL_LM_HEAD    = 1u << 4, // Companion pre-quantized LM head (e.g. output.q4_g32 in lossless)
+    SONIC_TENSOR_FLAG_HADAMARD_64         = 1u << 5, // Weight K-dim pre-rotated by orthogonal WHT-64 (QuaRot/QuIP#)
+    SONIC_TENSOR_FLAG_NEURON_MAJOR        = 1u << 6, // ffn_down stored [K_neurons, N_embd] for dynamic SwiGLU sparsity
+    SONIC_TENSOR_FLAG_HOT_LM_HEAD         = 1u << 7, // Companion Hot-32K LM head rows for 2-stage lossless 0.25ms head
 };
 
 enum class SonicConvertProfile : uint32_t {
-    LOSSLESS = 0, // SuperTileQ4K / SuperTileQ6K + optional SONIC_Q4_G32 LM head (zero quality loss)
-    BALANCED = 1, // Attention/Norms/Edge-layers SuperTileQ4K, middle FFN SONIC_Q3_G64 (3.50 bpw), LM head SONIC_Q4_G32
-    TURBO    = 2, // All FFN + PLE gates/projs SONIC_Q3_G64 (3.50 bpw), LM head SONIC_Q4_G32 (maximum M=1 tok/s)
+    LOSSLESS   = 0, // SuperTileQ4K / SuperTileQ6K + optional SONIC_Q4_G32 LM head (zero quality loss)
+    BALANCED   = 1, // Attention/Norms/Edge-layers SuperTileQ4K, middle FFN SONIC_Q3_G64 (3.50 bpw), LM head SONIC_Q4_G32
+    TURBO      = 2, // All FFN + PLE gates/projs SONIC_Q3_G64 (3.50 bpw), LM head SONIC_Q4_G32 (maximum M=1 tok/s)
+    MUSE_Q2    = 3, // All Muse-Glimmer compute in WHT-64 SONIC_Q2_LM128/LM64 (2.125-2.25 bpw) + Q4 KV-proj + Hot-32K LM head
+    MUSE_HYPER = 4, // Sensitivity-guided WHT-64 SONIC_Q2_LM64 + SONIC_TQ1_256 + Neuron-Major ffn_down (~5.5 GiB VRAM!)
+    MUSE_VQ8   = 5, // Per-tensor 8D K-Means INT8 VQ (SONIC_VQ8_256/128, 10.4-12.4 dB SQNR) + lossless IQ1_S/M (~6.18 GiB VRAM!)
+    MUSE_IQ    = 6, // High-IQ hybrid: SONIC_VQ4_300 (3.036 bpw, 15.5-17.5 dB) + Imatrix-VQ8_256 + Q4_G32 super-weights + Minitron
 };
 
 enum class SonicWeightFormat : uint32_t {
@@ -65,48 +72,78 @@ enum class SonicWeightFormat : uint32_t {
     RAW_Q8_K      = 8,
     RAW_FP8_E4M3  = 9,
     RAW_I32       = 10,
+    RAW_IQ1_S     = 11,
+    RAW_IQ1_M     = 12,
+    RAW_IQ2_XXS   = 13,
 
     // GPU-native sm_89 pre-packed formats (ZERO load-time repacking!)
-    SUPERTILE_Q4K = 100, // 2368 B per 16x256 SuperTileQ4K (4.625 bpw, 100% bit-exact Q4_K)
-    SUPERTILE_Q6K = 101, // 3392 B per 16x256 SuperTileQ6K (6.625 bpw, 100% bit-exact Q6_K)
-    SONIC_Q4_G32  = 102, // Contiguous [uint4 qs | __half scales] (4.50 bpw, symmetric group-32 INT4)
-    SONIC_Q3_G64  = 103, // Contiguous [uint4 lo2 | uint2 hi1 | __half2 sz] (3.50 bpw, asymmetric group-64 bitplanes)
+    SUPERTILE_Q4K    = 100, // 2368 B per 16x256 SuperTileQ4K (4.625 bpw, 100% bit-exact Q4_K)
+    SUPERTILE_Q6K    = 101, // 3392 B per 16x256 SuperTileQ6K (6.625 bpw, 100% bit-exact Q6_K)
+    SONIC_Q4_G32     = 102, // Contiguous [uint4 qs | __half scales] (4.50 bpw, symmetric group-32 INT4)
+    SONIC_Q3_G64     = 103, // Contiguous [uint4 lo2 | uint2 hi1 | __half2 sz] (3.50 bpw, asymmetric group-64 bitplanes)
+    SONIC_Q2_LM64    = 104, // Planar WHT-64 Lloyd-Max {-10,-3,+3,+10} group-64 (2.25 bpw: 16B qs + 2B __half d)
+    SONIC_Q2_LM128   = 105, // Planar WHT-64 Lloyd-Max {-10,-3,+3,+10} group-128 (2.125 bpw: 32B qs + 2B __half d)
+    SONIC_TQ1_256    = 106, // Planar WHT-64 Ternary {-1,0,+1} 256-superblock (1.75 bpw: 48B 5-trit + 4B tail + 4B __half2 d)
+    SONIC_Q2_LM64_NM = 107, // Neuron-Major [K_neurons, N_embd] SONIC_Q2_LM64 for zero-waste dynamic SwiGLU sparsity!
+    SONIC_TQ1_256_NM = 108, // Neuron-Major [K_neurons, N_embd] SONIC_TQ1_256 for zero-waste dynamic SwiGLU sparsity!
+    SONIC_VQ8_256    = 109, // Per-tensor 256x8 int8 K-means 8D VQ + 8 free signs + uint8 scale/256 + float row_sc (2.036 bpw!)
+    SONIC_VQ8_128    = 110, // Per-tensor 256x8 int8 K-means 8D VQ + 8 free signs + uint8 scale/128 + float row_sc (2.066 bpw!)
+    SONIC_VQ4_300    = 111, // Per-tensor 256x4 int8 K-means 4D VQ (1 KB cb) + 4 signs/4w + uint8 scale/256 + float row_sc (3.036 bpw!)
 };
 
 inline const char* sonic_profile_name(SonicConvertProfile p) {
     switch (p) {
-        case SonicConvertProfile::LOSSLESS: return "lossless";
-        case SonicConvertProfile::BALANCED: return "balanced";
-        case SonicConvertProfile::TURBO:    return "turbo";
-        default:                            return "unknown";
+        case SonicConvertProfile::LOSSLESS:   return "lossless";
+        case SonicConvertProfile::BALANCED:   return "balanced";
+        case SonicConvertProfile::TURBO:      return "turbo";
+        case SonicConvertProfile::MUSE_Q2:    return "muse-q2";
+        case SonicConvertProfile::MUSE_HYPER: return "muse-hyper";
+        case SonicConvertProfile::MUSE_VQ8:   return "muse-vq8";
+        case SonicConvertProfile::MUSE_IQ:    return "muse-iq";
+        default:                              return "unknown";
     }
 }
 
 inline bool parse_sonic_profile(std::string_view s, SonicConvertProfile& out) {
-    if (s == "lossless") { out = SonicConvertProfile::LOSSLESS; return true; }
-    if (s == "balanced") { out = SonicConvertProfile::BALANCED; return true; }
-    if (s == "turbo")    { out = SonicConvertProfile::TURBO;    return true; }
+    if (s == "lossless")   { out = SonicConvertProfile::LOSSLESS;   return true; }
+    if (s == "balanced")   { out = SonicConvertProfile::BALANCED;   return true; }
+    if (s == "turbo")      { out = SonicConvertProfile::TURBO;      return true; }
+    if (s == "muse-q2")    { out = SonicConvertProfile::MUSE_Q2;    return true; }
+    if (s == "muse-hyper") { out = SonicConvertProfile::MUSE_HYPER; return true; }
+    if (s == "muse-vq8")   { out = SonicConvertProfile::MUSE_VQ8;   return true; }
+    if (s == "muse-iq")    { out = SonicConvertProfile::MUSE_IQ;    return true; }
     return false;
 }
 
 inline const char* sonic_weight_format_name(SonicWeightFormat fmt) {
     switch (fmt) {
-        case SonicWeightFormat::RAW_F32:       return "RAW_F32";
-        case SonicWeightFormat::RAW_F16:       return "RAW_F16";
-        case SonicWeightFormat::RAW_BF16:      return "RAW_BF16";
-        case SonicWeightFormat::RAW_Q4_0:      return "RAW_Q4_0";
-        case SonicWeightFormat::RAW_Q8_0:      return "RAW_Q8_0";
-        case SonicWeightFormat::RAW_Q4_K:      return "RAW_Q4_K";
-        case SonicWeightFormat::RAW_Q5_K:      return "RAW_Q5_K";
-        case SonicWeightFormat::RAW_Q6_K:      return "RAW_Q6_K";
-        case SonicWeightFormat::RAW_Q8_K:      return "RAW_Q8_K";
-        case SonicWeightFormat::RAW_FP8_E4M3:  return "RAW_FP8_E4M3";
-        case SonicWeightFormat::RAW_I32:       return "RAW_I32";
-        case SonicWeightFormat::SUPERTILE_Q4K: return "SUPERTILE_Q4K";
-        case SonicWeightFormat::SUPERTILE_Q6K: return "SUPERTILE_Q6K";
-        case SonicWeightFormat::SONIC_Q4_G32:  return "SONIC_Q4_G32";
-        case SonicWeightFormat::SONIC_Q3_G64:  return "SONIC_Q3_G64";
-        default:                               return "UNKNOWN";
+        case SonicWeightFormat::RAW_F32:          return "RAW_F32";
+        case SonicWeightFormat::RAW_F16:          return "RAW_F16";
+        case SonicWeightFormat::RAW_BF16:         return "RAW_BF16";
+        case SonicWeightFormat::RAW_Q4_0:         return "RAW_Q4_0";
+        case SonicWeightFormat::RAW_Q8_0:         return "RAW_Q8_0";
+        case SonicWeightFormat::RAW_Q4_K:         return "RAW_Q4_K";
+        case SonicWeightFormat::RAW_Q5_K:         return "RAW_Q5_K";
+        case SonicWeightFormat::RAW_Q6_K:         return "RAW_Q6_K";
+        case SonicWeightFormat::RAW_Q8_K:         return "RAW_Q8_K";
+        case SonicWeightFormat::RAW_FP8_E4M3:     return "RAW_FP8_E4M3";
+        case SonicWeightFormat::RAW_I32:          return "RAW_I32";
+        case SonicWeightFormat::RAW_IQ1_S:        return "RAW_IQ1_S";
+        case SonicWeightFormat::RAW_IQ1_M:        return "RAW_IQ1_M";
+        case SonicWeightFormat::RAW_IQ2_XXS:      return "RAW_IQ2_XXS";
+        case SonicWeightFormat::SUPERTILE_Q4K:    return "SUPERTILE_Q4K";
+        case SonicWeightFormat::SUPERTILE_Q6K:    return "SUPERTILE_Q6K";
+        case SonicWeightFormat::SONIC_Q4_G32:     return "SONIC_Q4_G32";
+        case SonicWeightFormat::SONIC_Q3_G64:     return "SONIC_Q3_G64";
+        case SonicWeightFormat::SONIC_Q2_LM64:    return "SONIC_Q2_LM64";
+        case SonicWeightFormat::SONIC_Q2_LM128:   return "SONIC_Q2_LM128";
+        case SonicWeightFormat::SONIC_TQ1_256:    return "SONIC_TQ1_256";
+        case SonicWeightFormat::SONIC_Q2_LM64_NM: return "SONIC_Q2_LM64_NM";
+        case SonicWeightFormat::SONIC_TQ1_256_NM: return "SONIC_TQ1_256_NM";
+        case SonicWeightFormat::SONIC_VQ8_256:    return "SONIC_VQ8_256";
+        case SonicWeightFormat::SONIC_VQ8_128:    return "SONIC_VQ8_128";
+        case SonicWeightFormat::SONIC_VQ4_300:    return "SONIC_VQ4_300";
+        default:                                  return "UNKNOWN";
     }
 }
 
@@ -123,6 +160,9 @@ inline SonicWeightFormat dtype_to_raw_sonic_format(DType dt) {
         case DType::Q8_K:     return SonicWeightFormat::RAW_Q8_K;
         case DType::FP8_E4M3: return SonicWeightFormat::RAW_FP8_E4M3;
         case DType::I32:      return SonicWeightFormat::RAW_I32;
+        case DType::IQ1_S:    return SonicWeightFormat::RAW_IQ1_S;
+        case DType::IQ1_M:    return SonicWeightFormat::RAW_IQ1_M;
+        case DType::IQ2_XXS:  return SonicWeightFormat::RAW_IQ2_XXS;
         default:              return SonicWeightFormat::RAW_F32;
     }
 }
@@ -185,6 +225,47 @@ static_assert(sizeof(SonicTensorDesc) == 192, "SonicTensorDesc must be exactly 1
 inline constexpr uint32_t SONIC_TOK_MAGIC   = 0x4B544E53u; // "SNTK"
 inline constexpr uint32_t SONIC_TOK_VERSION = 1u;
 
+// Minitron SwiGLU per-neuron activation importance binary file format ("SNFI"):
+//   uint32_t magic = SONIC_FFN_IMP_MAGIC (0x534E4649u, "SNFI" little-endian)
+//   uint32_t n_layers
+//   uint32_t n_ff
+//   float    rms_act[n_layers * n_ff]  (row-major [il * n_ff + j], sqrt(mean_t (silu(gate_j) * up_j)^2))
+inline constexpr uint32_t SONIC_FFN_IMP_MAGIC = 0x534E4649u; // "SNFI"
+
+Status save_ffn_importance_file(const std::string& path,
+                                int n_layers,
+                                int n_ff,
+                                const std::vector<std::vector<float>>& layer_scores);
+
+Status load_ffn_importance_file(const std::string& path,
+                                int& out_n_layers,
+                                int& out_n_ff,
+                                std::vector<float>& out_scores_flat);
+
+// Activation-Aware Imatrix binary file format ("SNIM"):
+//   uint32_t magic      = SONIC_IMATRIX_MAGIC (0x4D494E53u, "SNIM" little-endian)
+//   uint32_t version    = 1u
+//   uint32_t n_layers
+//   uint32_t n_embd
+//   uint32_t n_ff
+//   float    attn_in_h2[n_layers * n_embd]  (mean x_j^2 entering attn_q / attn_gate / attn_k / attn_v)
+//   float    ffn_in_h2 [n_layers * n_embd]  (mean x_j^2 entering ffn_gate / ffn_up)
+//   float    ffn_mid_h2[n_layers * n_ff]    (mean (silu(gate_j)*up_j)^2 = rms^2 entering ffn_down; SNFI-compatible!)
+inline constexpr uint32_t SONIC_IMATRIX_MAGIC   = 0x4D494E53u; // "SNIM"
+inline constexpr uint32_t SONIC_IMATRIX_VERSION = 1u;
+
+struct SonicImatrixData {
+    int n_layers = 0;
+    int n_embd   = 0;
+    int n_ff     = 0;
+    std::vector<float> attn_in_h2;
+    std::vector<float> ffn_in_h2;
+    std::vector<float> ffn_mid_h2;
+};
+
+Status save_imatrix_file(const std::string& path, const SonicImatrixData& data);
+Status load_imatrix_file(const std::string& path, SonicImatrixData& out_data);
+
 struct SonicTokenizerBlobHeader {
     uint32_t magic;              // SONIC_TOK_MAGIC ("SNTK")
     uint32_t version;            // 1
@@ -246,6 +327,128 @@ inline size_t sonic_q4_g32_bytes(int N, int K) {
     size_t off_sc = 0, total = 0;
     sonic_q4_g32_layout(N, K, off_sc, total);
     return total;
+}
+
+// SONIC_Q2_LM64 planar layout (2.25 bpw, 64B-aligned contiguous planes):
+//   Lloyd-Max optimal 4-level Gaussian LUT {-10, -3, +3, +10} (00=-10, 01=-3, 10=+3, 11=+10).
+//   Plane 0 [0          .. off_scales): uint4  qs    [N * (K/64)]  (16B / 64 weights -> 1 coalesced ld.global.cs.v4.u32)
+//   Plane 1 [off_scales .. total     ): __half scales[N * (K/64)]  ( 2B / 64 weights; real weight = LUT[q] * scale)
+inline void sonic_q2_lm64_layout(int N, int K, size_t& off_scales, size_t& total_bytes) {
+    const size_t n_groups = static_cast<size_t>(N) * static_cast<size_t>(K >> 6);
+    const size_t qs_bytes = n_groups * 16u;
+    const size_t sc_bytes = n_groups * 2u;
+    off_scales  = sonic_align_up_size(qs_bytes, 64u);
+    total_bytes = sonic_align_up_size(off_scales + sc_bytes, 64u);
+}
+
+inline size_t sonic_q2_lm64_bytes(int N, int K) {
+    size_t off_sc = 0, total = 0;
+    sonic_q2_lm64_layout(N, K, off_sc, total);
+    return total;
+}
+
+// SONIC_Q2_LM128 planar layout (2.125 bpw, 64B-aligned contiguous planes):
+//   Plane 0 [0          .. off_scales): uint4  qs    [N * (K/64)]   (32B / 128 weights)
+//   Plane 1 [off_scales .. total     ): __half scales[N * (K/128)]  ( 2B / 128 weights)
+inline void sonic_q2_lm128_layout(int N, int K, size_t& off_scales, size_t& total_bytes) {
+    const size_t n_g64  = static_cast<size_t>(N) * static_cast<size_t>(K >> 6);
+    const size_t n_g128 = static_cast<size_t>(N) * static_cast<size_t>(K >> 7);
+    const size_t qs_bytes = n_g64 * 16u;
+    const size_t sc_bytes = n_g128 * 2u;
+    off_scales  = sonic_align_up_size(qs_bytes, 64u);
+    total_bytes = sonic_align_up_size(off_scales + sc_bytes, 64u);
+}
+
+inline size_t sonic_q2_lm128_bytes(int N, int K) {
+    size_t off_sc = 0, total = 0;
+    sonic_q2_lm128_layout(N, K, off_sc, total);
+    return total;
+}
+
+// SONIC_TQ1_256 planar layout (1.75 bpw, 64B-aligned contiguous planes, 256-elem superblocks):
+//   Each 256-element superblock encodes trits t in {-1, 0, +1} (mapped to {0, 1, 2}):
+//   - Plane 0 [0        .. off_tail): uint8_t  qs5  [N * (K/256) * 48] (48 bytes = 240 trits, 5 trits/byte base-3)
+//   - Plane 1 [off_tail .. off_d   ): uint32_t qtail[N * (K/256)]      ( 4 bytes = last 16 trits, 2 bits/trit)
+//   - Plane 2 [off_d    .. total   ): uint32_t d01  [N * (K/256)]      ( 4 bytes = __half2 {d_lo128, d_hi128})
+inline void sonic_tq1_256_layout(int N, int K, size_t& off_tail, size_t& off_d, size_t& total_bytes) {
+    const size_t n_sb = static_cast<size_t>(N) * static_cast<size_t>(K >> 8);
+    const size_t qs5_bytes  = n_sb * 48u;
+    const size_t tail_bytes = n_sb * 4u;
+    const size_t d_bytes    = n_sb * 4u;
+    off_tail    = sonic_align_up_size(qs5_bytes, 64u);
+    off_d       = sonic_align_up_size(off_tail + tail_bytes, 64u);
+    total_bytes = sonic_align_up_size(off_d + d_bytes, 64u);
+}
+
+inline size_t sonic_tq1_256_bytes(int N, int K) {
+    size_t ot = 0, od = 0, total = 0;
+    sonic_tq1_256_layout(N, K, ot, od, total);
+    return total;
+}
+
+// SONIC_VQ8_256 / SONIC_VQ8_128 planar layout (2.036 / 2.066 bpw, 64B-aligned contiguous planes):
+//   Per-tensor 256-entry positive int8 [0..127] 8D K-means codebook + 16-bit codeword per 8 weights
+//   (code & 0xFF = idx in 0..255, code >> 8 = 8 FREE sign bits: bit j==1 => negate elem j!)
+//   - Plane 0 [0          .. off_codes ): uint32_t cb_lo[256] (0..1023) + uint32_t cb_hi[256] (1024..2047) = 2,048 B
+//   - Plane 1 [off_codes  .. off_qsc   ): uint16_t codes[N * (K / 8)] (16B-aligned uint4 per 64 weights!)
+//   - Plane 2 [off_qsc    .. off_row_sc): uint8_t  q_scales[N * (K / group_size)] (linear 0..255 sub-scales)
+//   - Plane 3 [off_row_sc .. total     ): float    row_scales[N] (true scale = float(q_scales[r,g]) * row_scales[r])
+inline void sonic_vq8_layout(int N, int K, int group_size,
+                             size_t& off_codes, size_t& off_qsc, size_t& off_row_sc, size_t& total_bytes) {
+    constexpr size_t kCbBytes = 2048u; // 256 * 8 bytes (cb_lo[256] + cb_hi[256])
+    const size_t n_codes = static_cast<size_t>(N) * static_cast<size_t>(K >> 3);
+    const size_t n_grp   = static_cast<size_t>(N) * static_cast<size_t>(K / group_size);
+    const size_t codes_bytes  = n_codes * 2u;
+    const size_t qsc_bytes    = n_grp;
+    const size_t row_sc_bytes = static_cast<size_t>(N) * sizeof(float);
+    off_codes   = kCbBytes; // 2048 is already 64B & 16B aligned
+    off_qsc     = sonic_align_up_size(off_codes + codes_bytes, 64u);
+    off_row_sc  = sonic_align_up_size(off_qsc + qsc_bytes, 64u);
+    total_bytes = sonic_align_up_size(off_row_sc + row_sc_bytes, 64u);
+}
+
+inline size_t sonic_vq8_256_bytes(int N, int K) {
+    size_t oc = 0, oq = 0, orw = 0, tot = 0;
+    sonic_vq8_layout(N, K, 256, oc, oq, orw, tot);
+    return tot;
+}
+
+inline size_t sonic_vq8_128_bytes(int N, int K) {
+    size_t oc = 0, oq = 0, orw = 0, tot = 0;
+    sonic_vq8_layout(N, K, 128, oc, oq, orw, tot);
+    return tot;
+}
+
+// SONIC_VQ4_300 planar layout (3.036 bpw, 128B-aligned contiguous planes, K % 256 == 0, N % 16 == 0):
+//   Per-tensor 256-entry unsigned int8 [0..127] 4D K-means codebook (1 KB -> 100% L1/SMEM hot!)
+//   + 1 uint8 code per 4 weights + 1 sign bit per weight (cb==0 => sign==0 invariant!) + uint8 scale/256 + float row_sc
+//   - Plane 0 [0              .. off_codes     ): uint8_t codebook[256 * 4]    (1,024 B, values strictly in [0..127])
+//   - Plane 1 [off_codes      .. off_signs     ): uint8_t codes[N * (K / 4)]   (1 B / 4w)
+//   - Plane 2 [off_signs      .. off_qscales   ): uint8_t signs[N * (K / 8)]   (bit k&7 == 1 => negative; 0 when cb==0!)
+//   - Plane 3 [off_qscales    .. off_row_scales): uint8_t qscales[N * (K/256)] (linear 0..255 sub-scales)
+//   - Plane 4 [off_row_scales .. total_bytes   ): float   row_scales[N]        (d_eff = float(qscales[r, k>>8]) * row_scales[r])
+inline void sonic_vq4_300_layout(int N, int K,
+                                 size_t& off_codes,
+                                 size_t& off_signs,
+                                 size_t& off_qscales,
+                                 size_t& off_row_scales,
+                                 size_t& total_bytes) {
+    constexpr size_t kCbBytes = 1024u; // 256 * 4 bytes (already 128B aligned)
+    const size_t codes_bytes = static_cast<size_t>(N) * static_cast<size_t>(K >> 2);
+    const size_t signs_bytes = static_cast<size_t>(N) * static_cast<size_t>(K >> 3);
+    const size_t qsc_bytes   = static_cast<size_t>(N) * static_cast<size_t>(K >> 8);
+    const size_t rsc_bytes   = static_cast<size_t>(N) * sizeof(float);
+    off_codes      = kCbBytes;
+    off_signs      = sonic_align_up_size(off_codes + codes_bytes, 128u);
+    off_qscales    = sonic_align_up_size(off_signs + signs_bytes, 128u);
+    off_row_scales = sonic_align_up_size(off_qscales + qsc_bytes, 128u);
+    total_bytes    = sonic_align_up_size(off_row_scales + rsc_bytes, 128u);
+}
+
+inline size_t sonic_vq4_300_bytes(int N, int K) {
+    size_t oc = 0, os = 0, oq = 0, orw = 0, tot = 0;
+    sonic_vq4_300_layout(N, K, oc, os, oq, orw, tot);
+    return tot;
 }
 
 // ============================================================================
@@ -359,6 +562,23 @@ struct SonicConvertOptions {
     bool compute_row_scales = true;
     bool compute_tensor_crc32 = true;
     bool verbose = true;
+    // Optional Wave-12/13.5 Activation-Calibrated Minitron Middle-Layer FFN Width Compaction (muse-vq8 / muse-iq):
+    //   - ffn_mid_width == 0:    100% dense lower-half default (unchanged)
+    //   - ffn_mid_width > 0:     compact lower-half middle layers [keep_edges .. n_layers/2-1] to W1
+    //                            (and upper-half middle layers [n_layers/2 .. n_layers-keep_edges-1] to W1
+    //                            unless ffn_upper_width >= 0 overrides it!)
+    //   - ffn_upper_width == -1: inherit ffn_mid_width; == 0: keep upper half [n_layers/2 .. n_layers-1] 100% dense;
+    //                            > 0: compact upper-half middle layers to W2 (multiple of 256, < cfg.n_ff)
+    int ffn_mid_width = 0;
+    int ffn_upper_width = -1;
+    int ffn_keep_edge_layers = 6;
+    std::string ffn_importance_path; // Optional "SNFI" activation RMS importance file
+    // Optional Wave-13/13.5 Activation-Aware Imatrix ("SNIM") & MUSE_IQ VQ4_300 Mixed-Precision Allocator:
+    std::string imatrix_path;        // Optional "SNIM" activation Hessian diagonal file (h_j = E[x_j^2])
+    int  hot_lm_rows     = 0;        // Optional Hot-LM row count override (0 = profile default; multiple of 256 in [4096, n_vocab])
+    int  vq4_budget_mib  = 0;        // Optional active compute VRAM ceiling in MiB for muse-iq VQ4_300 upgrades (0 = default tiers)
+    bool vq4_l26_up_gate = false;    // Include L26..L51 3b/4b ffn_up & ffn_gate in default muse-iq VQ4_300 upgrades
+    bool vq4_super_q4    = true;     // Keep Q4_K/IQ4_XS super-weights in SONIC_Q4_G32 (20.3+ dB); false -> SONIC_VQ4_300
     // Optional progress callback: (tensor_index, total_tensors, tensor_name, chosen_format)
     std::function<void(size_t, size_t, const std::string&, SonicWeightFormat)> progress_cb;
 };
@@ -374,7 +594,9 @@ struct SonicConvertStats {
     size_t   count_supertile_q6k = 0;
     size_t   count_sonic_q4_g32 = 0;
     size_t   count_sonic_q3_g64 = 0;
+    size_t   count_sonic_vq4_300 = 0;
     size_t   count_raw = 0;
+    size_t   count_compacted_ffn_layers = 0;
     double   elapsed_seconds = 0.0;
     bool     used_gpu = false;
 };

@@ -525,6 +525,7 @@ mod tests {
                             finish_reason: Some(FinishReason::ToolCalls),
                         }],
                         usage: None,
+                        timings: None,
                     })]
                 } else {
                     vec![Ok(make_text_chunk(
@@ -1558,6 +1559,13 @@ Run `cargo clippy --all-targets -- -D warnings`.
         assert_eq!(reg.list_providers().len(), 13);
         let sonic_local = reg.get_provider("sonic-local").expect("sonic-local");
         assert_eq!(sonic_local.base_url, SONIC_LOCAL_BASE_URL);
+        let muse = reg
+            .find_model("sonic-local", "muse-glimmer-1.5-30b")
+            .expect("muse-glimmer-1.5-30b registered under sonic-local");
+        assert!(muse.capabilities.vision);
+        assert!(muse.capabilities.tools);
+        assert!(muse.capabilities.reasoning);
+        assert!(muse.is_local);
 
         // Custom OpenAI-compatible provider
         reg.register_custom_openai_compatible(

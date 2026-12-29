@@ -678,9 +678,12 @@ Status TieredMemoryManager::init(MemoryTierMode mode,
     dma_stream_.create(cudaStreamNonBlocking);
     for (int i = 0; i < STAGING_SLOTS; ++i) {
         dma_done_[i].create(cudaEventDisableTiming);
+        compute_done_[i].create(cudaEventDisableTiming);
         upload_done_[i].create(cudaEventDisableTiming);
         upload_pending_[i] = false;
         upload_cursor_[i] = 0;
+        slot_compute_stream_[i] = nullptr;
+        slot_compute_used_[i] = false;
         // Allocate at least 32 MiB pinned staging even in GPU_ONLY so pipelined model upload flies
         const size_t slot_sz = (mode == MemoryTierMode::GPU_ONLY)
                                    ? (32ULL * 1024 * 1024)
@@ -728,15 +731,22 @@ void TieredMemoryManager::shutdown() {
     tensor_map_.clear();
     tensors_.clear();
     vram_blocks_.clear();
+    vram_arenas_.clear();
+    vram_arena_active_ = false;
+    vram_arena_idx_ = 0;
+    vram_arena_off_ = 0;
     ram_blocks_.clear();
     files_.clear();
     for (int i = 0; i < STAGING_SLOTS; ++i) {
         gpu_scratch_[i].free();
         host_staging_[i].free();
         dma_done_[i].destroy();
+        compute_done_[i].destroy();
         upload_done_[i].destroy();
         upload_pending_[i] = false;
         upload_cursor_[i] = 0;
+        slot_compute_stream_[i] = nullptr;
+        slot_compute_used_[i] = false;
         scratch_resident_[i] = nullptr;
     }
     for (int i = 0; i < STAGING_SLOTS; ++i) {
@@ -765,8 +775,47 @@ Status TieredMemoryManager::register_file(const std::string& path, uint32_t& out
     return Status::Ok();
 }
 
+Status TieredMemoryManager::reserve_vram_arena(size_t total_bytes) {
+    if (total_bytes == 0 || mode_ == MemoryTierMode::GPU_NVME) {
+        return Status::Ok();
+    }
+    constexpr size_t kAlign2M = 2ULL * 1024 * 1024;
+    size_t target = (total_bytes + kAlign2M - 1u) & ~(kAlign2M - 1u);
+    if (mode_ != MemoryTierMode::GPU_ONLY && vram_budget_ > 0) {
+        const size_t avail = (vram_budget_ > vram_used_) ? (vram_budget_ - vram_used_) : 0u;
+        target = std::min(target, avail);
+    }
+    if (target < kAlign2M) {
+        return Status::Ok();
+    }
+
+    // Allocate 256 MiB aligned slabs (0.00 MiB WDDM slab fragmentation across 700+ mixed-size tensors,
+    // while avoiding a single monolithic 6+ GiB WDDM allocation that WDDM would evict all-at-once
+    // under heavy desktop compositor VRAM pressure!).
+    constexpr size_t kSlab = 256ULL * 1024 * 1024;
+    size_t remaining = target;
+    const size_t first_idx = vram_arenas_.size();
+    while (remaining >= kAlign2M) {
+        const size_t chunk = std::min(remaining, kSlab);
+        try {
+            CudaBuffer slab(chunk);
+            vram_arenas_.push_back(std::move(slab));
+            remaining -= chunk;
+        } catch (const std::exception&) {
+            break;
+        }
+    }
+    if (vram_arenas_.size() > first_idx) {
+        vram_arena_active_ = true;
+        vram_arena_idx_ = first_idx;
+        vram_arena_off_ = 0;
+    }
+    return Status::Ok();
+}
+
 TensorTier TieredMemoryManager::choose_tier(size_t nbytes, bool prefer_sparse_offload) const {
-    const bool fits_vram = (vram_used_ + nbytes <= vram_budget_);
+    const size_t eff_bytes = vram_arena_active_ ? ((nbytes + 255u) & ~size_t(255u)) : nbytes;
+    const bool fits_vram = (vram_used_ + eff_bytes <= vram_budget_);
 
     switch (mode_) {
         case MemoryTierMode::GPU_ONLY:
@@ -806,13 +855,34 @@ Status TieredMemoryManager::register_tensor(const TensorMeta& meta,
 
     if (mt->tier == TensorTier::VRAM) {
         try {
-            CudaBuffer buf(nbytes);
+            const size_t aligned_nbytes = (nbytes + 255u) & ~size_t(255u);
+            uint8_t* dst_dev = nullptr;
+            CudaBuffer standalone_buf;
+            bool used_arena = false;
+
+            if (vram_arena_active_ && aligned_nbytes > 0) {
+                while (vram_arena_idx_ < vram_arenas_.size()) {
+                    auto& arena = vram_arenas_[vram_arena_idx_];
+                    if (vram_arena_off_ + aligned_nbytes <= arena.size()) {
+                        dst_dev = arena.as<uint8_t>() + vram_arena_off_;
+                        vram_arena_off_ += aligned_nbytes;
+                        used_arena = true;
+                        break;
+                    }
+                    ++vram_arena_idx_;
+                    vram_arena_off_ = 0;
+                }
+            }
+            if (!used_arena) {
+                standalone_buf.allocate(nbytes);
+                dst_dev = static_cast<uint8_t*>(standalone_buf.data());
+            }
+
             if (mmap_ptr && nbytes > 0) {
                 // Double-buffered pinned staging + async H2D on default stream (0):
                 // - Overlaps CPU mmap page faults/copies with PCIe Gen4 pinned H2D DMA (~12 GB/s)
                 // - Implicitly ordered before downstream default-stream repack kernels with zero races!
                 size_t off = 0;
-                uint8_t* dst_dev = static_cast<uint8_t*>(buf.data());
                 while (off < nbytes) {
                     int s = upload_slot_;
                     const size_t cap = host_staging_[s].size();
@@ -860,9 +930,13 @@ Status TieredMemoryManager::register_tensor(const TensorMeta& meta,
                     upload_pending_[upload_slot_] = true;
                 }
             }
-            mt->gpu_ptr = buf.data();
-            vram_used_ += nbytes;
-            vram_blocks_.push_back(std::move(buf));
+            mt->gpu_ptr = dst_dev;
+            if (used_arena) {
+                vram_used_ += aligned_nbytes;
+            } else {
+                vram_used_ += nbytes;
+                vram_blocks_.push_back(std::move(standalone_buf));
+            }
         } catch (const std::exception& e) {
             if (mode_ == MemoryTierMode::GPU_ONLY) {
                 return Status::Error(10, std::string("VRAM allocation failed in GPU_ONLY mode for ") +
@@ -972,7 +1046,15 @@ void TieredMemoryManager::prefetch_async(ManagedTensor* t) {
     next_slot_ = (next_slot_ + 1) % STAGING_SLOTS;
     const size_t nbytes = static_cast<size_t>(t->meta.nbytes);
 
+    // Prevent Compute->DMA overwrite race: wait for prior compute kernels reading this slot!
+    if (slot_compute_used_[slot]) {
+        compute_done_[slot].record(slot_compute_stream_[slot]);
+        compute_done_[slot].wait_on(dma_stream_.get());
+        slot_compute_used_[slot] = false;
+    }
+
     if (gpu_scratch_[slot].size() < nbytes) {
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(dma_stream_.get()));
         gpu_scratch_[slot].allocate(nbytes);
     }
 
@@ -1013,6 +1095,8 @@ void* TieredMemoryManager::get_gpu_ptr(ManagedTensor* t, cudaStream_t compute_st
     for (int i = 0; i < STAGING_SLOTS; ++i) {
         if (scratch_resident_[i] == t) {
             dma_done_[i].wait_on(compute_stream);
+            slot_compute_stream_[i] = compute_stream;
+            slot_compute_used_[i] = true;
             return gpu_scratch_[i].data();
         }
     }
@@ -1021,6 +1105,8 @@ void* TieredMemoryManager::get_gpu_ptr(ManagedTensor* t, cudaStream_t compute_st
     for (int i = 0; i < STAGING_SLOTS; ++i) {
         if (scratch_resident_[i] == t) {
             dma_done_[i].wait_on(compute_stream);
+            slot_compute_stream_[i] = compute_stream;
+            slot_compute_used_[i] = true;
             return gpu_scratch_[i].data();
         }
     }

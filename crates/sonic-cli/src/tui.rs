@@ -159,16 +159,12 @@ impl TuiSession {
         let req = ChatCompletionRequest {
             model: self.model.clone(),
             messages,
-            tools: None,
-            tool_choice: None,
             temperature: Some(0.0),
-            top_p: None,
             max_tokens: Some(4096),
             stream: Some(true),
-            stop: None,
-            seed: None,
             kv_prefix_slot: Some("sonic-tui".to_owned()),
             enable_thinking: Some(self.enable_thinking),
+            ..ChatCompletionRequest::default()
         };
 
         let started = Instant::now();
@@ -189,7 +185,9 @@ impl TuiSession {
         writer.flush()?;
 
         let mut reply = String::new();
-        let mut tokens: u64 = 0;
+        let mut streamed_chunks: u64 = 0;
+        let mut usage_tokens: Option<u64> = None;
+        let mut final_timings: Option<sonic_protocol::CompletionTimings> = None;
 
         while let Some(chunk_res) = stream.next().await {
             match chunk_res {
@@ -197,14 +195,17 @@ impl TuiSession {
                     if let Some(usage) = chunk.usage
                         && usage.completion_tokens > 0
                     {
-                        tokens = u64::from(usage.completion_tokens);
+                        usage_tokens = Some(u64::from(usage.completion_tokens));
+                    }
+                    if let Some(timings) = chunk.timings {
+                        final_timings = Some(timings);
                     }
                     if let Some(choice) = chunk.choices.first()
                         && let Some(ref txt) = choice.delta.content
                         && !txt.is_empty()
                     {
                         reply.push_str(txt);
-                        tokens = tokens.saturating_add(1);
+                        streamed_chunks = streamed_chunks.saturating_add(1);
                         write!(writer, "{txt}")?;
                         writer.flush()?;
                     }
@@ -218,8 +219,13 @@ impl TuiSession {
         }
         writeln!(writer)?;
 
+        let tokens = usage_tokens.unwrap_or(streamed_chunks);
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
-        let tps = tokens as f64 / elapsed;
+        let tps = final_timings
+            .as_ref()
+            .map(|t| t.predicted_per_second)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| tokens as f64 / elapsed);
         if tokens > 0 {
             self.tokens_generated = self.tokens_generated.saturating_add(tokens);
             self.speed_sum += tps;
@@ -235,12 +241,18 @@ impl TuiSession {
 
         let ctx_used = self.estimated_context_tokens();
         let ctx_max = usize::try_from(self.ctx_k).unwrap_or(128) * 1024;
+        let eagle_suffix = final_timings
+            .as_ref()
+            .filter(|t| t.eagle_tau.is_finite() && t.eagle_tau > 1.0)
+            .map(|t| format!(" | eagle tau={:.2}", t.eagle_tau))
+            .unwrap_or_default();
         writeln!(
             writer,
-            "  [{} | +{} tok | {:.1} tok/s | ctx {}/{} | thinking:{}]",
+            "  [{} | +{} tok | {:.1} tok/s{} | ctx {}/{} | thinking:{}]",
             self.model,
             tokens,
             tps,
+            eagle_suffix,
             ctx_used,
             ctx_max,
             if self.enable_thinking { "on" } else { "off" }

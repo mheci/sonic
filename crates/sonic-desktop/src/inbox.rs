@@ -635,7 +635,7 @@ impl AttachmentKind {
             "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "wmv" | "flv" | "ts" => Self::Video,
             "wav" | "mp3" | "m4a" | "ogg" | "flac" | "aac" | "opus" | "wma" => Self::Audio,
             "pdf" | "zip" | "tar" | "gz" | "7z" | "rar" | "exe" | "dll" | "so" | "dylib"
-            | "gguf" | "safetensors" | "bin" | "wasm" => Self::BinaryFile,
+            | "sonic" | "gguf" | "safetensors" | "bin" | "wasm" => Self::BinaryFile,
             _ => Self::TextFile,
         }
     }

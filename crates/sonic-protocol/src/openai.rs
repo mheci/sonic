@@ -15,8 +15,11 @@ pub struct ModelListResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelObject {
     pub id: String,
+    #[serde(default)]
     pub object: String,
+    #[serde(default)]
     pub created: i64,
+    #[serde(default)]
     pub owned_by: String,
 }
 
@@ -93,6 +96,26 @@ impl ContentPart {
     ) -> Result<Self, ProtocolError> {
         let bytes = std::fs::read(path)?;
         Ok(Self::from_image_bytes(media_type, &bytes))
+    }
+
+    /// Reads an image file from disk, infers its MIME type from its extension, and encodes it
+    /// as a base64 `data:<mime>;base64,...` `ImageUrl` content part supported by `sonic-server`.
+    pub fn from_image_file_auto(path: impl AsRef<std::path::Path>) -> Result<Self, ProtocolError> {
+        let path_ref = path.as_ref();
+        let ext = path_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let media_type = match ext.as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("ppm") => "image/x-portable-pixmap",
+            Some("gif") => "image/gif",
+            Some("bmp") => "image/bmp",
+            _ => "application/octet-stream",
+        };
+        Self::from_image_file(path_ref, media_type)
     }
 
     /// Encodes raw WAV PCM bytes into a base64 `InputAudio` content part.
@@ -298,41 +321,124 @@ pub struct NamedFunctionChoice {
     pub name: String,
 }
 
-/// OpenAI `/v1/chat/completions` request payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn deserialize_opt_stop_sequences<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StopWire {
+        Single(String),
+        Many(Vec<String>),
+    }
+
+    match Option::<StopWire>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StopWire::Single(s)) => {
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(vec![s]))
+            }
+        }
+        Some(StopWire::Many(v)) => Ok(Some(v)),
+    }
+}
+
+/// OpenAI `/v1/chat/completions` request payload (including Sonic local CUDA engine extensions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDefinition>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f32>,
+    #[serde(
+        default,
+        alias = "repetition_penalty",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repeat_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_stop_sequences",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_prefix_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_mtp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_spec_tree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_spec_hybrid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_kv: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_prefix_kv: Option<bool>,
+}
+
+impl ChatCompletionRequest {
+    /// Constructs a minimal `/v1/chat/completions` request with all optional overrides unset.
+    #[must_use]
+    pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            ..Self::default()
+        }
+    }
 }
 
 /// Token usage counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
-    #[serde(default)]
     pub cached_tokens: u32,
+}
+
+/// Exact inference, Vision, Audio, and EAGLE-3/MTP speculative timings emitted by `sonic-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CompletionTimings {
+    pub prompt_n: u32,
+    pub prompt_cached_n: u32,
+    pub prompt_ms: f64,
+    pub prompt_per_second: f64,
+    pub predicted_n: u32,
+    pub predicted_ms: f64,
+    pub predicted_per_second: f64,
+    pub vision_encode_ms: f64,
+    pub audio_encode_ms: f64,
+    pub eagle_acceptance_rate: f64,
+    pub eagle_tau: f64,
 }
 
 /// Reason generation stopped.
@@ -354,15 +460,18 @@ pub struct ChatChoice {
 }
 
 /// Non-streaming `/v1/chat/completions` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionResponse {
     pub id: String,
     pub object: String,
+    #[serde(default)]
     pub created: i64,
     pub model: String,
     pub choices: Vec<ChatChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CompletionTimings>,
 }
 
 /// Streaming function call delta.
@@ -403,20 +512,86 @@ pub struct ChatChunkDelta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatChunkChoice {
     pub index: u32,
+    #[serde(default)]
     pub delta: ChatChunkDelta,
     pub finish_reason: Option<FinishReason>,
 }
 
 /// Streaming SSE chunk for `/v1/chat/completions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionChunk {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub object: String,
+    #[serde(default)]
     pub created: i64,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub choices: Vec<ChatChunkChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CompletionTimings>,
+}
+
+/// OpenAI `/v1/completions` raw text completion request payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TextCompletionRequest {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_stop_sequences",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_kv: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_prefix_kv: Option<bool>,
+}
+
+/// Single choice returned by `/v1/completions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextCompletionChoice {
+    pub index: u32,
+    pub text: String,
+    pub finish_reason: Option<FinishReason>,
+}
+
+/// Response returned by `POST /v1/completions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextCompletionResponse {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub object: String,
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub choices: Vec<TextCompletionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CompletionTimings>,
 }
 
 /// Input union for `/v1/embeddings`.
@@ -450,6 +625,7 @@ pub struct EmbeddingResponse {
     pub object: String,
     pub data: Vec<EmbeddingObject>,
     pub model: String,
+    #[serde(default)]
     pub usage: Usage,
 }
 

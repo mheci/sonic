@@ -81,6 +81,8 @@ pub struct LocalRuntimeStatus {
     pub vram_total_gib: f64,
     #[serde(default)]
     pub mmproj_loaded: bool,
+    #[serde(default)]
+    pub eagle_loaded: bool,
 }
 
 /// Live phase of loading a local model into `sonic-server`.
@@ -146,6 +148,7 @@ impl LocalRuntimeStatus {
             vram_used_gib: 0.0,
             vram_total_gib: 8.0,
             mmproj_loaded: false,
+            eagle_loaded: false,
         }
     }
 }
@@ -162,6 +165,7 @@ impl Default for LocalRuntimeStatus {
             vram_used_gib: 4.83,
             vram_total_gib: 8.0,
             mmproj_loaded: false,
+            eagle_loaded: false,
         }
     }
 }
@@ -234,6 +238,9 @@ pub struct LoadEngineModelSpec {
     pub model_path: String,
     pub vision_path: Option<String>,
     pub mtp_path: Option<String>,
+    pub eagle_path: Option<String>,
+    pub lora_path: Option<String>,
+    pub lora_scale: Option<f32>,
     pub load_vision_projector: bool,
     pub speculative_mtp_tree: bool,
     pub enable_thinking: bool,
@@ -445,6 +452,7 @@ pub enum DaemonEvent {
         vram_used_gib: Option<f64>,
         vram_total_gib: Option<f64>,
         mmproj_loaded: bool,
+        eagle_loaded: bool,
     },
     ChatReply {
         thread_id: String,
@@ -612,6 +620,7 @@ struct ParsedServerTelemetry {
     vram_used_gib: Option<f64>,
     vram_total_gib: Option<f64>,
     mmproj_loaded: bool,
+    eagle_loaded: bool,
 }
 
 fn parse_server_telemetry_json(val: &serde_json::Value) -> ParsedServerTelemetry {
@@ -634,11 +643,16 @@ fn parse_server_telemetry_json(val: &serde_json::Value) -> ParsedServerTelemetry
         .get("mmproj_loaded")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let eagle_loaded = val
+        .get("eagle_loaded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     ParsedServerTelemetry {
         decode_tok_per_sec,
         vram_used_gib,
         vram_total_gib,
         mmproj_loaded,
+        eagle_loaded,
     }
 }
 
@@ -982,6 +996,7 @@ impl DaemonBridge {
                                         vram_used_gib: Some(0.0),
                                         vram_total_gib: None,
                                         mmproj_loaded: false,
+                                        eagle_loaded: false,
                                     });
                                     w();
                                 });
@@ -1511,6 +1526,7 @@ async fn probe_local_endpoints(
         vram_used_gib: tel.vram_used_gib,
         vram_total_gib: tel.vram_total_gib,
         mmproj_loaded: tel.mmproj_loaded,
+        eagle_loaded: tel.eagle_loaded,
     });
     waker();
 }
@@ -1737,7 +1753,12 @@ async fn spawn_and_load_model(ctx: EngineSpawnCtx, spec: LoadEngineModelSpec) {
                     if lower.contains("loading model") {
                         phase = EngineLoadPhase::LoadingWeights;
                         pct = pct.max(36.0);
-                    } else if lower.contains("mmproj") || lower.contains("vision") || lower.contains("mtp") {
+                    } else if lower.contains("mmproj")
+                        || lower.contains("vision")
+                        || lower.contains("mtp")
+                        || lower.contains("eagle")
+                        || lower.contains("lora")
+                    {
                         phase = EngineLoadPhase::LoadingCompanions;
                         pct = pct.max(58.0);
                     } else if lower.contains("loaded ") {
@@ -1890,18 +1911,48 @@ pub fn build_sonic_server_args(spec: &LoadEngineModelSpec) -> Vec<String> {
     } else {
         args.push("--no-mmproj".to_owned());
     }
-    if spec.speculative_mtp_tree {
-        if let Some(ref mtp) = spec.mtp_path
-            && Path::new(mtp).exists()
+    if let Some(ref lora) = spec.lora_path
+        && Path::new(lora).exists()
+    {
+        args.push("--lora".to_owned());
+        args.push(lora.clone());
+        if let Some(scale) = spec.lora_scale
+            && scale.is_finite()
+            && scale > 0.0
         {
+            args.push("--lora-scale".to_owned());
+            args.push(format!("{scale:.3}"));
+        }
+    }
+    let eagle_file = spec
+        .eagle_path
+        .as_deref()
+        .filter(|p| Path::new(p).exists())
+        .or_else(|| {
+            spec.mtp_path.as_deref().filter(|p| {
+                let lower = p.to_ascii_lowercase();
+                lower.contains("eagle") && lower.ends_with(".bin") && Path::new(p).exists()
+            })
+        });
+    let mtp_file = spec.mtp_path.as_deref().filter(|p| {
+        let lower = p.to_ascii_lowercase();
+        !(lower.contains("eagle") && lower.ends_with(".bin")) && Path::new(p).exists()
+    });
+    if spec.speculative_mtp_tree {
+        if let Some(eagle) = eagle_file {
+            args.push("--eagle".to_owned());
+            args.push(eagle.to_owned());
+        }
+        if let Some(mtp) = mtp_file {
             args.push("--mtp".to_owned());
-            args.push(mtp.clone());
-        } else {
+            args.push(mtp.to_owned());
+        } else if eagle_file.is_none() {
             args.push("--no-mtp".to_owned());
         }
     } else {
         args.push("--no-spec".to_owned());
         args.push("--no-mtp".to_owned());
+        args.push("--no-eagle".to_owned());
     }
     if spec.lm_head_q4 {
         args.push("--lm-head-q4".to_owned());
@@ -3596,16 +3647,12 @@ async fn exec_spawn_subagent_tool(
         let req = ChatCompletionRequest {
             model: model.to_owned(),
             messages: sub_messages.clone(),
-            tools: None,
-            tool_choice: None,
             temperature: Some(0.0),
             top_p: Some(0.95),
             max_tokens: Some(1024),
             stream: Some(false),
-            stop: None,
-            seed: None,
-            kv_prefix_slot: None,
             enable_thinking: Some(false),
+            ..ChatCompletionRequest::default()
         };
         let resp = match client
             .post(format!("{server_url}/v1/chat/completions"))
@@ -3747,16 +3794,12 @@ async fn run_oneshot_local_completion(
                 tool_call_id: None,
             },
         ],
-        tools: None,
-        tool_choice: None,
         temperature: Some(0.0),
         top_p: Some(0.9),
         max_tokens: Some(max_tokens),
         stream: Some(false),
-        stop: None,
-        seed: None,
-        kv_prefix_slot: None,
         enable_thinking: Some(false),
+        ..ChatCompletionRequest::default()
     };
     let resp = client
         .post(format!("{server_url}/v1/chat/completions"))
@@ -3887,16 +3930,13 @@ async fn dispatch_streaming_chat_messages(
     let req = ChatCompletionRequest {
         model: turn.model.clone(),
         messages: turn.messages.clone(),
-        tools: None,
-        tool_choice: None,
         temperature: Some(eff_temp),
         top_p: Some(0.95),
         max_tokens: Some(max_tokens),
         stream: Some(true),
-        stop: None,
-        seed: None,
         kv_prefix_slot: Some(format!("sonic-thread-{}", turn.thread_id)),
         enable_thinking: Some(turn.enable_thinking),
+        ..ChatCompletionRequest::default()
     };
 
     let resp = client
@@ -3931,6 +3971,8 @@ async fn dispatch_streaming_chat_messages(
     let mut sse_buf = String::new();
     let mut accumulated = String::new();
     let mut tokens_generated: u64 = 0;
+    let mut usage_completion_tokens: Option<u64> = None;
+    let mut engine_tps: Option<f64> = None;
     let mut last_emit = Instant::now();
     let mut last_phase = initial_phase;
     let mut finish_reason: Option<String> = None;
@@ -3965,6 +4007,20 @@ async fn dispatch_streaming_chat_messages(
                 {
                     return Err(ChatDispatchError::Server(err_msg.to_owned()));
                 }
+                if let Some(ct) = val
+                    .pointer("/usage/completion_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|&n| n > 0)
+                {
+                    usage_completion_tokens = Some(ct);
+                }
+                if let Some(tps) = val
+                    .pointer("/timings/predicted_per_second")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    engine_tps = Some(tps);
+                }
                 if let Some(fr) = val
                     .pointer("/choices/0/finish_reason")
                     .and_then(serde_json::Value::as_str)
@@ -3979,7 +4035,7 @@ async fn dispatch_streaming_chat_messages(
                     tokens_generated = tokens_generated.saturating_add(1);
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
                     let elapsed_secs = (elapsed_ms as f64 / 1000.0).max(0.05);
-                    let tok_per_sec = tokens_generated as f64 / elapsed_secs;
+                    let tok_per_sec = engine_tps.unwrap_or(tokens_generated as f64 / elapsed_secs);
                     let phase = infer_generation_phase(&accumulated, turn.enable_thinking);
 
                     if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(60) {
@@ -4016,6 +4072,20 @@ async fn dispatch_streaming_chat_messages(
         if data != "[DONE]"
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(data)
         {
+            if let Some(ct) = val
+                .pointer("/usage/completion_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&n| n > 0)
+            {
+                usage_completion_tokens = Some(ct);
+            }
+            if let Some(tps) = val
+                .pointer("/timings/predicted_per_second")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                engine_tps = Some(tps);
+            }
             if let Some(fr) = val
                 .pointer("/choices/0/finish_reason")
                 .and_then(serde_json::Value::as_str)
@@ -4033,8 +4103,9 @@ async fn dispatch_streaming_chat_messages(
     }
 
     let elapsed_secs = (t0.elapsed().as_millis() as f64 / 1000.0).max(0.05);
-    let final_tok = tokens_generated.max((accumulated.len() as u64 / 4).max(1));
-    let final_tps = final_tok as f64 / elapsed_secs;
+    let final_tok = usage_completion_tokens
+        .unwrap_or_else(|| tokens_generated.max((accumulated.len() as u64 / 4).max(1)));
+    let final_tps = engine_tps.unwrap_or_else(|| final_tok as f64 / elapsed_secs);
     Ok((
         accumulated,
         final_tok,
@@ -4138,16 +4209,12 @@ async fn generate_concise_session_title(
                 tool_call_id: None,
             },
         ],
-        tools: None,
-        tool_choice: None,
         temperature: Some(0.0),
         top_p: Some(0.9),
         max_tokens: Some(24),
         stream: Some(false),
-        stop: None,
-        seed: None,
-        kv_prefix_slot: None,
         enable_thinking: Some(false),
+        ..ChatCompletionRequest::default()
     };
     let resp = client
         .post(format!("{server_url}/v1/chat/completions"))
@@ -4384,12 +4451,16 @@ mod tests {
         let payload = serde_json::json!({
             "decode_tok_per_sec": 300.49,
             "vram_used_bytes": 5_156_913_152u64,
-            "vram_total_bytes": 8_585_740_288u64
+            "vram_total_bytes": 8_585_740_288u64,
+            "mmproj_loaded": true,
+            "eagle_loaded": true
         });
         let parsed = parse_server_telemetry_json(&payload);
         assert_eq!(parsed.decode_tok_per_sec, Some(300.49));
         assert!((parsed.vram_used_gib.expect("vram_used_gib") - 4.8027).abs() < 0.01);
         assert!((parsed.vram_total_gib.expect("vram_total_gib") - 7.9961).abs() < 0.01);
+        assert!(parsed.mmproj_loaded);
+        assert!(parsed.eagle_loaded);
 
         let empty = parse_server_telemetry_json(&serde_json::json!({
             "decode_tok_per_sec": 0.0,
@@ -4398,6 +4469,8 @@ mod tests {
         assert_eq!(empty.decode_tok_per_sec, None);
         assert_eq!(empty.vram_used_gib, None);
         assert_eq!(empty.vram_total_gib, None);
+        assert!(!empty.mmproj_loaded);
+        assert!(!empty.eagle_loaded);
     }
 
     #[tokio::test]

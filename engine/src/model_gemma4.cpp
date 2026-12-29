@@ -367,6 +367,9 @@ bool sonic_profile_enabled_m() {
 ModelArch parse_arch_name(const std::string& a) {
     if (a == "gemma4") return ModelArch::GEMMA4;
     if (a == "gemma4-assistant") return ModelArch::GEMMA4_ASSISTANT;
+    if (a == "muse-glimmer" || a == "muse_glimmer" || a == "MuseGlimmerForCausalLM") {
+        return ModelArch::MUSE_GLIMMER;
+    }
     if (a == "llama" || a == "LlamaForCausalLM") return ModelArch::LLAMA;
     if (a == "qwen2" || a == "Qwen2ForCausalLM") return ModelArch::QWEN2;
     if (a == "qwen3" || a == "qwen3moe" || a == "Qwen3ForCausalLM") return ModelArch::QWEN3;
@@ -418,10 +421,26 @@ ModelConfig parse_config_from_gguf(const GGUFFile& gguf) {
     }
 
     if (const auto* pat = gguf.find_kv(p + "attention.sliding_window_pattern")) {
-        cfg.is_swa = pat->arr_bool;
+        if (!pat->arr_bool.empty()) {
+            cfg.is_swa = pat->arr_bool;
+        } else if (!pat->arr_u32.empty()) {
+            cfg.is_swa.resize(pat->arr_u32.size());
+            for (size_t i = 0; i < pat->arr_u32.size(); ++i) cfg.is_swa[i] = (pat->arr_u32[i] != 0u);
+        } else if (!pat->arr_i32.empty()) {
+            cfg.is_swa.resize(pat->arr_i32.size());
+            for (size_t i = 0; i < pat->arr_i32.size(); ++i) cfg.is_swa[i] = (pat->arr_i32[i] != 0);
+        }
     }
     if (static_cast<int>(cfg.is_swa.size()) != cfg.n_layers) {
-        cfg.is_swa.assign(cfg.n_layers, false);
+        if (cfg.arch == ModelArch::MUSE_GLIMMER) {
+            const uint32_t n_pat = gguf.get_u32(p + "attention.sliding_window_pattern", 4u);
+            cfg.is_swa.resize(cfg.n_layers);
+            for (int il = 0; il < cfg.n_layers; ++il) {
+                cfg.is_swa[il] = (n_pat == 0u) || (static_cast<uint32_t>(il) % n_pat < (n_pat - 1u));
+            }
+        } else {
+            cfg.is_swa.assign(cfg.n_layers, false);
+        }
     }
 
     cfg.kv_source.resize(cfg.n_layers);
@@ -441,6 +460,19 @@ ModelConfig parse_config_from_gguf(const GGUFFile& gguf) {
         cfg.neox_rope = true;
         cfg.scale_embeddings = true;
         cfg.tie_word_embeddings = true;
+    } else if (cfg.arch == ModelArch::MUSE_GLIMMER) {
+        cfg.post_norm_eps = 1e-8f;
+        cfg.logit_scale = gguf.get_f32(p + "logit_scale", 1.0f);
+        cfg.final_logit_softcapping = gguf.get_f32(p + "final_logit_softcapping", 20.0f);
+        cfg.attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        cfg.use_geglu = false;
+        cfg.neox_rope = false;
+        cfg.scale_embeddings = false;
+        cfg.norm_embeddings = true;
+        cfg.has_attn_gate = true;
+        cfg.tie_word_embeddings = (gguf.find_tensor("output.weight") == nullptr);
+        cfg.rope_freq_base_swa = gguf.get_f32(p + "rope.freq_base_swa", cfg.rope_freq_base);
+        cfg.has_rope = cfg.is_swa;
     } else {
         cfg.attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         cfg.use_geglu = false;
@@ -489,6 +521,9 @@ std::unique_ptr<InferenceModel> create_model_for_arch(ModelArch arch) {
     if (arch == ModelArch::GEMMA4) {
         return std::make_unique<Gemma4Model>();
     }
+    if (arch == ModelArch::MUSE_GLIMMER) {
+        return std::make_unique<MuseGlimmerModel>();
+    }
     return std::make_unique<GenericTransformerModel>();
 }
 
@@ -496,6 +531,12 @@ void bind_pending_sonic_file(const InferenceModel* model, const SonicFormatFile*
     std::lock_guard<std::mutex> lk(g_extra_state_mu);
     if (sf) g_pending_sonic_files[model] = sf;
     else g_pending_sonic_files.erase(model);
+}
+
+const SonicFormatFile* get_pending_sonic_file(const InferenceModel* model) {
+    std::lock_guard<std::mutex> lk(g_extra_state_mu);
+    auto it = g_pending_sonic_files.find(model);
+    return (it != g_pending_sonic_files.end()) ? it->second : nullptr;
 }
 
 bool model_has_sonic_q4_tok_embd(const InferenceModel* model) {

@@ -7,7 +7,7 @@
 //! - Exact VRAM + Paged KV cache + tier/quant/context auto-tuner (`auto_tune_local_model`)
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -18,6 +18,11 @@ use crate::catalog::HardwareProfile;
 use crate::error::{DaemonError, DaemonResult};
 
 const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
+const SONIC_MAGIC: u32 = 0x4D43_4E53; // "SNCM" little-endian
+const SONIC_HEADER_BYTES: usize = 4096;
+const SONIC_TENSOR_DESC_BYTES: usize = 192;
+const SONIC_TENSOR_FLAG_SPARSE_OFFLOAD: u32 = 1 << 0;
+const SONIC_TENSOR_FLAG_OPTIONAL_LM_HEAD: u32 = 1 << 4;
 const KV_PAGE_TOKENS: u64 = 16;
 const KV_PAGE_ALIGN: u64 = 4096;
 const MIB: u64 = 1024 * 1024;
@@ -25,8 +30,13 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 const WINDOWS_WDDM_RESERVE_BYTES: u64 = 650 * MIB;
 const LINUX_OS_RESERVE_BYTES: u64 = 350 * MIB;
+const MUSE_WINDOWS_WDDM_RESERVE_BYTES: u64 = 260 * MIB;
+const MUSE_LINUX_OS_RESERVE_BYTES: u64 = 150 * MIB;
 const BASE_CUDA_SCRATCH_BYTES: u64 = 320 * MIB;
+const MUSE_CUDA_SCRATCH_BYTES: u64 = 190 * MIB;
 const MTP_SCRATCH_OVERHEAD_BYTES: u64 = 48 * MIB;
+const EAGLE_SCRATCH_OVERHEAD_BYTES: u64 = 8 * MIB;
+const LORA_SCRATCH_OVERHEAD_BYTES: u64 = 4 * MIB;
 const MMPROJ_SCRATCH_OVERHEAD_BYTES: u64 = 64 * MIB;
 
 /// GGUF or Safetensors architectural metadata inspected directly from disk without loading weights.
@@ -267,6 +277,10 @@ pub fn inspect_gguf_header(path: &Path) -> DaemonResult<GgufModelInspection> {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
+    if ext == "sonic" {
+        return inspect_sonic_file(path);
+    }
+
     if ext == "safetensors"
         || path
             .file_name()
@@ -277,6 +291,239 @@ pub fn inspect_gguf_header(path: &Path) -> DaemonResult<GgufModelInspection> {
     }
 
     inspect_gguf_file(path)
+}
+
+fn sonic_profile_label(profile_id: u32) -> &'static str {
+    match profile_id {
+        0 => "SONIC-LOSSLESS",
+        1 => "SONIC-BALANCED",
+        2 => "SONIC-TURBO",
+        3 => "MUSE-Q2",
+        4 => "MUSE-HYPER",
+        5 => "MUSE-VQ8",
+        _ => "SONIC",
+    }
+}
+
+/// Inspects a pre-packed zero-copy `.sonic` (`SNCM v1`) CUDA container directly from disk
+/// without loading tensor weights.
+pub fn inspect_sonic_file(path: &Path) -> DaemonResult<GgufModelInspection> {
+    let t0 = Instant::now();
+    let mut file = File::open(path).map_err(|e| {
+        DaemonError::Internal(format!("failed to open .sonic {}: {e}", path.display()))
+    })?;
+    let file_size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_size_bytes < SONIC_HEADER_BYTES as u64 {
+        return Err(DaemonError::BadRequest(format!(
+            "truncated .sonic header in {}",
+            path.display()
+        )));
+    }
+
+    let mut hdr = [0u8; SONIC_HEADER_BYTES];
+    file.read_exact(&mut hdr)
+        .map_err(|e| DaemonError::BadRequest(format!("failed to read .sonic header: {e}")))?;
+
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+    };
+    let u64_at = |off: usize| -> u64 {
+        u64::from_le_bytes([
+            hdr[off],
+            hdr[off + 1],
+            hdr[off + 2],
+            hdr[off + 3],
+            hdr[off + 4],
+            hdr[off + 5],
+            hdr[off + 6],
+            hdr[off + 7],
+        ])
+    };
+
+    let magic = u32_at(0);
+    if magic != SONIC_MAGIC {
+        return Err(DaemonError::BadRequest(format!(
+            "invalid .sonic magic 0x{magic:08x} in {}",
+            path.display()
+        )));
+    }
+    let version = u32_at(4);
+    let profile_id = u32_at(20);
+    let arch_code = u32_at(24);
+    let tensor_count = u64::from(u32_at(28));
+    let config_json_offset = u64_at(40);
+    let config_json_size = u64_at(48);
+    let tensor_table_offset = u64_at(72);
+
+    let cfg_val: Value = if config_json_size > 0 && config_json_size <= 8 * MIB {
+        file.seek(SeekFrom::Start(config_json_offset))
+            .map_err(|e| DaemonError::BadRequest(format!("seek .sonic config_json failed: {e}")))?;
+        let mut raw = vec![0u8; config_json_size as usize];
+        file.read_exact(&mut raw)
+            .map_err(|e| DaemonError::BadRequest(format!("read .sonic config_json failed: {e}")))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| DaemonError::BadRequest(format!("invalid .sonic config_json: {e}")))?
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+
+    let arch_fallback = match arch_code {
+        1 | 2 => "gemma4",
+        3 => "llama",
+        4 => "qwen2",
+        5 => "qwen3",
+        6 => "mistral",
+        7 => "deepseek2",
+        8 => "muse-glimmer",
+        _ => "llama",
+    };
+    let architecture = cfg_val
+        .get("arch_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(arch_fallback)
+        .to_ascii_lowercase();
+    let is_muse = architecture == "muse-glimmer" || architecture == "muse_glimmer";
+    let name = cfg_val
+        .get("model_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&architecture)
+                .to_owned()
+        });
+
+    let block_count = json_u32(&cfg_val, "n_layers").unwrap_or(32);
+    let embedding_length = json_u32(&cfg_val, "n_embd").unwrap_or(4096);
+    let head_count = json_u32(&cfg_val, "n_heads").unwrap_or(32).max(1);
+    let head_count_kv = json_u32(&cfg_val, "n_kv_heads")
+        .unwrap_or(head_count)
+        .max(1);
+    let key_length =
+        json_u32(&cfg_val, "head_dim").unwrap_or_else(|| (embedding_length / head_count).max(64));
+    let key_length_swa = json_u32(&cfg_val, "head_dim_swa").unwrap_or(key_length);
+    let sliding_window = json_u32(&cfg_val, "swa_window").unwrap_or(0);
+    let shared_kv_layers = json_u32(&cfg_val, "shared_kv_layers").unwrap_or(0);
+    let context_length = json_u32(&cfg_val, "max_context").unwrap_or(32_768);
+    let feed_forward_length = json_u32(&cfg_val, "n_ff").unwrap_or(embedding_length * 4);
+    let expert_count = json_u32(&cfg_val, "n_experts").unwrap_or(0);
+    let expert_used_count = json_u32(&cfg_val, "n_experts_used").unwrap_or(0);
+    let embedding_length_per_layer = json_u32(&cfg_val, "n_embd_per_layer").unwrap_or(0);
+    let vocab_size = json_u32(&cfg_val, "n_vocab").unwrap_or(32_000);
+
+    let mut is_swa_layer: Vec<bool> = cfg_val
+        .get("is_swa")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_bool().unwrap_or(false))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if is_swa_layer.len() != block_count as usize {
+        is_swa_layer = vec![false; block_count as usize];
+    }
+
+    let mut total_tensor_bytes: u64 = 0;
+    let mut sparse_ple_bytes: u64 = 0;
+    let mut embedding_bytes: u64 = 0;
+    let mut lm_head_bytes: u64 = 0;
+    let mut moe_expert_bytes: u64 = 0;
+
+    let max_table_bytes = tensor_count.saturating_mul(SONIC_TENSOR_DESC_BYTES as u64);
+    if tensor_count > 0 && tensor_table_offset.saturating_add(max_table_bytes) <= file_size_bytes {
+        file.seek(SeekFrom::Start(tensor_table_offset))
+            .map_err(|e| {
+                DaemonError::BadRequest(format!("seek .sonic tensor table failed: {e}"))
+            })?;
+        let mut tbuf = vec![0u8; max_table_bytes as usize];
+        file.read_exact(&mut tbuf).map_err(|e| {
+            DaemonError::BadRequest(format!("read .sonic tensor table failed: {e}"))
+        })?;
+
+        for chunk in tbuf.as_chunks::<SONIC_TENSOR_DESC_BYTES>().0 {
+            let nul_pos = chunk[..96].iter().position(|&b| b == 0).unwrap_or(96);
+            let tname = String::from_utf8_lossy(&chunk[..nul_pos]);
+            let flags = u32::from_le_bytes([chunk[108], chunk[109], chunk[110], chunk[111]]);
+            if (flags & SONIC_TENSOR_FLAG_OPTIONAL_LM_HEAD) != 0 {
+                continue;
+            }
+            let data_nbytes = u64::from_le_bytes([
+                chunk[152], chunk[153], chunk[154], chunk[155], chunk[156], chunk[157], chunk[158],
+                chunk[159],
+            ]);
+            let row_scales_nbytes = u64::from_le_bytes([
+                chunk[168], chunk[169], chunk[170], chunk[171], chunk[172], chunk[173], chunk[174],
+                chunk[175],
+            ]);
+            let tb = data_nbytes.saturating_add(row_scales_nbytes);
+            total_tensor_bytes = total_tensor_bytes.saturating_add(tb);
+
+            let is_sparse = (flags & SONIC_TENSOR_FLAG_SPARSE_OFFLOAD) != 0
+                || tname == "per_layer_token_embd.weight"
+                || (is_muse && tname == "token_embd.weight");
+            if is_sparse {
+                sparse_ple_bytes = sparse_ple_bytes.saturating_add(tb);
+            }
+            if tname == "token_embd.weight" || tname == "output.weight" {
+                embedding_bytes = embedding_bytes.saturating_add(tb);
+            }
+            if tname == "output.weight"
+                || (tname == "token_embd.weight" && !is_muse && lm_head_bytes == 0)
+            {
+                lm_head_bytes = tb;
+            }
+            if tname.contains("_exps.") || tname.contains(".experts.") {
+                moe_expert_bytes = moe_expert_bytes.saturating_add(tb);
+            }
+        }
+    }
+
+    let effective_total = if total_tensor_bytes > 0 {
+        total_tensor_bytes
+    } else {
+        file_size_bytes.saturating_sub(SONIC_HEADER_BYTES as u64)
+    };
+    let active_compute_bytes = effective_total.saturating_sub(sparse_ple_bytes);
+    let file_type_name = sonic_profile_label(profile_id).to_owned();
+
+    Ok(GgufModelInspection {
+        format: "sonic".to_owned(),
+        gguf_version: version,
+        path: path.to_path_buf(),
+        architecture,
+        name,
+        file_type: Some(profile_id),
+        file_type_name: file_type_name.clone(),
+        block_count,
+        embedding_length,
+        head_count,
+        head_count_kv,
+        key_length,
+        key_length_swa,
+        sliding_window,
+        is_swa_layer,
+        shared_kv_layers,
+        context_length,
+        feed_forward_length,
+        expert_count,
+        expert_used_count,
+        embedding_length_per_layer,
+        vocab_size,
+        tensor_count,
+        total_tensor_bytes: effective_total,
+        sparse_ple_bytes,
+        embedding_bytes,
+        lm_head_bytes,
+        lm_head_dtype: file_type_name,
+        moe_expert_bytes,
+        active_compute_bytes,
+        file_size_bytes,
+        inspect_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 /// Inspects a Safetensors model directory, `.safetensors` file, or `config.json` path.
@@ -882,6 +1129,7 @@ fn ggml_dtype_info(raw_type: u32) -> (&'static str, u64, u64) {
         34 => ("TQ1_0", 256, 54),
         35 => ("TQ2_0", 256, 66),
         39 => ("MXFP4", 32, 17),
+        42 => ("Q2_0", 64, 18),
         100 => ("FP8_E4M3", 1, 1),
         _ => ("UNKNOWN", 1, 2),
     }
@@ -1143,6 +1391,10 @@ fn inspect_gguf_file(path: &Path) -> DaemonResult<GgufModelInspection> {
         .architecture
         .unwrap_or_else(|| "llama".to_owned())
         .to_ascii_lowercase();
+    let is_muse = architecture == "muse-glimmer" || architecture == "muse_glimmer";
+    if is_muse && tok_embd_bytes > 0 {
+        sparse_ple_bytes = sparse_ple_bytes.saturating_add(tok_embd_bytes);
+    }
     let name = kv.name.unwrap_or_else(|| {
         path.file_stem()
             .and_then(|s| s.to_str())
@@ -1179,8 +1431,10 @@ fn inspect_gguf_file(path: &Path) -> DaemonResult<GgufModelInspection> {
 
     let (lm_head_bytes, lm_head_dtype) = if output_bytes > 0 {
         (output_bytes, output_dtype)
-    } else {
+    } else if !is_muse {
         (tok_embd_bytes, tok_embd_dtype)
+    } else {
+        (0, String::new())
     };
 
     // Fallback: if file had 0 tensor bytes recorded (synthetic minimal header), estimate from file size
@@ -1230,8 +1484,9 @@ fn inspect_gguf_file(path: &Path) -> DaemonResult<GgufModelInspection> {
 fn infer_quant_from_filename(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
     for tag in [
-        "Q4_K_M", "Q4_K_S", "Q4_K", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q4_0", "IQ4_XS", "IQ4_NL",
-        "Q3_K_M", "Q2_K", "BF16", "F16", "FP8",
+        "MUSE-VQ8", "VQ8", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M",
+        "TQ2_0", "TQ1_0", "Q4_K_M", "Q4_K_S", "Q4_K", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q4_0",
+        "IQ4_XS", "IQ4_NL", "Q3_K_M", "Q2_K", "Q2_0", "BF16", "F16", "FP8",
     ] {
         if upper.contains(tag) {
             return tag.to_owned();
@@ -1255,6 +1510,28 @@ pub fn recommended_sampling_for_model(
 ) -> ModelSamplingDefaults {
     let arch = architecture.trim().to_ascii_lowercase();
     let name = model_name.trim().to_ascii_lowercase();
+
+    // 0. Muse-Glimmer-1.5 (temp=1.0, top_p=0.95, top_k=64; 32K recommended ctx; thinking OFF by default)
+    if arch == "muse-glimmer"
+        || arch == "muse_glimmer"
+        || name.contains("muse-glimmer")
+        || name.contains("muse_glimmer")
+        || name.contains("muse glimmer")
+    {
+        return ModelSamplingDefaults {
+            family: "muse-glimmer".to_owned(),
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 64,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            supports_thinking: true,
+            recommended_thinking: false,
+            recommended_max_output_tokens: 8192,
+            recommended_ctx_k: 32,
+            notes: "Muse-Glimmer-1.5 official baseline (temp=1.0, top_p=0.95, top_k=64); thinking OFF by default in Sonic with 0-VRAM streaming Vision + LoRA + EAGLE-3 support.".to_owned(),
+        };
+    }
 
     // 1. Gemma 4 (Google official baseline: temp=1.0, top_p=0.95, top_k=64; 128K native ctx)
     if arch == "gemma4"
@@ -1754,30 +2031,43 @@ fn estimate_gpu_bandwidth_gbps(gpu_name: &str, vram_bytes: u64) -> f64 {
     }
 }
 
-fn discover_companion_sizes(model_path: &Path) -> (Option<u64>, Option<u64>) {
+#[derive(Debug, Default)]
+struct DiscoveredCompanions {
+    mmproj_bytes: Option<u64>,
+    mtp_bytes: Option<u64>,
+    lora_bytes: Option<u64>,
+    lora_path: Option<PathBuf>,
+    eagle_bytes: Option<u64>,
+    eagle_path: Option<PathBuf>,
+}
+
+fn discover_companions(model_path: &Path) -> DiscoveredCompanions {
+    let mut out = DiscoveredCompanions::default();
     let dir = if model_path.is_dir() {
         model_path
     } else {
         match model_path.parent() {
             Some(p) => p,
-            None => return (None, None),
+            None => return out,
         }
     };
-    let mut mmproj_sz = None;
-    let mut mtp_sz = None;
+    let canon_model = fs::canonicalize(model_path).ok();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if !p.is_file() {
                 continue;
             }
-            let is_gguf = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-            if !is_gguf {
+            if let Some(ref cm) = canon_model
+                && fs::canonicalize(&p).ok().as_ref() == Some(cm)
+            {
                 continue;
             }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
             let fname = p
                 .file_name()
                 .and_then(|f| f.to_str())
@@ -1787,14 +2077,22 @@ fn discover_companion_sizes(model_path: &Path) -> (Option<u64>, Option<u64>) {
             if sz == 0 {
                 continue;
             }
-            if mmproj_sz.is_none() && fname.contains("mmproj") {
-                mmproj_sz = Some(sz);
-            } else if mtp_sz.is_none() && fname.contains("mtp") {
-                mtp_sz = Some(sz);
+            if ext == "gguf" {
+                if out.mmproj_bytes.is_none() && fname.contains("mmproj") {
+                    out.mmproj_bytes = Some(sz);
+                } else if out.mtp_bytes.is_none() && fname.contains("mtp") {
+                    out.mtp_bytes = Some(sz);
+                } else if out.lora_bytes.is_none() && fname.contains("lora") {
+                    out.lora_bytes = Some(sz);
+                    out.lora_path = Some(p);
+                }
+            } else if ext == "bin" && out.eagle_bytes.is_none() && fname.contains("eagle") {
+                out.eagle_bytes = Some(sz);
+                out.eagle_path = Some(p);
             }
         }
     }
-    (mmproj_sz, mtp_sz)
+    out
 }
 
 fn estimate_lm_head_q4_savings(inspection: &GgufModelInspection) -> u64 {
@@ -1843,17 +2141,22 @@ pub fn auto_tune_from_inspection(
         .cuda_sm
         .unwrap_or_else(|| infer_cuda_sm_from_gpu_name(&req.hardware.gpu_name));
     let is_windows = req.is_windows.unwrap_or(cfg!(target_os = "windows"));
-    let os_reserve = if is_windows {
-        WINDOWS_WDDM_RESERVE_BYTES
-    } else {
-        LINUX_OS_RESERVE_BYTES
+    let is_muse =
+        inspection.architecture == "muse-glimmer" || inspection.architecture == "muse_glimmer";
+    let os_reserve = match (is_muse, is_windows) {
+        (true, true) => MUSE_WINDOWS_WDDM_RESERVE_BYTES,
+        (true, false) => MUSE_LINUX_OS_RESERVE_BYTES,
+        (false, true) => WINDOWS_WDDM_RESERVE_BYTES,
+        (false, false) => LINUX_OS_RESERVE_BYTES,
     };
 
     let gpu_vram = req.hardware.vram_bytes.max(1);
     let usable_vram = gpu_vram.saturating_sub(os_reserve);
     let ram_budget = req.hardware.ram_bytes.saturating_mul(65) / 100;
 
-    let scratch_bytes = if inspection.active_compute_bytes < GIB {
+    let scratch_bytes = if is_muse {
+        MUSE_CUDA_SCRATCH_BYTES
+    } else if inspection.active_compute_bytes < GIB {
         192 * MIB
     } else if inspection.active_compute_bytes > 24 * GIB {
         512 * MIB
@@ -1862,16 +2165,27 @@ pub fn auto_tune_from_inspection(
     };
 
     // Auto-discover sibling companion sizes if caller did not supply them
-    let (disc_mm, disc_mtp) = if req.mmproj_size_bytes.is_none() || req.mtp_size_bytes.is_none() {
-        discover_companion_sizes(&req.model_path)
+    let disc = discover_companions(&req.model_path);
+    let mmproj_file_bytes = req.mmproj_size_bytes.or(disc.mmproj_bytes).unwrap_or(0);
+    let mtp_file_bytes = req.mtp_size_bytes.or(disc.mtp_bytes).unwrap_or(0);
+    let lora_vram_bytes = disc
+        .lora_bytes
+        .map(|sz| {
+            sz.saturating_mul(2)
+                .saturating_add(LORA_SCRATCH_OVERHEAD_BYTES)
+        })
+        .unwrap_or(0);
+    let eagle_vram_bytes = if is_muse {
+        disc.eagle_bytes
+            .map(|sz| sz.saturating_add(EAGLE_SCRATCH_OVERHEAD_BYTES))
+            .unwrap_or(0)
     } else {
-        (None, None)
+        0
     };
-    let mmproj_file_bytes = req.mmproj_size_bytes.or(disc_mm).unwrap_or(0);
-    let mtp_file_bytes = req.mtp_size_bytes.or(disc_mtp).unwrap_or(0);
 
     let vision_enabled = req.load_vision && mmproj_file_bytes > 0;
-    let vision_vram_bytes = if vision_enabled {
+    // Muse-Glimmer Vision uses zero-cuBLAS 0-VRAM ping-pong tensor-slice streaming (0 persistent MiB!)
+    let vision_vram_bytes = if vision_enabled && !is_muse {
         mmproj_file_bytes.saturating_add(MMPROJ_SCRATCH_OVERHEAD_BYTES)
     } else {
         0
@@ -1879,17 +2193,21 @@ pub fn auto_tune_from_inspection(
 
     let is_gemma4 = inspection.architecture == "gemma4";
     let mtp_candidate = match req.want_mtp {
-        Some(true) => is_gemma4 || mtp_file_bytes > 0,
+        Some(true) => is_gemma4 || mtp_file_bytes > 0 || (is_muse && eagle_vram_bytes > 0),
         Some(false) => false,
-        None => is_gemma4 && mtp_file_bytes > 0,
+        None => (is_gemma4 && mtp_file_bytes > 0) || (is_muse && eagle_vram_bytes > 0),
     };
     let mtp_vram_bytes = if mtp_candidate {
-        let base = if mtp_file_bytes > 0 {
-            mtp_file_bytes
+        if is_muse && eagle_vram_bytes > 0 {
+            eagle_vram_bytes
         } else {
-            172 * MIB
-        };
-        base.saturating_add(MTP_SCRATCH_OVERHEAD_BYTES)
+            let base = if mtp_file_bytes > 0 {
+                mtp_file_bytes
+            } else {
+                172 * MIB
+            };
+            base.saturating_add(MTP_SCRATCH_OVERHEAD_BYTES)
+        }
     } else {
         0
     };
@@ -1914,6 +2232,7 @@ pub fn auto_tune_from_inspection(
 
     let overhead_with_mtp = scratch_bytes
         .saturating_add(vision_vram_bytes)
+        .saturating_add(lora_vram_bytes)
         .saturating_add(mtp_vram_bytes);
 
     // Pick context + KV dtype + lm_head_q4 + tier
@@ -2026,6 +2345,7 @@ pub fn auto_tune_from_inspection(
     let effective_mtp_vram = if chosen_mtp { mtp_vram_bytes } else { 0 };
     let effective_overhead = scratch_bytes
         .saturating_add(vision_vram_bytes)
+        .saturating_add(lora_vram_bytes)
         .saturating_add(effective_mtp_vram);
 
     // Select fastest safe memory tier: gpu_only > gpu_ram > gpu_ram_nvme / gpu_nvme
@@ -2206,7 +2526,21 @@ pub fn auto_tune_from_inspection(
     if !vision_enabled {
         server_args.push("--no-mmproj".to_owned());
     }
-    if !use_mtp_tree {
+    if let Some(ref lora) = disc.lora_path {
+        server_args.push("--lora".to_owned());
+        server_args.push(lora.display().to_string());
+    }
+    if is_muse {
+        if let Some(ref eagle) = disc.eagle_path
+            && use_mtp_tree
+        {
+            server_args.push("--eagle".to_owned());
+            server_args.push(eagle.display().to_string());
+        } else if !use_mtp_tree {
+            server_args.push("--no-eagle".to_owned());
+            server_args.push("--no-spec".to_owned());
+        }
+    } else if !use_mtp_tree {
         server_args.push("--no-spec".to_owned());
     }
     if !sampling.recommended_thinking {
@@ -2787,6 +3121,106 @@ mod tests {
 
         let insp = inspect_gguf_header(&path).expect("inspect swa");
         assert_eq!(insp.is_swa_layer, vec![true, true, true, true, true, false]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_and_autotunes_synthetic_muse_glimmer_sonic_with_lora_eagle_and_zero_vram_vision() {
+        let dir = temp_test_dir("muse_sonic");
+        let sonic_path = dir.join("Muse-Glimmer-1.5-30B-muse-vq8.sonic");
+        let lora_path = dir.join("Muse-Glimmer-LoRA.gguf");
+        let eagle_path = dir.join("muse_eagle_v6.bin");
+        let mmproj_path = dir.join("mmproj-Muse-Glimmer-Q8_0.gguf");
+        fs::write(&lora_path, vec![0u8; 42 * 1024 * 1024]).expect("write lora");
+        fs::write(&eagle_path, vec![0u8; 32 * 1024 * 1024]).expect("write eagle");
+        fs::write(&mmproj_path, vec![0u8; 800 * 1024]).expect("write mmproj");
+
+        let cfg_json = serde_json::json!({
+            "arch": 8,
+            "arch_name": "muse-glimmer",
+            "model_name": "Muse-Glimmer-1.5-30B",
+            "n_layers": 52,
+            "n_embd": 6144,
+            "n_ff": 16384,
+            "n_heads": 48,
+            "n_kv_heads": 8,
+            "n_vocab": 200_704,
+            "head_dim": 128,
+            "head_dim_swa": 128,
+            "max_context": 32_768,
+            "swa_window": 0,
+            "shared_kv_layers": 0,
+            "n_embd_per_layer": 0,
+            "is_swa": vec![false; 52]
+        })
+        .to_string();
+        let cfg_bytes = cfg_json.as_bytes();
+        let cfg_offset = SONIC_HEADER_BYTES as u64;
+        let table_offset = align_up(cfg_offset + cfg_bytes.len() as u64, 4096);
+        let tensor_count = 2u32;
+        let table_size = u64::from(tensor_count) * SONIC_TENSOR_DESC_BYTES as u64;
+        let total_size = table_offset + table_size;
+
+        let mut buf = vec![0u8; total_size as usize];
+        buf[0..4].copy_from_slice(&SONIC_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&(SONIC_HEADER_BYTES as u32).to_le_bytes());
+        buf[16..20].copy_from_slice(&89u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&5u32.to_le_bytes()); // MUSE_VQ8
+        buf[24..28].copy_from_slice(&8u32.to_le_bytes()); // MUSE_GLIMMER
+        buf[28..32].copy_from_slice(&tensor_count.to_le_bytes());
+        buf[32..40].copy_from_slice(&total_size.to_le_bytes());
+        buf[40..48].copy_from_slice(&cfg_offset.to_le_bytes());
+        buf[48..56].copy_from_slice(&(cfg_bytes.len() as u64).to_le_bytes());
+        buf[72..80].copy_from_slice(&table_offset.to_le_bytes());
+        buf[80..88].copy_from_slice(&table_size.to_le_bytes());
+        buf[cfg_offset as usize..cfg_offset as usize + cfg_bytes.len()].copy_from_slice(cfg_bytes);
+
+        let write_desc = |buf: &mut [u8], idx: usize, name: &str, flags: u32, nbytes: u64| {
+            let base = table_offset as usize + idx * SONIC_TENSOR_DESC_BYTES;
+            let nb = name.as_bytes();
+            buf[base..base + nb.len()].copy_from_slice(nb);
+            buf[base + 108..base + 112].copy_from_slice(&flags.to_le_bytes());
+            buf[base + 152..base + 160].copy_from_slice(&nbytes.to_le_bytes());
+        };
+        // Sparse RAM-offloaded token_embd.weight (~700 MiB) + 6,150 MiB VRAM compute weights
+        write_desc(
+            &mut buf,
+            0,
+            "token_embd.weight",
+            SONIC_TENSOR_FLAG_SPARSE_OFFLOAD,
+            700 * MIB,
+        );
+        write_desc(&mut buf, 1, "blk.0.ffn_gate.weight", 0, 6_150 * MIB);
+        fs::write(&sonic_path, &buf).expect("write synthetic .sonic");
+
+        let insp = inspect_gguf_header(&sonic_path).expect("inspect .sonic");
+        assert_eq!(insp.format, "sonic");
+        assert_eq!(insp.architecture, "muse-glimmer");
+        assert_eq!(insp.file_type_name, "MUSE-VQ8");
+        assert_eq!(insp.block_count, 52);
+        assert_eq!(insp.sparse_ple_bytes, 700 * MIB);
+        assert_eq!(insp.active_compute_bytes, 6_150 * MIB);
+
+        let mut req = AutoTuneRequest::new(&sonic_path, HardwareProfile::default());
+        req.load_vision = true;
+        req.is_windows = Some(true);
+        let plan = auto_tune_local_model(&req).expect("auto-tune muse .sonic");
+        assert_eq!(plan.sampling.family, "muse-glimmer");
+        assert!((plan.sampling.temperature - 1.0).abs() < 1e-5);
+        assert_eq!(plan.sampling.top_k, 64);
+        assert!(!plan.sampling.recommended_thinking);
+        assert!(plan.vision_enabled);
+        assert_eq!(
+            plan.vram_breakdown.vision_mmproj_mib, 0.0,
+            "Muse-Glimmer Vision must use 0 MiB persistent VRAM"
+        );
+        assert_eq!(plan.tier, "gpu_ram");
+        assert!(plan.use_mtp_tree);
+        assert!(plan.server_args.contains(&"--lora".to_owned()));
+        assert!(plan.server_args.contains(&"--eagle".to_owned()));
+        assert!(!plan.server_args.contains(&"--no-mmproj".to_owned()));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

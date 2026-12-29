@@ -14,7 +14,8 @@ use crate::ipc::{
 };
 use crate::openai::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, EmbeddingRequest,
-    EmbeddingResponse, ModelListResponse, SseDataLineRef, parse_sse_data_line_ref,
+    EmbeddingResponse, ModelListResponse, SseDataLineRef, TextCompletionRequest,
+    TextCompletionResponse, parse_sse_data_line_ref,
 };
 use crate::telemetry::{
     BenchmarkResult, KvPersistRequest, KvPersistResponse, KvStats, ServerHealth, TelemetrySnapshot,
@@ -392,10 +393,7 @@ impl EngineClient {
                                 return None;
                             }
                             SseDataLineRef::Ignore => None,
-                            SseDataLineRef::Data(json_str) => Some(
-                                serde_json::from_str::<ChatCompletionChunk>(json_str)
-                                    .map_err(ProtocolError::from),
-                            ),
+                            SseDataLineRef::Data(json_str) => Some(parse_sse_chat_chunk(json_str)),
                         };
                         if cursor >= buffer.len() {
                             buffer.clear();
@@ -431,9 +429,7 @@ impl EngineClient {
                                 if let SseDataLineRef::Data(json_str) =
                                     parse_sse_data_line_ref(&rem_cow)
                                 {
-                                    let item =
-                                        serde_json::from_str::<ChatCompletionChunk>(json_str)
-                                            .map_err(ProtocolError::from);
+                                    let item = parse_sse_chat_chunk(json_str);
                                     buffer.clear();
                                     return Some((item, (bytes, buffer, 0, true)));
                                 }
@@ -446,6 +442,22 @@ impl EngineClient {
         );
 
         Ok(Box::pin(stream))
+    }
+
+    /// Executes a non-streaming OpenAI raw text completion (`POST /v1/completions`).
+    pub async fn completions(
+        &self,
+        req: &TextCompletionRequest,
+    ) -> Result<TextCompletionResponse, ProtocolError> {
+        let mut req_copy = req.clone();
+        req_copy.stream = Some(false);
+        let resp = self
+            .http
+            .post(self.url("/v1/completions"))
+            .json(&req_copy)
+            .send()
+            .await?;
+        decode_http_json(resp).await
     }
 
     /// Executes an Anthropic-compatible `/v1/messages` request.
@@ -475,6 +487,22 @@ impl EngineClient {
             .await?;
         decode_http_json(resp).await
     }
+}
+
+fn parse_sse_chat_chunk(json_str: &str) -> Result<ChatCompletionChunk, ProtocolError> {
+    if json_str.contains("\"error\"")
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+        && let Some(err_val) = val.get("error")
+    {
+        let message = err_val
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| err_val.as_str())
+            .unwrap_or("remote engine streaming error")
+            .to_owned();
+        return Err(ProtocolError::RemoteError { code: -1, message });
+    }
+    Ok(serde_json::from_str::<ChatCompletionChunk>(json_str)?)
 }
 
 async fn ensure_http_ok(resp: reqwest::Response) -> Result<(), ProtocolError> {

@@ -322,20 +322,54 @@ impl IpcFrame {
     }
 }
 
-/// Typed payload for `FrameType::LoadModelReq`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Typed payload for `FrameType::LoadModelReq` and `POST /sonic/v1/model/load`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadModelRequest {
     pub model_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtp_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eagle_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_discover_companions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lm_head_q4: Option<bool>,
     pub tier_mode: MemoryTierMode,
     pub kv_dtype: KVCacheDType,
+    #[serde(rename = "max_context", alias = "context_length")]
     pub context_length: u32,
+    #[serde(default)]
     pub enable_cuda_graphs: bool,
 }
 
-/// Typed payload for `FrameType::LoadModelResp`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for LoadModelRequest {
+    fn default() -> Self {
+        Self {
+            model_path: String::new(),
+            lora_path: None,
+            lora_scale: None,
+            mmproj_path: None,
+            mtp_path: None,
+            eagle_path: None,
+            auto_discover_companions: None,
+            lm_head_q4: None,
+            tier_mode: MemoryTierMode::Auto,
+            kv_dtype: KVCacheDType::F16,
+            context_length: 4096,
+            enable_cuda_graphs: true,
+        }
+    }
+}
+
+/// Typed payload for `FrameType::LoadModelResp` and `POST /sonic/v1/model/load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct LoadModelResponse {
     pub ok: bool,
     pub model_id: String,
@@ -365,7 +399,11 @@ pub struct GenerateRequest {
 pub struct TokenDelta {
     pub token_id: u32,
     pub text: String,
+    #[serde(default)]
+    pub is_eos: bool,
+    #[serde(default)]
     pub is_mtp_accepted: bool,
+    #[serde(default)]
     pub logprob: Option<f32>,
 }
 
@@ -433,7 +471,9 @@ pub struct BenchProgress {
 /// Typed payload for `FrameType::ErrorFrame`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorPayload {
+    #[serde(default)]
     pub code: i32,
+    #[serde(alias = "error")]
     pub message: String,
 }
 

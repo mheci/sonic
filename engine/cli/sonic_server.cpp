@@ -1,6 +1,7 @@
 #include "sonic/engine.h"
 #include "sonic/http_server.h"
 #include "sonic/ipc_server.h"
+#include "sonic/sonic_format.h"
 
 #include <algorithm>
 #include <atomic>
@@ -80,6 +81,12 @@ struct SamplingHint {
 SamplingHint recommended_sampling_hint(const std::string& arch_raw, const std::string& name_raw) {
     const std::string arch = to_lower_copy(arch_raw);
     const std::string name = to_lower_copy(name_raw);
+    if (arch == "muse-glimmer" || arch == "muse_glimmer" ||
+        name.find("muse-glimmer") != std::string::npos ||
+        name.find("muse_glimmer") != std::string::npos ||
+        name.find("muse glimmer") != std::string::npos) {
+        return {"muse-glimmer", 1.0f, 0.95f, 64, 32};
+    }
     if (arch == "gemma4" || name.find("gemma-4") != std::string::npos || name.find("gemma4") != std::string::npos) {
         return {"gemma4", 1.0f, 0.95f, 64, 128};
     }
@@ -196,14 +203,8 @@ void run_auto_tune(sonic::LoadOptions& opts,
 
     const sonic::GpuMemoryInfo gi = sonic::query_gpu_memory_info(0);
     const int sm = gi.sm_major * 10 + gi.sm_minor;
-#ifdef _WIN32
-    constexpr uint64_t OS_RESERVE = 650ULL * 1024 * 1024;
-#else
-    constexpr uint64_t OS_RESERVE = 350ULL * 1024 * 1024;
-#endif
     const uint64_t vram_total = gi.total_bytes;
     const uint64_t vram_basis = (gi.free_bytes > 0) ? gi.free_bytes : gi.total_bytes;
-    const uint64_t usable_vram = (vram_basis > OS_RESERVE) ? (vram_basis - OS_RESERVE) : (vram_basis * 70 / 100);
 
     sonic::ModelConfig cfg;
     uint64_t total_tensor_bytes = 0;
@@ -211,8 +212,29 @@ void run_auto_tune(sonic::LoadOptions& opts,
     uint64_t lm_head_bytes = 0;
     sonic::DType lm_head_dtype = sonic::DType::UNKNOWN;
 
-    const bool is_gguf = fs::is_regular_file(mp, ec) && mp.extension() == ".gguf";
-    if (is_gguf) {
+    const std::string ext_low = to_lower_copy(mp.extension().string());
+    const bool is_sonic = fs::is_regular_file(mp, ec) && ext_low == ".sonic";
+    const bool is_gguf = fs::is_regular_file(mp, ec) && ext_low == ".gguf";
+    if (is_sonic) {
+        sonic::SonicFormatFile sf;
+        sonic::Status st = sf.open(opts.model_path, false);
+        if (!st) {
+            std::fprintf(stderr, "[sonic-autotune] Failed to inspect .sonic: %s\n", st.message.c_str());
+            return;
+        }
+        cfg = sf.model_config();
+        for (const auto& t : sf.tensors()) {
+            if (t.is_optional_lm_head() && !opts.lm_head_q4) continue;
+            const uint64_t tb = t.data_nbytes + t.row_scales_nbytes;
+            total_tensor_bytes += tb;
+            if (t.is_sparse_offload() ||
+                std::strcmp(t.name, "per_layer_token_embd.weight") == 0 ||
+                (cfg.arch == sonic::ModelArch::MUSE_GLIMMER && std::strcmp(t.name, "token_embd.weight") == 0)) {
+                sparse_ple_bytes += tb;
+            }
+        }
+        sf.close();
+    } else if (is_gguf) {
         sonic::GGUFFile gguf;
         sonic::Status st = gguf.open(opts.model_path);
         if (!st) {
@@ -222,12 +244,15 @@ void run_auto_tune(sonic::LoadOptions& opts,
         cfg = sonic::parse_config_from_gguf(gguf);
         for (const auto& t : gguf.tensors()) {
             total_tensor_bytes += t.nbytes;
-            if (t.name == "per_layer_token_embd.weight") {
+            if (t.name == "per_layer_token_embd.weight" ||
+                (cfg.arch == sonic::ModelArch::MUSE_GLIMMER && t.name == "token_embd.weight")) {
                 sparse_ple_bytes += t.nbytes;
-            } else if (t.name == "output.weight") {
+            }
+            if (t.name == "output.weight") {
                 lm_head_bytes = t.nbytes;
                 lm_head_dtype = t.dtype;
-            } else if (t.name == "token_embd.weight" && lm_head_bytes == 0) {
+            } else if (t.name == "token_embd.weight" && lm_head_bytes == 0 &&
+                       cfg.arch != sonic::ModelArch::MUSE_GLIMMER) {
                 lm_head_bytes = t.nbytes;
                 lm_head_dtype = t.dtype;
             }
@@ -244,7 +269,7 @@ void run_auto_tune(sonic::LoadOptions& opts,
         fs::path dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
         if (fs::exists(dir, ec)) {
             for (const auto& e : fs::directory_iterator(dir, ec)) {
-                if (e.is_regular_file() && e.path().extension() == ".safetensors") {
+                if (e.is_regular_file() && to_lower_copy(e.path().extension().string()) == ".safetensors") {
                     total_tensor_bytes += e.file_size(ec);
                 }
             }
@@ -256,41 +281,88 @@ void run_auto_tune(sonic::LoadOptions& opts,
                                               ? (total_tensor_bytes - sparse_ple_bytes)
                                               : total_tensor_bytes;
 
-    // Companion overhead estimation
+    // Companion overhead estimation (Gemma 4 mmproj/mtp only when arch == GEMMA4; LoRA on all archs)
     uint64_t mmproj_bytes = 0;
     uint64_t mtp_bytes = 0;
-    const bool suppress_mm = (opts.mmproj_path == "NONE");
-    const bool suppress_mtp = (opts.mtp_path == "NONE");
+    uint64_t lora_bytes = 0;
+    const std::string mm_low = to_lower_copy(opts.mmproj_path);
+    const std::string mtp_low = to_lower_copy(opts.mtp_path);
+    const std::string lora_low = to_lower_copy(opts.lora_path);
+    const bool suppress_mm = (mm_low == "none");
+    const bool suppress_mtp = (mtp_low == "none");
     fs::path comp_dir = fs::is_directory(mp, ec) ? mp : mp.parent_path();
-    if (!suppress_mm) {
-        if (!opts.mmproj_path.empty() && opts.mmproj_path != "AUTO" && fs::exists(opts.mmproj_path, ec)) {
-            mmproj_bytes = fs::file_size(opts.mmproj_path, ec) + 64ULL * 1024 * 1024;
-        } else if (opts.auto_discover_companions && fs::exists(comp_dir, ec)) {
-            for (const auto& e : fs::directory_iterator(comp_dir, ec)) {
-                if (e.is_regular_file() && e.path().extension() == ".gguf" &&
-                    e.path().filename().string().find("mmproj") != std::string::npos) {
-                    mmproj_bytes = e.file_size(ec) + 64ULL * 1024 * 1024;
-                    break;
+
+    if (cfg.arch == sonic::ModelArch::GEMMA4) {
+        if (!suppress_mm) {
+            if (!opts.mmproj_path.empty() && mm_low != "auto" && fs::exists(opts.mmproj_path, ec)) {
+                mmproj_bytes = fs::file_size(opts.mmproj_path, ec) + 64ULL * 1024 * 1024;
+            } else if ((opts.auto_discover_companions || mm_low == "auto") && fs::exists(comp_dir, ec)) {
+                for (const auto& e : fs::directory_iterator(comp_dir, ec)) {
+                    if (e.is_regular_file() && to_lower_copy(e.path().extension().string()) == ".gguf" &&
+                        to_lower_copy(e.path().filename().string()).find("mmproj") != std::string::npos) {
+                        mmproj_bytes = e.file_size(ec) + 64ULL * 1024 * 1024;
+                        break;
+                    }
                 }
             }
         }
-    }
-    if (!suppress_mtp && default_use_mtp) {
-        if (!opts.mtp_path.empty() && opts.mtp_path != "AUTO" && fs::exists(opts.mtp_path, ec)) {
-            mtp_bytes = fs::file_size(opts.mtp_path, ec) + 48ULL * 1024 * 1024;
-        } else if (opts.auto_discover_companions && fs::exists(comp_dir, ec)) {
-            for (const auto& e : fs::directory_iterator(comp_dir, ec)) {
-                if (e.is_regular_file() && e.path().extension() == ".gguf" &&
-                    e.path().filename().string().find("mtp") != std::string::npos) {
-                    mtp_bytes = e.file_size(ec) + 48ULL * 1024 * 1024;
-                    break;
+        if (!suppress_mtp && default_use_mtp) {
+            if (!opts.mtp_path.empty() && mtp_low != "auto" && fs::exists(opts.mtp_path, ec)) {
+                mtp_bytes = fs::file_size(opts.mtp_path, ec) + 48ULL * 1024 * 1024;
+            } else if ((opts.auto_discover_companions || mtp_low == "auto") && fs::exists(comp_dir, ec)) {
+                for (const auto& e : fs::directory_iterator(comp_dir, ec)) {
+                    if (e.is_regular_file() && to_lower_copy(e.path().extension().string()) == ".gguf" &&
+                        to_lower_copy(e.path().filename().string()).find("mtp") != std::string::npos) {
+                        mtp_bytes = e.file_size(ec) + 48ULL * 1024 * 1024;
+                        break;
+                    }
                 }
             }
         }
     }
 
-    const uint64_t scratch_bytes = 320ULL * 1024 * 1024;
-    const uint64_t overhead_bytes = scratch_bytes + mmproj_bytes + mtp_bytes;
+    if (!opts.lora_path.empty() && lora_low != "none") {
+        if (lora_low == "auto") {
+            if (fs::exists(comp_dir, ec)) {
+                for (const auto& e : fs::directory_iterator(comp_dir, ec)) {
+                    std::error_code eq_ec;
+                    if (!e.is_regular_file() || fs::equivalent(e.path(), mp, eq_ec)) continue;
+                    if (to_lower_copy(e.path().extension().string()) == ".gguf" &&
+                        to_lower_copy(e.path().filename().string()).find("lora") != std::string::npos) {
+                        lora_bytes = e.file_size(ec) * 2 + 4ULL * 1024 * 1024;
+                        break;
+                    }
+                }
+            }
+        } else if (fs::exists(opts.lora_path, ec)) {
+            lora_bytes = fs::file_size(opts.lora_path, ec) * 2 + 4ULL * 1024 * 1024;
+        }
+    }
+
+    const bool is_muse = (cfg.arch == sonic::ModelArch::MUSE_GLIMMER);
+    uint64_t eagle_bytes = 0;
+    if (is_muse && to_lower_copy(opts.eagle_path) != "none") {
+        const std::string eagle_low = to_lower_copy(opts.eagle_path);
+        if (!opts.eagle_path.empty() && eagle_low != "auto" && fs::exists(opts.eagle_path, ec)) {
+            eagle_bytes = fs::file_size(opts.eagle_path, ec) + 8ULL * 1024 * 1024;
+        } else if (fs::exists(comp_dir, ec)) {
+            for (const auto& e : fs::directory_iterator(comp_dir, ec)) {
+                if (e.is_regular_file() && to_lower_copy(e.path().extension().string()) == ".bin" &&
+                    to_lower_copy(e.path().filename().string()).find("eagle") != std::string::npos) {
+                    eagle_bytes = e.file_size(ec) + 8ULL * 1024 * 1024;
+                    break;
+                }
+            }
+        }
+    }
+#ifdef _WIN32
+    const uint64_t os_reserve = is_muse ? (260ULL * 1024 * 1024) : (650ULL * 1024 * 1024);
+#else
+    const uint64_t os_reserve = is_muse ? (150ULL * 1024 * 1024) : (350ULL * 1024 * 1024);
+#endif
+    const uint64_t usable_vram = (vram_basis > os_reserve) ? (vram_basis - os_reserve) : (vram_basis * 70 / 100);
+    const uint64_t scratch_bytes = is_muse ? (190ULL * 1024 * 1024) : (320ULL * 1024 * 1024);
+    const uint64_t overhead_bytes = scratch_bytes + mmproj_bytes + mtp_bytes + lora_bytes + eagle_bytes;
     const uint64_t lm_q4_savings = estimate_lm_head_q4_savings(lm_head_dtype, lm_head_bytes);
     const SamplingHint sh = recommended_sampling_hint(cfg.arch_name, cfg.model_name);
 
@@ -428,10 +500,43 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if (a == "--model" || a == "-m") opts.model_path = next();
-        else if (a == "--mmproj") opts.mmproj_path = next();
+        else if (a == "--lora") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.lora_path = argv[++i];
+            } else {
+                opts.lora_path = "AUTO";
+            }
+        }
+        else if (a == "--no-lora") opts.lora_path = "NONE";
+        else if (a == "--lora-scale") opts.lora_scale = std::stof(next());
+        else if (a == "--eagle") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.eagle_path = argv[++i];
+            } else {
+                opts.eagle_path = "AUTO";
+            }
+        }
+        else if (a == "--no-eagle") opts.eagle_path = "NONE";
+        else if (a == "--mmproj") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.mmproj_path = argv[++i];
+            } else {
+                opts.mmproj_path = "AUTO";
+            }
+        }
         else if (a == "--no-mmproj") opts.mmproj_path = "NONE";
-        else if (a == "--mtp") opts.mtp_path = next();
+        else if (a == "--mtp") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.mtp_path = argv[++i];
+            } else {
+                opts.mtp_path = "AUTO";
+            }
+        }
         else if (a == "--no-mtp") opts.mtp_path = "NONE";
+        else if (a == "--spec-self") {
+            default_use_mtp = true;
+            default_use_spec_hybrid = true;
+        }
         else if (a == "--host") host = next();
         else if (a == "--port") port = static_cast<uint16_t>(std::stoi(next()));
         else if (a == "--pipe") pipe_name = next();
@@ -452,7 +557,8 @@ int main(int argc, char** argv) {
         else if (a == "--thinking" || a == "--think") default_enable_thinking = true;
         else if (a == "--no-thinking") default_enable_thinking = false;
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: sonic-server [--model path] [--mmproj path|--no-mmproj] [--mtp path|--no-mtp] "
+            std::printf("Usage: sonic-server [--model path] [--lora path|auto|--no-lora] [--lora-scale 1.0] "
+                        "[--eagle path|auto|none] [--mmproj [path|auto]|--no-mmproj] [--mtp [path|auto]|--no-mtp] [--spec-self] "
                         "[--host 127.0.0.1] [--port 11435] [--tier auto|gpu_only|gpu_ram|gpu_nvme|gpu_ram_nvme] "
                         "[--kv-dtype f16|fp8|q8|q4] [--ctx 4096] [--lm-head-q4] [--auto-tune] "
                         "[--warmup|--no-warmup] [--no-spec] [--no-spec-tree] [--no-spec-hybrid] "
@@ -479,28 +585,44 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto t = engine.telemetry();
-        std::fprintf(stderr, "[sonic-server] Loaded %s | VRAM: %.0f/%.0f MiB | RAM cache: %.0f MiB | mmproj=%d mtp=%d\n",
+        const auto& resolved_opts = engine.load_options();
+        const std::string lora_label = resolved_opts.lora_path.empty()
+            ? "none"
+            : std::filesystem::path(resolved_opts.lora_path).filename().string();
+        const std::string eagle_label = (!engine.muse_eagle().is_loaded() || resolved_opts.eagle_path.empty())
+            ? "none"
+            : std::filesystem::path(resolved_opts.eagle_path).filename().string();
+        const std::string mmproj_detail = (!t.mmproj_loaded || resolved_opts.mmproj_path.empty())
+            ? ""
+            : (" (" + std::filesystem::path(resolved_opts.mmproj_path).filename().string() +
+               (engine.multimodal().zero_vram_streaming() ? ", 0-VRAM)" : ")"));
+        std::fprintf(stderr, "[sonic-server] Loaded %s | VRAM: %.0f/%.0f MiB | RAM cache: %.0f MiB | mmproj=%d%s mtp=%d lora=%s eagle=%s\n",
                      engine.model_config().model_name.c_str(),
                      t.vram_used_bytes / (1024.0 * 1024.0),
                      t.vram_total_bytes / (1024.0 * 1024.0),
                      t.ram_cache_bytes / (1024.0 * 1024.0),
-                     t.mmproj_loaded ? 1 : 0, t.mtp_loaded ? 1 : 0);
+                     t.mmproj_loaded ? 1 : 0, mmproj_detail.c_str(), t.mtp_loaded ? 1 : 0,
+                     lora_label.c_str(), eagle_label.c_str());
 
         if (do_warmup) {
             const auto wt0 = std::chrono::steady_clock::now();
+            const bool has_spec = (t.mtp_loaded || engine.muse_eagle().is_loaded() ||
+                                   engine.model_config().arch == sonic::ModelArch::MUSE_GLIMMER);
+            const bool warmup_spec = has_spec && (default_use_mtp || default_use_spec_hybrid);
             sonic::GenerateRequest wreq;
             wreq.prompt = "Hi";
-            wreq.max_tokens = 2;
             wreq.sampling.temperature = 0.0f;
-            wreq.use_mtp = false;
             wreq.reuse_prefix_kv = false;
             sonic::GenerateResult wres;
-            (void)engine.generate(wreq, wres);
-
-            if (t.mtp_loaded && default_use_mtp) {
-                wreq.use_mtp = true;
+            if (warmup_spec) {
+                wreq.use_mtp = default_use_mtp;
                 wreq.use_spec_tree = default_use_spec_tree;
                 wreq.use_spec_hybrid = default_use_spec_hybrid;
+                wreq.max_tokens = 8;
+                (void)engine.generate(wreq, wres);
+            } else {
+                wreq.use_mtp = false;
+                wreq.max_tokens = 2;
                 (void)engine.generate(wreq, wres);
             }
             engine.kv_cache().clear();
@@ -510,9 +632,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "[sonic-server] Warmup done in %.1f ms (cuda_graphs=%u | default spec: mtp=%d tree=%d hybrid=%d)\n",
                          wms, wt.cuda_graph_hits,
-                         (t.mtp_loaded && default_use_mtp) ? 1 : 0,
-                         (t.mtp_loaded && default_use_mtp && default_use_spec_tree) ? 1 : 0,
-                         (t.mtp_loaded && default_use_mtp && default_use_spec_hybrid) ? 1 : 0);
+                         (has_spec && default_use_mtp) ? 1 : 0,
+                         ((t.mtp_loaded || engine.muse_eagle().is_loaded()) && default_use_mtp && default_use_spec_tree) ? 1 : 0,
+                         (has_spec && (default_use_mtp || default_use_spec_hybrid) && default_use_spec_hybrid) ? 1 : 0);
         }
     }
 

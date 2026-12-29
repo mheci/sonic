@@ -142,6 +142,8 @@ public:
     bool is_loaded() const { return gguf_.is_open(); }
     bool has_vision() const { return has_vision_; }
     bool has_audio() const { return has_audio_; }
+    bool is_muse_glimmer() const { return is_muse_glimmer_; }
+    bool zero_vram_streaming() const { return muse_stream_host_; }
     int  projection_dim() const { return proj_dim_; }
 
     Status encode_image_file(const std::string& image_path,
@@ -269,6 +271,7 @@ private:
                                    CudaBuffer& x_tmp,
                                    cudaStream_t stream);
     Status encode_image_fallback(const ImageData& img, cudaStream_t stream, MultimodalEmbeddings& out);
+    Status encode_image_muse_glimmer(const ImageData& img, cudaStream_t stream, MultimodalEmbeddings& out);
     Status encode_audio_fallback(const AudioData& audio, cudaStream_t stream, MultimodalEmbeddings& out);
 
     GGUFFile gguf_;
@@ -365,6 +368,9 @@ private:
 
     bool has_vision_ = false;
     bool has_audio_ = false;
+    bool is_muse_glimmer_ = false;
+    bool muse_swap_pos_wh_ = false;
+    bool muse_stream_host_ = false;
     int proj_dim_ = 2560;
 
     // Vision hparams
@@ -376,6 +382,11 @@ private:
     int v_heads_ = 12;
     int v_merge_ = 2;
     float v_eps_ = 1e-6f;
+    int muse_sparse_factor_ = 4;
+    float muse_rope_theta_ = 10000.0f;
+    int muse_max_tokens_ = 1024;
+    float v_img_mean_[3] = {0.5f, 0.5f, 0.5f};
+    float v_img_std_[3]  = {0.5f, 0.5f, 0.5f};
 
     // Audio hparams
     int a_mel_bins_ = 128;

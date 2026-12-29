@@ -1075,6 +1075,8 @@ Status PagedKVCache::init(const KVCacheConfig& cfg) {
     d_lru_clock_.allocate(sizeof(uint32_t));
     d_lru_clock_.zero();
     seq_len_ = 0;
+    // Ensure default-stream page-table & zero uploads complete before any cudaStreamNonBlocking compute stream reads them
+    SONIC_CUDA_CHECK(cudaStreamSynchronize(nullptr));
     return Status::Ok();
 }
 
@@ -1097,7 +1099,11 @@ void PagedKVCache::clear() {
     seq_len_ = 0;
     cached_tokens_.clear();
     prefix_hash_ = 0;
-    if (d_seq_len_) d_seq_len_.zero();
+    if (d_seq_len_) {
+        d_seq_len_.zero();
+        // d_seq_len_.zero() queues on legacy stream 0; sync so cudaStreamNonBlocking compute streams never race with it
+        SONIC_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
 }
 
 void PagedKVCache::truncate(int new_seq_len, cudaStream_t stream) {

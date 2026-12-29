@@ -370,7 +370,9 @@ async fn start_one_service(
                 .arg(probe.port.to_string())
                 .arg("--auto-tune")
                 .arg("--tier")
-                .arg(cfg.engine.gpu_offload.engine_tier_arg());
+                .arg(cfg.engine.gpu_offload.engine_tier_arg())
+                .arg("--kv-dtype")
+                .arg(cfg.engine.kv_quant.engine_kv_dtype_arg());
             if let Some(ctx) = ctx_override {
                 let tokens = if ctx < 1024 { ctx * 1024 } else { ctx };
                 cmd.arg("--ctx").arg(tokens.to_string());
@@ -380,6 +382,12 @@ async fn start_one_service(
             }
             if !cfg.engine.enable_thinking {
                 cmd.arg("--no-thinking");
+            }
+            if !cfg.engine.speculative_mtp_tree {
+                cmd.arg("--no-spec").arg("--no-mtp").arg("--no-eagle");
+            }
+            if cfg.engine.lm_head_q4 {
+                cmd.arg("--lm-head-q4");
             }
             let pid = spawn_detached(&mut cmd)?;
             write_pid_file(&pid_path, pid)?;
@@ -2193,6 +2201,9 @@ pub enum ConvertProfileArg {
     Lossless,
     Balanced,
     Turbo,
+    MuseQ2,
+    MuseHyper,
+    MuseVq8,
 }
 
 impl ConvertProfileArg {
@@ -2202,6 +2213,9 @@ impl ConvertProfileArg {
             Self::Lossless => "lossless",
             Self::Balanced => "balanced",
             Self::Turbo => "turbo",
+            Self::MuseQ2 => "muse-q2",
+            Self::MuseHyper => "muse-hyper",
+            Self::MuseVq8 => "muse-vq8",
         }
     }
 }
@@ -2480,5 +2494,26 @@ mod tests {
                 "--quiet",
             ]
         );
+
+        let muse_opts = ConvertOptions {
+            input: PathBuf::from("muse-glimmer-1.5-30b.gguf"),
+            output: PathBuf::from("muse-glimmer-1.5-30b.sonic"),
+            profile: ConvertProfileArg::MuseQ2,
+            verify: true,
+            cpu: false,
+            quiet: false,
+        };
+        assert_eq!(
+            build_sonic_convert_args(&muse_opts),
+            vec![
+                "muse-glimmer-1.5-30b.gguf",
+                "muse-glimmer-1.5-30b.sonic",
+                "--profile",
+                "muse-q2",
+                "--verify",
+            ]
+        );
+        assert_eq!(ConvertProfileArg::MuseHyper.as_str(), "muse-hyper");
+        assert_eq!(ConvertProfileArg::MuseVq8.as_str(), "muse-vq8");
     }
 }

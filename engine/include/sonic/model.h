@@ -33,16 +33,19 @@ struct ModelConfig {
     int max_context = 8192;
 
     float rms_eps = 1e-6f;
+    float post_norm_eps = 1e-8f; // Muse-Glimmer post_attention_norm / post_ffw_norm epsilon
     float rope_freq_base = 1000000.0f;
     float rope_freq_base_swa = 10000.0f;
     float attn_scale = 0.0f; // 1.0f for Gemma 4, 0.0f => 1/sqrt(head_dim)
+    float logit_scale = 1.0f; // Muse-Glimmer final logit multiplier (1/sqrt(26))
     float final_logit_softcapping = 0.0f;
 
-    // Gemma 4 specifics
+    // Gemma 4 & Muse-Glimmer hybrid SWA / NoPE specifics
     int swa_window = 0;
     int shared_kv_layers = 0;
     int n_embd_per_layer = 0;
     std::vector<bool> is_swa;
+    std::vector<bool> has_rope; // empty => all layers use RoPE; Muse-Glimmer sets has_rope[il] == is_swa[il] (NoPE on Global!)
     std::vector<int>  kv_source;
 
     // MoE specifics (DeepSeek / Qwen MoE / Mixtral)
@@ -50,10 +53,12 @@ struct ModelConfig {
     int n_experts_used = 0;
     int n_ff_exp = 0;
 
-    bool use_geglu = false; // true for Gemma, false for SwiGLU (Llama/Qwen/Mistral/DeepSeek)
+    bool use_geglu = false; // true for Gemma, false for SwiGLU (Llama/Qwen/Mistral/DeepSeek/Muse-Glimmer)
     bool neox_rope = true;
     bool tie_word_embeddings = false;
     bool scale_embeddings = false;
+    bool norm_embeddings = false; // Muse-Glimmer parameter-free RMSNorm after token_embd lookup
+    bool has_attn_gate = false;   // Muse-Glimmer sigmoid(attn_gate @ attn_inp) * attn_out
 };
 
 struct ForwardRequest {
@@ -70,16 +75,40 @@ struct ForwardRequest {
     int n_tokens = 0;
     int start_pos = 0;
     bool return_all_logits = false;         // true for MTP verification batch
+    bool return_all_hidden = false;         // true for EAGLE-3 prefill (populate all M hidden rows without computing M logit rows)
     bool greedy_argmax_only = false;        // true => skip logits write & compute fused GPU argmax directly into d_greedy_ids!
     bool return_embeddings = false;
     bool skip_logits = false;               // true for intermediate prefill chunks (skips shared-KV layers & LM head!)
 };
 
 struct ForwardResult {
-    const float* d_logits = nullptr;      // [n_out, n_vocab] on GPU (null when greedy_argmax_only fused path ran)
+    const float* d_logits = nullptr;       // [n_out, n_vocab] on GPU (null when greedy_argmax_only or hot_logits ran)
     const int32_t* d_greedy_ids = nullptr; // [n_out] GPU greedy argmax token IDs when fused argmax ran
-    const float* d_h_nextn = nullptr;     // [n_out, n_embd] post-output-norm hidden state on GPU
+    const float* d_hot_logits = nullptr;   // [n_out, n_hot] GPU scaled+softcapped Hot-LM logits for fast GPU sampling!
+    const int32_t* d_hot_ids = nullptr;    // [n_hot] GPU mapping hot_idx -> vocab_id
+    const int32_t* h_hot_ids = nullptr;    // [n_hot] Host mapping hot_idx -> vocab_id
+    int n_hot = 0;
+    const float* d_h_nextn = nullptr;      // [n_out, n_embd] post-output-norm hidden state on GPU (EAGLE-3 h_high)
+    const float* d_h_low = nullptr;        // [n_out, n_embd] early-layer hidden state on GPU (EAGLE-3 h_low, layer 2)
+    const float* d_h_mid = nullptr;        // [n_out, n_embd] mid-layer hidden state on GPU (EAGLE-3 h_mid, layer 25)
     int n_out = 0;
+};
+
+struct HotLmView {
+    const void*    d_weight = nullptr;
+    const int32_t* d_ids    = nullptr;
+    const int32_t* h_ids    = nullptr;
+    int            n_hot    = 0;
+    uint32_t       format   = 0;    // SonicWeightFormat
+    bool           has_wht64 = false;
+    float          logit_scale = 1.0f;
+    float          softcap     = 0.0f;
+};
+
+struct SelfSpecDraftStep {
+    int32_t top1 = 0;
+    int32_t top2 = -1;
+    float   margin = 0.0f;
 };
 
 class InferenceModel {
@@ -91,16 +120,75 @@ public:
 
     virtual Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) = 0;
     virtual Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) = 0;
+    virtual Status attach_lora(const GGUFFile* /*lora_gguf*/, float /*scale*/ = 1.0f) { return Status::Ok(); }
     virtual void unload() = 0;
     virtual void set_lm_head_q4(bool /*enable*/) {}
+    virtual bool supports_self_speculation() const { return false; }
+    virtual Status draft_self_spec(int32_t /*last_tok*/,
+                                   int /*start_pos*/,
+                                   int /*max_draft*/,
+                                   PagedKVCache& /*kv*/,
+                                   cudaStream_t /*stream*/,
+                                   std::vector<int32_t>& /*out_draft_toks*/) {
+        return Status::Error(1, "Self-speculation not supported by this model");
+    }
+    virtual Status draft_self_spec_tree(int32_t last_tok,
+                                        int start_pos,
+                                        int max_draft,
+                                        PagedKVCache& kv,
+                                        cudaStream_t stream,
+                                        std::vector<SelfSpecDraftStep>& out_steps) {
+        out_steps.clear();
+        std::vector<int32_t> toks;
+        Status st = draft_self_spec(last_tok, start_pos, max_draft, kv, stream, toks);
+        if (!st) return st;
+        out_steps.reserve(toks.size());
+        for (int32_t t : toks) out_steps.push_back({t, -1, 1e9f});
+        return Status::Ok();
+    }
 
     virtual Status forward(const ForwardRequest& req,
                            PagedKVCache& kv,
                            cudaStream_t stream,
                            ForwardResult& out) = 0;
 
-    // Target token embedding lookup helper (used by MTP assistant!)
+    // Pre-capture static decode & tree-verify CUDA Graphs during engine load to eliminate first-prompt spike.
+    virtual Status warmup_decode_graphs(PagedKVCache& /*kv*/, cudaStream_t /*stream*/) {
+        return Status::Ok();
+    }
+
+    // Minitron SwiGLU neuron importance calibration: runs forward passes over `token_seqs` and returns
+    // per-layer, per-neuron RMS SwiGLU activation scores `out_layer_scores[il][j] = sqrt(mean_t (silu(g)*u)^2)`.
+    virtual Status calibrate_ffn_importance(PagedKVCache& /*kv*/,
+                                            const std::vector<std::vector<int32_t>>& /*token_seqs*/,
+                                            std::vector<std::vector<float>>& /*out_layer_scores*/,
+                                            cudaStream_t /*stream*/) {
+        return Status::Error(1, "FFN importance calibration not supported by this model");
+    }
+
+    // Activation-Aware Imatrix calibration ("SNIM"): runs forward passes over `token_seqs` and returns
+    // per-layer mean-square input channel energies E[x_j^2] (skipping <bos> pos 0 on seq.size() > 1):
+    //   - out_attn_in_h2: [n_layers * n_embd] post-attn_norm input feeding attn_q/gate/k/v
+    //   - out_ffn_in_h2:  [n_layers * n_embd] post-ffn_norm input feeding ffn_gate/up
+    //   - out_ffn_mid_h2: [n_layers * n_ff]   post-SwiGLU (silu(gate)*up)^2 feeding ffn_down
+    virtual Status calibrate_imatrix(PagedKVCache& /*kv*/,
+                                     const std::vector<std::vector<int32_t>>& /*token_seqs*/,
+                                     std::vector<float>& /*out_attn_in_h2*/,
+                                     std::vector<float>& /*out_ffn_in_h2*/,
+                                     std::vector<float>& /*out_ffn_mid_h2*/,
+                                     cudaStream_t /*stream*/) {
+        return Status::Error(1, "Imatrix calibration not supported by this model");
+    }
+
+    // Target token embedding lookup helper (used by MTP / SonicMuseEagle assistants!)
     virtual ManagedTensor* token_embd_tensor() const = 0;
+    virtual HotLmView hot_lm_view() const { return {}; }
+    virtual Status gather_normed_embeddings_gpu(const int32_t* /*h_tokens*/,
+                                                int /*n_tokens*/,
+                                                float* /*d_out_f32*/,
+                                                cudaStream_t /*stream*/) {
+        return Status::Error(1, "gather_normed_embeddings_gpu not implemented");
+    }
     virtual uint32_t cuda_graph_hits() const = 0;
 };
 
@@ -316,6 +404,66 @@ private:
     CudaBuffer d_split_kv_;
     CudaBuffer d_f16_w_scratch_;
     CudaBuffer d_f16_x_scratch_;
+};
+
+class MuseGlimmerModel : public InferenceModel {
+public:
+    MuseGlimmerModel();
+    ~MuseGlimmerModel() override;
+
+    const ModelConfig& config() const override { return cfg_; }
+    KVCacheConfig build_kv_config(int max_ctx, KVCacheDType kv_dtype, MemoryTierMode tier) const override;
+
+    Status load_gguf(const GGUFFile& gguf, TieredMemoryManager& mem) override;
+    Status load_safetensors(const SafetensorsModel& st, TieredMemoryManager& mem) override;
+    Status attach_lora(const GGUFFile* lora_gguf, float scale = 1.0f) override;
+    void unload() override;
+    void set_lm_head_q4(bool enable) override { lm_head_q4_opt_ = enable; }
+    bool supports_self_speculation() const override;
+    Status draft_self_spec(int32_t last_tok,
+                           int start_pos,
+                           int max_draft,
+                           PagedKVCache& kv,
+                           cudaStream_t stream,
+                           std::vector<int32_t>& out_draft_toks) override;
+    Status draft_self_spec_tree(int32_t last_tok,
+                                int start_pos,
+                                int max_draft,
+                                PagedKVCache& kv,
+                                cudaStream_t stream,
+                                std::vector<SelfSpecDraftStep>& out_steps) override;
+
+    Status forward(const ForwardRequest& req,
+                   PagedKVCache& kv,
+                   cudaStream_t stream,
+                   ForwardResult& out) override;
+    Status warmup_decode_graphs(PagedKVCache& kv, cudaStream_t stream) override;
+    Status calibrate_ffn_importance(PagedKVCache& kv,
+                                    const std::vector<std::vector<int32_t>>& token_seqs,
+                                    std::vector<std::vector<float>>& out_layer_scores,
+                                    cudaStream_t stream) override;
+    Status calibrate_imatrix(PagedKVCache& kv,
+                             const std::vector<std::vector<int32_t>>& token_seqs,
+                             std::vector<float>& out_attn_in_h2,
+                             std::vector<float>& out_ffn_in_h2,
+                             std::vector<float>& out_ffn_mid_h2,
+                             cudaStream_t stream) override;
+
+    ManagedTensor* token_embd_tensor() const override { return w_tok_embd_; }
+    HotLmView hot_lm_view() const override;
+    Status gather_normed_embeddings_gpu(const int32_t* h_tokens,
+                                        int n_tokens,
+                                        float* d_out_f32,
+                                        cudaStream_t stream) override;
+    uint32_t cuda_graph_hits() const override;
+
+private:
+    struct Impl;
+    ModelConfig cfg_;
+    TieredMemoryManager* mem_ = nullptr;
+    ManagedTensor* w_tok_embd_ = nullptr;
+    bool lm_head_q4_opt_ = false;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace sonic

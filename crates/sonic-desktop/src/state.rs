@@ -19,8 +19,7 @@ use sonic_sandbox::{
 };
 
 use crate::config::{
-    ConfiguredLocalModel, FilesystemJailMode, KvQuantMode, NetworkIsolation, SettingsSection,
-    SonicConfig,
+    ConfiguredLocalModel, FilesystemJailMode, NetworkIsolation, SettingsSection, SonicConfig,
 };
 use crate::daemon_client::{
     DEFAULT_AGENTD_URL, DEFAULT_SERVER_URL, DaemonBridge, DaemonCommand, DaemonEvent,
@@ -1020,10 +1019,12 @@ impl SonicLinuxApp {
                     vram_used_gib,
                     vram_total_gib,
                     mmproj_loaded,
+                    eagle_loaded,
                 } => {
                     self.runtime.agentd_online = agentd_online;
                     self.runtime.server_online = server_online;
                     self.runtime.mmproj_loaded = mmproj_loaded;
+                    self.runtime.eagle_loaded = eagle_loaded;
                     if let Some(tps) = decode_tok_per_sec {
                         self.runtime.decode_tok_per_sec = tps;
                     }
@@ -4191,13 +4192,7 @@ impl SonicLinuxApp {
         self.config.engine.default_model = entry.name.clone();
         self.config.engine.default_model_path = Some(entry.path.clone());
         let _ = self.persist_config();
-        let kv_dtype_arg = match self.config.engine.kv_quant {
-            KvQuantMode::Fp16 => "f16",
-            KvQuantMode::Fp8E4m3 => "fp8",
-            KvQuantMode::Q8_0 => "q8",
-            KvQuantMode::Q4_0 => "q4",
-        }
-        .to_owned();
+        let kv_dtype_arg = self.config.engine.kv_quant.engine_kv_dtype_arg().to_owned();
         let tier_arg = self.config.engine.gpu_offload.engine_tier_arg().to_owned();
         let ctx_tokens = self.active_context_window_k().clamp(4, 256) * 1024;
         let speed = self.speed_mode;
@@ -4318,6 +4313,9 @@ impl SonicLinuxApp {
                 model_path: entry.path,
                 vision_path: entry.vision_path,
                 mtp_path: entry.mtp_path,
+                eagle_path: entry.eagle_path,
+                lora_path: entry.lora_paths.first().cloned(),
+                lora_scale: None,
                 load_vision_projector,
                 speculative_mtp_tree: speed,
                 enable_thinking: default_thinking,
@@ -4339,6 +4337,8 @@ impl SonicLinuxApp {
         self.runtime.server_online = false;
         self.runtime.decode_tok_per_sec = 0.0;
         self.runtime.vram_used_gib = 0.0;
+        self.runtime.mmproj_loaded = false;
+        self.runtime.eagle_loaded = false;
         self.engine_load = EngineLoadProgress::default();
         if let Some(ref bridge) = self.bridge {
             bridge.send(DaemonCommand::StopEngine);
@@ -5596,10 +5596,23 @@ fn configured_from_detected(det: &DetectedLocalModel) -> ConfiguredLocalModel {
         .iter()
         .find(|m| m.enabled)
         .map(|m| m.path.display().to_string());
+    let is_eagle_bin = |p: &Path| {
+        let lower = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        lower.contains("eagle") && lower.ends_with(".bin")
+    };
+    let eagle_path = det
+        .mtp_modules
+        .iter()
+        .find(|m| m.enabled && is_eagle_bin(&m.path))
+        .map(|m| m.path.display().to_string());
     let mtp_path = det
         .mtp_modules
         .iter()
-        .find(|m| m.enabled)
+        .find(|m| m.enabled && !is_eagle_bin(&m.path))
         .map(|m| m.path.display().to_string());
     let lora_paths = det
         .lora_modules
@@ -5615,6 +5628,7 @@ fn configured_from_detected(det: &DetectedLocalModel) -> ConfiguredLocalModel {
         size_bytes: det.size_bytes,
         vision_path,
         mtp_path,
+        eagle_path,
         lora_paths,
     }
 }

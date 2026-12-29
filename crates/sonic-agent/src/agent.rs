@@ -572,15 +572,12 @@ impl AgentSession {
                 } else {
                     Some(tool_defs)
                 },
-                tool_choice: None,
                 temperature: Some(self.config.temperature),
-                top_p: None,
                 max_tokens: Some(self.config.max_tokens),
                 stream: Some(true),
-                stop: None,
-                seed: None,
                 kv_prefix_slot: self.config.kv_prefix_slot.clone(),
                 enable_thinking: Some(false),
+                ..ChatCompletionRequest::default()
             };
 
             let mut stream = self.backend.stream_chat(req).await?;
@@ -778,6 +775,7 @@ pub fn make_text_chunk(
             finish_reason: finish,
         }],
         usage: None,
+        timings: None,
     }
 }
 
